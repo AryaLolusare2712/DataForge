@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-ExecutionMode = Literal["colab_api", "notebook_fallback"]
+ExecutionMode = Literal["colab_api", "notebook_fallback", "local"]
 RunKind = Literal[
     "finetune",
     "steering_extract",
@@ -17,9 +17,11 @@ RunKind = Literal[
     "steering_bake",
     "adapter_eval",
     "model_export",
+    "weight_surgery",
 ]
 BakeMode = Literal["none", "orthogonalize", "bias_shift"]
 ExportFormat = Literal["hf_merged", "gguf_q4_k_m", "gguf_q8_0", "gguf_f16"]
+LocalDevicePreference = Literal["auto", "cuda", "mps", "cpu"]
 
 STUDIO_PILLARS: dict[str, tuple[str, ...]] = {
     "ingest": (
@@ -76,6 +78,8 @@ DEFAULT_BASE_MODELS: tuple[str, ...] = (
     "unsloth/Llama-3.2-3B-Instruct-bnb-4bit",
     "unsloth/gemma-2-2b-it-bnb-4bit",
     "facebook/nllb-200-distilled-600M",
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    "Qwen/Qwen3-0.6B",
 )
 
 
@@ -218,7 +222,7 @@ class SftExportBundle:
 
 @dataclass(frozen=True)
 class ColabConfig:
-    """BYO-account Google Colab execution configuration."""
+    """BYO-account Google Colab and local-compute execution configuration."""
 
     client_id: str = ""
     default_spec: str = "gpu_t4"
@@ -226,14 +230,23 @@ class ColabConfig:
     byo_account_only: bool = True
     keep_alive: bool = False
     allow_gpu_fallback: bool = False
+    local_python: str = ""
+    local_device: LocalDevicePreference = "auto"
 
     def __post_init__(self) -> None:
-        if self.execution_mode not in {"colab_api", "notebook_fallback"}:
-            raise StudioError("DF618", "execution_mode must be colab_api or notebook_fallback")
+        if self.execution_mode not in {"colab_api", "notebook_fallback", "local"}:
+            raise StudioError(
+                "DF618",
+                "execution_mode must be colab_api, notebook_fallback, or local",
+            )
         if not self.byo_account_only:
             raise StudioError("DF618", "byo_account_only must remain true under Google Colab ToS")
         if not isinstance(self.default_spec, str) or not self.default_spec.strip():
             raise StudioError("DF618", "default_spec must be a non-empty string")
+        if not isinstance(self.local_python, str) or "\x00" in self.local_python or len(self.local_python) > 4096:
+            raise StudioError("DF618", "local_python must be a bounded valid path string")
+        if self.local_device not in {"auto", "cuda", "mps", "cpu"}:
+            raise StudioError("DF618", "local_device must be auto, cuda, mps, or cpu")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -243,11 +256,14 @@ class ColabConfig:
             "byo_account_only": self.byo_account_only,
             "keep_alive": self.keep_alive,
             "allow_gpu_fallback": self.allow_gpu_fallback,
+            "local_python": self.local_python,
+            "local_device": self.local_device,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ColabConfig:
         mode = str(raw.get("execution_mode") or "notebook_fallback")
+        local_device = str(raw.get("local_device") or "auto").strip().lower() or "auto"
         return cls(
             client_id=str(raw.get("client_id") or "").strip(),
             default_spec=str(raw.get("default_spec") or "gpu_t4").strip(),
@@ -255,6 +271,8 @@ class ColabConfig:
             byo_account_only=bool(raw.get("byo_account_only", True)),
             keep_alive=bool(raw.get("keep_alive", False)),
             allow_gpu_fallback=bool(raw.get("allow_gpu_fallback", False)),
+            local_python=str(raw.get("local_python") or "").strip(),
+            local_device=local_device,  # type: ignore[arg-type]
         )
 
 

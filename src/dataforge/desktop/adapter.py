@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import select
@@ -639,11 +640,19 @@ class DesktopAdapter:
                 return service.colab_status()
             if method == "studio.colab.configure":
                 raw_fb = payload.get("allow_gpu_fallback")
+                raw_local_py = payload.get("local_python")
+                raw_local_dev = str(payload.get("local_device") or "").strip()
                 return service.colab_configure(
                     client_id=str(payload["client_id"]),
                     default_spec=str(payload["default_spec"]),
                     execution_mode=str(payload["execution_mode"]),  # type: ignore[arg-type]
                     allow_gpu_fallback=(str(raw_fb) == "true") if raw_fb is not None else None,
+                    local_python=str(raw_local_py) if raw_local_py is not None else None,
+                    local_device=raw_local_dev or None,  # type: ignore[arg-type]
+                )
+            if method == "studio.local.probe":
+                return service.local_probe(
+                    python_executable=str(payload.get("python_executable") or ""),
                 )
             if method == "studio.colab.login":
                 raw_file = str(payload["client_id_file"]).strip()
@@ -688,6 +697,7 @@ class DesktopAdapter:
                     trait=str(payload["trait"]),
                 )
             if method == "studio.finetune.launch":
+                raw_lisa = str(payload.get("lisa_layers") or "").strip()
                 return service.finetune_launch(
                     base_model=str(payload["base_model"]),
                     manifest_artifact_id=str(payload["manifest_artifact_id"]),
@@ -697,6 +707,7 @@ class DesktopAdapter:
                     runtime_spec=str(payload["runtime_spec"]) or None,
                     execution_mode=(str(payload["execution_mode"]) or None),  # type: ignore[arg-type]
                     vaccine_vector_id=str(payload["vaccine_vector_id"]) or None,
+                    lisa_layers=int(raw_lisa) if raw_lisa else 0,
                     async_mode=True,
                 )
             if method == "studio.steering.extract":
@@ -790,6 +801,51 @@ class DesktopAdapter:
                     global_scale=global_scale,
                     layer_scales=parsed_layer_scales,
                     zero_modules=[str(m) for m in zero_modules],
+                )
+            if method == "studio.weights.stream_bake":
+                raw_alpha = str(payload.get("alpha") or "").strip()
+                raw_scale = str(payload.get("layer_scale") or "").strip()
+                raw_layers = str(payload.get("layer_indices") or "").strip()
+                raw_subs = str(payload.get("target_submodules") or "").strip()
+                try:
+                    alpha_val = float(raw_alpha) if raw_alpha else 1.0
+                    scale_val = float(raw_scale) if raw_scale else 1.0
+                except (TypeError, ValueError):
+                    raise ProtocolFault("DF618") from None
+                if not math.isfinite(alpha_val) or not math.isfinite(scale_val):
+                    raise ProtocolFault("DF618")
+                parsed_layers: list[int] | None = None
+                if raw_layers:
+                    try:
+                        loaded_layers = json.loads(raw_layers)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        raise ProtocolFault("DF618") from None
+                    if not isinstance(loaded_layers, list) or not all(
+                        isinstance(x, int) and not isinstance(x, bool) and x >= 0
+                        for x in loaded_layers
+                    ):
+                        raise ProtocolFault("DF618")
+                    parsed_layers = loaded_layers
+                parsed_subs: tuple[str, ...] = ("o_proj", "down_proj")
+                if raw_subs:
+                    try:
+                        loaded_subs = json.loads(raw_subs)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        raise ProtocolFault("DF618") from None
+                    if not isinstance(loaded_subs, list) or not loaded_subs or not all(
+                        isinstance(s, str) and bool(s.strip()) for s in loaded_subs
+                    ):
+                        raise ProtocolFault("DF618")
+                    parsed_subs = tuple(s.strip() for s in loaded_subs)
+                return service.weights_stream_bake(
+                    source_path=str(payload["source_path"]),
+                    mode=str(payload["mode"]),
+                    output_name=str(payload.get("output_name") or ""),
+                    vector_id=(str(payload.get("vector_id") or "") or None),
+                    alpha=alpha_val,
+                    layer_indices=parsed_layers,
+                    target_submodules=parsed_subs,
+                    layer_scale=scale_val,
                 )
             if method == "studio.vector.inspect":
                 return service.vector_inspect(vector_id=str(payload["vector_id"]))

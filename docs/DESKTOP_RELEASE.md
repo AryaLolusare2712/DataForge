@@ -5,7 +5,7 @@
 - **Application:** `DataForge.app` (`com.dataforge.desktop`)
 - **Current version:** `0.1.0` (defined in `apps/desktop/src-tauri/tauri.conf.json`)
 - **Primary desktop target:** macOS Apple Silicon (`arm64`), minimum macOS `11.0`. Windows is not packaged yet (see the Windows roadmap below).
-- **Local-first execution:** TXT, Markdown, and SRT/VTT/ASS subtitle curation run completely offline inside the chosen local workspace. Google Colab GPU integration activates only when configured by the user with their own Google OAuth 2.0 credentials (or via exported `.ipynb` notebooks).
+- **Local-first execution & compute isolation:** TXT, Markdown, and SRT/VTT/ASS subtitle curation, O(1)-RAM Streaming Weight Surgery (`studio.weights.stream_bake`), and checkpoint directory inspection run locally inside the chosen workspace. Optional Local GPU/MPS LoRA & steering runs (`execution_mode="local"`) execute in the user's configured external Python ML environment (`local_python`), keeping the packaged desktop sidecar pure Python stdlib. Google Colab GPU integration activates only when configured by the user with their own Google OAuth 2.0 credentials (or via exported `.ipynb` notebooks).
 - **Optional runtimes:** Missing optional dependencies (Docling, Unstructured, FFmpeg/FasterWhisper, local NLLB weights) are reported explicitly through diagnostics and never silently downloaded on startup.
 - **Quality & verification labels:** Deterministic schema/QA checks (such as `SILVER`) confirm structural and validation rules on your dataset, not human translation accuracy or legal rights clearance.
 

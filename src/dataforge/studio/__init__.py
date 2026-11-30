@@ -34,6 +34,7 @@ from .finetune import (
     write_model_export_notebook,
     write_unsloth_notebook,
 )
+from .local import probe_local_compute, resolve_local_python, run_local_script
 from .models import (
     DEFAULT_BASE_MODELS,
     FROZEN_TRACK_B_MODULES,
@@ -42,6 +43,7 @@ from .models import (
     ColabConfig,
     ContrastivePair,
     ExportFormat,
+    LocalDevicePreference,
     SftExportBundle,
     SteeringComparisonResult,
     SteeringVectorArtifact,
@@ -67,9 +69,11 @@ from .steering import (
 from .weights import (
     edit_adapter_weights,
     edit_steering_vector,
+    inspect_checkpoint_directory,
     inspect_steering_vector,
     inspect_weights_artifact,
     parse_tensor_location,
+    stream_bake_checkpoint_weights,
 )
 
 __all__ = [
@@ -88,6 +92,7 @@ __all__ = [
     "ContrastivePair",
     "ExportFormat",
     "FinetuneJobConfig",
+    "LocalDevicePreference",
     "SftExportBundle",
     "SteeringComparisonResult",
     "SteeringVectorArtifact",
@@ -109,6 +114,7 @@ __all__ = [
     "generate_pkce_pair",
     "import_pairs_from_dataset",
     "import_sft_pairs_file",
+    "inspect_checkpoint_directory",
     "inspect_steering_vector",
     "inspect_weights_artifact",
     "is_seq2seq_translation_model",
@@ -116,6 +122,7 @@ __all__ = [
     "normalize_runtime_spec",
     "orthogonalize_weight_matrix",
     "parse_tensor_location",
+    "probe_local_compute",
     "project_score",
     "read_dataset_export_rows",
     "refresh_oauth_token",
@@ -124,7 +131,10 @@ __all__ = [
     "render_steering_compare_script",
     "render_steering_extract_script",
     "render_unsloth_training_script",
+    "resolve_local_python",
+    "run_local_script",
     "run_loopback_oauth_login",
+    "stream_bake_checkpoint_weights",
     "to_colab_runtime_key",
     "write_adapter_compare_notebook",
     "write_model_export_notebook",

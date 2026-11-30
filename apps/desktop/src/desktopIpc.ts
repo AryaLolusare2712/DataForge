@@ -292,8 +292,10 @@ export type PluginManagerResult = {
   recent_plugin_failure?: RecentPluginFailure | null;
 };
 
-export type StudioExecutionMode = "colab_api" | "notebook_fallback";
+export type StudioExecutionMode = "colab_api" | "notebook_fallback" | "local";
+export type StudioLocalDevicePreference = "auto" | "cuda" | "mps" | "cpu";
 export type StudioBakeMode = "none" | "orthogonalize" | "bias_shift";
+export type StudioStreamSurgeryMode = "orthogonalize" | "bias_shift" | "layer_scale";
 
 export type StudioColabStatus = {
   client_id: string;
@@ -302,12 +304,50 @@ export type StudioColabStatus = {
   byo_account_only: boolean;
   keep_alive: boolean;
   allow_gpu_fallback?: boolean;
+  local_python?: string;
+  local_device?: StudioLocalDevicePreference;
   connected: boolean;
   has_refresh_token: boolean;
   expires_at: string | null;
   scopes: string[];
   oauth_ready: boolean;
   specs_count: number;
+};
+
+export type StudioLocalTierRecommendation = {
+  tier: string;
+  status: "ready" | "caution" | "limited" | string;
+  note: string;
+};
+
+export type StudioLocalProbeResult = {
+  os: string;
+  arch: string;
+  cpu_count: number;
+  system_ram_gb: number;
+  disk_free_gb: number;
+  python_found: boolean;
+  python_executable: string;
+  python_version: string | null;
+  probe_error: string | null;
+  accelerator: "cuda" | "mps" | "cpu" | string;
+  cuda_available: boolean;
+  cuda_bf16_supported: boolean;
+  cuda_device_name: string | null;
+  cuda_vram_gb: number;
+  cuda_free_vram_gb: number;
+  mps_available: boolean;
+  effective_memory_gb: number;
+  packages: Record<string, string | null>;
+  missing_packages: string[];
+  finetune_ready: boolean;
+  steering_ready: boolean;
+  streaming_surgery_ready: boolean;
+  install_hint: string;
+  tier_recommendations: StudioLocalTierRecommendation[];
+  configured_local_python?: string;
+  configured_local_device?: StudioLocalDevicePreference;
+  execution_mode?: StudioExecutionMode;
 };
 
 export type StudioColabSpec = {
@@ -357,7 +397,7 @@ export type StudioVector = {
 
 export type StudioRun = {
   run_id: string;
-  kind: "finetune" | "steering_extract" | "steering_eval" | "steering_bake" | "adapter_eval" | "model_export";
+  kind: "finetune" | "steering_extract" | "steering_eval" | "steering_bake" | "adapter_eval" | "model_export" | "weight_surgery";
   status: string;
   execution_mode: StudioExecutionMode;
   base_model: string;
@@ -368,6 +408,36 @@ export type StudioRun = {
   artifacts: Record<string, string>;
   events: Record<string, unknown>[];
   error: string | null;
+};
+
+export type StudioStreamSurgerySummary = {
+  source_path: string;
+  output_dir: string;
+  mode: StudioStreamSurgeryMode;
+  alpha: number;
+  layer_scale: number;
+  is_sharded: boolean;
+  shard_count: number;
+  modified_shards: number;
+  copied_untouched_shards: number;
+  modified_tensors: number;
+  synthesized_biases: number;
+  skipped_shape_mismatches: number;
+  modified_layers: number[];
+  target_submodules: string[];
+  peak_tensor_bytes: number;
+  bytes_written: number;
+  estimated_ssd_tbw_pct_of_600tbw: number;
+  used_numpy_fastpath: boolean;
+  executed_with_local_python?: boolean;
+  bias_reload_supported?: boolean;
+  warnings?: string[];
+};
+
+export type StudioStreamBakeResult = {
+  run: StudioRun;
+  surgery: StudioStreamSurgerySummary;
+  output_dir: string;
 };
 
 export type StudioExportFormat = "hf_merged" | "gguf_q4_k_m" | "gguf_q8_0" | "gguf_f16";
@@ -557,6 +627,44 @@ export type WeightInspectionResult = {
   run_id: string | null;
   base_model: string | null;
 };
+
+export type CheckpointShardSummary = {
+  name: string;
+  bytes: number;
+  tensor_count: number;
+  layers: number[];
+};
+
+export type CheckpointInspectionResult = {
+  source_path: string;
+  checkpoint_dir: string;
+  is_sharded: boolean;
+  index_file: string | null;
+  shard_count: number;
+  shards: CheckpointShardSummary[];
+  total_tensors: number;
+  total_params: number;
+  total_bytes: number;
+  dtype_counts: Record<string, number>;
+  layer_indices: number[];
+  layer_count: number;
+  targetable_submodules: string[];
+  hidden_sizes: number[];
+  estimated_peak_ram_bytes: number;
+  run_id: string | null;
+  base_model: string | null;
+};
+
+export type StudioWeightsInspectResult = WeightInspectionResult | CheckpointInspectionResult;
+
+export function isCheckpointDirectoryInspection(
+  res: StudioWeightsInspectResult,
+): res is CheckpointInspectionResult {
+  return (
+    typeof (res as CheckpointInspectionResult).checkpoint_dir === "string" &&
+    !Array.isArray((res as WeightInspectionResult).layers)
+  );
+}
 
 export type WeightEditSummary = {
   output_path: string;
@@ -886,9 +994,17 @@ type CommandPayloads = {
   plugin_remove: { pluginId: string };
   studio_overview: undefined;
   studio_colab_status: undefined;
-  studio_colab_configure: { clientId: string; defaultSpec: string; executionMode: StudioExecutionMode; allowGpuFallback?: boolean };
+  studio_colab_configure: {
+    clientId: string;
+    defaultSpec: string;
+    executionMode: StudioExecutionMode;
+    allowGpuFallback?: boolean;
+    localPython?: string;
+    localDevice?: StudioLocalDevicePreference;
+  };
   studio_colab_login: { clientId: string; pickClientFile: boolean };
   studio_colab_specs: undefined;
+  studio_local_probe: { pythonExecutable?: string };
   studio_import_pairs_file: undefined;
   studio_pairs_list: { traitName: string };
   studio_pairs_add: { traitName: string; prompt: string; positiveResponse: string; negativeResponse: string };
@@ -903,6 +1019,7 @@ type CommandPayloads = {
     runtimeSpec: string;
     executionMode: string;
     vaccineVectorId: string;
+    lisaLayers?: string;
   };
   studio_steering_extract: {
     baseModel: string;
@@ -947,6 +1064,16 @@ type CommandPayloads = {
     globalScale: string;
     layerScales?: string;
     zeroModules?: string;
+  };
+  studio_weights_stream_bake: {
+    sourcePath: string;
+    mode: StudioStreamSurgeryMode;
+    vectorId?: string;
+    outputName?: string;
+    alpha?: string;
+    layerIndices?: string;
+    targetSubmodules?: string;
+    layerScale?: string;
   };
   studio_vector_inspect: {
     vectorId: string;
@@ -1055,11 +1182,32 @@ export const desktopIpc = {
     };
   },
   studioColabStatus: () => call<"studio_colab_status", StudioColabStatus>("studio_colab_status", undefined),
-  studioColabConfigure: (clientId: string, defaultSpec: string, executionMode: StudioExecutionMode, allowGpuFallback?: boolean) =>
-    call<"studio_colab_configure", StudioColabStatus>("studio_colab_configure", allowGpuFallback === undefined ? { clientId, defaultSpec, executionMode } : { clientId, defaultSpec, executionMode, allowGpuFallback }),
+  studioColabConfigure: (
+    clientId: string,
+    defaultSpec: string,
+    executionMode: StudioExecutionMode,
+    allowGpuFallback?: boolean,
+    localPython?: string,
+    localDevice?: StudioLocalDevicePreference,
+  ) => {
+    const payload: CommandPayloads["studio_colab_configure"] = {
+      clientId,
+      defaultSpec,
+      executionMode,
+      ...(allowGpuFallback !== undefined ? { allowGpuFallback } : {}),
+      ...(localPython !== undefined ? { localPython } : {}),
+      ...(localDevice !== undefined ? { localDevice } : {}),
+    };
+    return call<"studio_colab_configure", StudioColabStatus>("studio_colab_configure", payload);
+  },
   studioColabLogin: (clientId: string, pickClientFile: boolean) =>
     call<"studio_colab_login", StudioColabStatus | null>("studio_colab_login", { clientId, pickClientFile }),
   studioColabSpecs: () => call<"studio_colab_specs", { specs: StudioColabSpec[]; source: string; warning?: string }>("studio_colab_specs", undefined),
+  studioLocalProbe: (pythonExecutable?: string) =>
+    call<"studio_local_probe", StudioLocalProbeResult>(
+      "studio_local_probe",
+      pythonExecutable ? { pythonExecutable } : {},
+    ),
   studioImportPairsFile: () =>
     call<"studio_import_pairs_file", StudioSftImportResult | null>("studio_import_pairs_file", undefined),
   studioPairsList: (traitName = "") => call<"studio_pairs_list", { pairs: StudioPair[]; traits: string[]; total: number }>("studio_pairs_list", { traitName }),
@@ -1079,9 +1227,11 @@ export const desktopIpc = {
   studioModelExport: (payload: CommandPayloads["studio_model_export"]) =>
     call<"studio_model_export", StudioModelExportResult>("studio_model_export", payload),
   studioWeightsInspect: (payload: CommandPayloads["studio_weights_inspect"]) =>
-    call<"studio_weights_inspect", WeightInspectionResult>("studio_weights_inspect", payload),
+    call<"studio_weights_inspect", StudioWeightsInspectResult>("studio_weights_inspect", payload),
   studioWeightsEdit: (payload: CommandPayloads["studio_weights_edit"]) =>
     call<"studio_weights_edit", WeightEditResult>("studio_weights_edit", payload),
+  studioWeightsStreamBake: (payload: CommandPayloads["studio_weights_stream_bake"]) =>
+    call<"studio_weights_stream_bake", StudioStreamBakeResult>("studio_weights_stream_bake", payload),
   studioVectorInspect: (vectorId: string) =>
     call<"studio_vector_inspect", VectorInspectionResult>("studio_vector_inspect", { vectorId }),
   studioVectorEdit: (payload: CommandPayloads["studio_vector_edit"]) =>

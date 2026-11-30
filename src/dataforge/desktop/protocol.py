@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import BinaryIO
@@ -58,6 +59,7 @@ _REQUEST_METHODS = frozenset(
         "studio.colab.configure",
         "studio.colab.login",
         "studio.colab.specs",
+        "studio.local.probe",
         "studio.dataset.import_pairs",
         "studio.pairs.list",
         "studio.pairs.add",
@@ -70,6 +72,7 @@ _REQUEST_METHODS = frozenset(
         "studio.model.export",
         "studio.weights.inspect",
         "studio.weights.edit",
+        "studio.weights.stream_bake",
         "studio.vector.inspect",
         "studio.vector.edit",
         "studio.runs.list",
@@ -123,6 +126,7 @@ _PAYLOAD_KEYS = {
     "studio.colab.configure": frozenset({"workspace", "client_id", "default_spec", "execution_mode"}),
     "studio.colab.login": frozenset({"workspace", "client_id", "client_id_file"}),
     "studio.colab.specs": frozenset({"workspace"}),
+    "studio.local.probe": frozenset({"workspace"}),
     "studio.dataset.import_pairs": frozenset({"workspace", "source", "display_name"}),
     "studio.pairs.list": frozenset({"workspace", "trait"}),
     "studio.pairs.add": frozenset({"workspace", "trait", "prompt", "positive_response", "negative_response"}),
@@ -155,23 +159,29 @@ _PAYLOAD_KEYS = {
     ),
     "studio.weights.inspect": frozenset({"workspace"}),
     "studio.weights.edit": frozenset({"workspace", "output_name", "global_scale"}),
+    "studio.weights.stream_bake": frozenset({"workspace", "source_path", "mode"}),
     "studio.vector.inspect": frozenset({"workspace", "vector_id"}),
     "studio.vector.edit": frozenset({"workspace", "vector_id", "scale", "normalize"}),
     "studio.runs.list": frozenset({"workspace"}),
     "shutdown": frozenset(),
 }
 _OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
-    "studio.colab.configure": frozenset({"allow_gpu_fallback"}),
+    "studio.colab.configure": frozenset({"allow_gpu_fallback", "local_python", "local_device"}),
+    "studio.local.probe": frozenset({"python_executable"}),
+    "studio.finetune.launch": frozenset({"lisa_layers"}),
     "studio.steering.compare": frozenset({"prompts"}),
     "studio.adapter.compare": frozenset({"prompts"}),
     "studio.model.export": frozenset({"run_id", "vector_id", "output_name"}),
     "studio.weights.inspect": frozenset({"run_id", "path"}),
     "studio.weights.edit": frozenset({"run_id", "path", "layer_scales", "zero_modules"}),
+    "studio.weights.stream_bake": frozenset(
+        {"vector_id", "output_name", "alpha", "layer_indices", "target_submodules", "layer_scale"}
+    ),
     "studio.vector.edit": frozenset(
         {"new_trait_name", "clamp_abs", "zero_neuron_indices", "keep_top_k"}
     ),
 }
-_PATH_FIELDS = frozenset({"workspace", "source", "destination_root", "path"})
+_PATH_FIELDS = frozenset({"workspace", "source", "destination_root", "path", "source_path"})
 _IDENTIFIER_FIELDS = frozenset({"materialization_id", "job_id"})
 _CANONICAL_UUID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -302,13 +312,23 @@ def parse_request(payload: bytes) -> DesktopRequest:
         optional_empty = (
             key in {"cursor", "state"}
             or (key == "display_name" and method == "dataset.rename")
-            or (method == "studio.colab.configure" and key == "client_id")
+            or (
+                method == "studio.colab.configure"
+                and key in {"client_id", "local_python", "local_device"}
+            )
+            or (method == "studio.local.probe" and key == "python_executable")
+            or (method == "studio.finetune.launch" and key == "lisa_layers")
             or (method == "studio.colab.login" and key in {"client_id", "client_id_file"})
             or (method == "studio.dataset.import_pairs" and key == "display_name")
             or (method == "studio.pairs.list" and key == "trait")
             or (
                 method in {"studio.weights.inspect", "studio.weights.edit"}
                 and key in {"run_id", "path", "layer_scales", "zero_modules"}
+            )
+            or (
+                method == "studio.weights.stream_bake"
+                and key
+                in {"vector_id", "output_name", "alpha", "layer_indices", "target_submodules", "layer_scale"}
             )
             or (
                 method == "studio.vector.edit"
@@ -407,19 +427,44 @@ def parse_request(payload: bytes) -> DesktopRequest:
         if key == "confirmation" and method == "plugin.remove" and item != "REMOVE_PLUGIN_RUNTIME_ONLY":
             raise ProtocolFault("DF618")
         if method.startswith("studio."):
-            if key == "execution_mode" and item and item not in {"colab_api", "notebook_fallback"}:
+            if key == "execution_mode" and item and item not in {"colab_api", "notebook_fallback", "local"}:
+                raise ProtocolFault("DF618")
+            if key == "local_device" and item and item not in {"auto", "cuda", "mps", "cpu"}:
+                raise ProtocolFault("DF618")
+            if key == "lisa_layers" and item and (not item.isdecimal() or not 0 <= int(item) <= 64):
                 raise ProtocolFault("DF618")
             if key == "bake_mode" and item not in {"none", "orthogonalize", "bias_shift"}:
+                raise ProtocolFault("DF618")
+            if method == "studio.weights.stream_bake" and key == "mode" and item not in {"orthogonalize", "bias_shift", "layer_scale"}:
                 raise ProtocolFault("DF618")
             if key == "epochs" and (not item.isdecimal() or not 1 <= int(item) <= 20):
                 raise ProtocolFault("DF618")
             if key == "lora_r" and (not item.isdecimal() or int(item) not in {4, 8, 16, 32, 64, 128}):
                 raise ProtocolFault("DF618")
-            if key in {"learning_rate", "layer_fraction", "alpha", "global_scale", "scale"}:
+            if key in {"learning_rate", "layer_fraction", "alpha", "global_scale", "scale", "layer_scale"} and item:
                 try:
-                    float(item)
+                    if not math.isfinite(float(item)):
+                        raise ProtocolFault("DF618")
                 except ValueError:
                     raise ProtocolFault("DF618") from None
+            if key == "layer_indices" and item:
+                try:
+                    loaded_layers = json.loads(item)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    raise ProtocolFault("DF618") from None
+                if not isinstance(loaded_layers, list) or not all(
+                    isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in loaded_layers
+                ):
+                    raise ProtocolFault("DF618")
+            if key == "target_submodules" and item:
+                try:
+                    loaded_subs = json.loads(item)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    raise ProtocolFault("DF618") from None
+                if not isinstance(loaded_subs, list) or not loaded_subs or not all(
+                    isinstance(s, str) and bool(s.strip()) for s in loaded_subs
+                ):
+                    raise ProtocolFault("DF618")
             if key == "normalize" and item not in {"true", "false"}:
                 raise ProtocolFault("DF618")
             if key == "clamp_abs" and item:

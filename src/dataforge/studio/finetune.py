@@ -47,6 +47,23 @@ _SEQ2SEQ_PACKAGES: tuple[str, ...] = (
     "sentencepiece",
     "safetensors",
 )
+_LOCAL_CAUSAL_PACKAGES: tuple[str, ...] = (
+    "torch",
+    "transformers",
+    "peft",
+    "trl",
+    "datasets",
+    "accelerate",
+    "safetensors",
+)
+_LOCAL_SEQ2SEQ_PACKAGES: tuple[str, ...] = (
+    "torch",
+    "transformers",
+    "peft",
+    "datasets",
+    "accelerate",
+    "safetensors",
+)
 
 
 def is_seq2seq_translation_model(base_model: str) -> bool:
@@ -57,7 +74,7 @@ def is_seq2seq_translation_model(base_model: str) -> bool:
 
 @dataclass(frozen=True)
 class FinetuneJobConfig:
-    """Bounded configuration for an Unsloth LoRA or Seq2Seq translation job on Colab."""
+    """Bounded configuration for an Unsloth LoRA or Seq2Seq translation job (Colab or local)."""
 
     base_model: str
     sft_jsonl_path: str
@@ -72,6 +89,7 @@ class FinetuneJobConfig:
     vaccine_vector_path: str | None = None
     src_lang: str = "jpn_Jpan"
     tgt_lang: str = "vie_Latn"
+    lisa_layers: int = 0
 
     def __post_init__(self) -> None:
         require_text(self.base_model, "base_model", max_chars=256)
@@ -85,6 +103,8 @@ class FinetuneJobConfig:
             raise StudioError("DF618", "lora_r must be one of 4, 8, 16, 32, 64, 128")
         if not 1e-6 <= self.learning_rate <= 1e-2:
             raise StudioError("DF618", "learning_rate out of safe range (1e-6..1e-2)")
+        if isinstance(self.lisa_layers, bool) or self.lisa_layers < 0 or self.lisa_layers > 64:
+            raise StudioError("DF618", "lisa_layers must be between 0 and 64")
 
 
 def build_ipynb_notebook(title: str, cells: Sequence[tuple[str, str]]) -> dict[str, Any]:
@@ -120,14 +140,16 @@ def _render_colab_runtime_prelude(
     cfg_json: str,
     *,
     required_packages: Sequence[str] = _UNSLOTH_PACKAGES,
+    auto_install: bool = True,
 ) -> str:
-    """Shared CONFIG/emit/ensure_dependencies prelude for Colab execution scripts."""
+    """Shared CONFIG/emit/ensure_dependencies prelude for Colab or local execution scripts."""
     pkgs_literal = tuple(required_packages)
     return f'''import importlib
 import importlib.metadata
 import importlib.util
 import inspect
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -135,6 +157,7 @@ import zipfile
 from pathlib import Path
 
 CONFIG = json.loads({cfg_json!r})
+AUTO_INSTALL = {bool(auto_install)!r}
 
 
 def emit(stage: str, **fields: object) -> None:
@@ -172,10 +195,18 @@ def _prune_incompatible_torchao() -> None:
 
 
 def ensure_dependencies() -> None:
-    _prune_incompatible_torchao()
     required = {pkgs_literal!r}
+    if AUTO_INSTALL:
+        _prune_incompatible_torchao()
     missing = [mod for mod in required if importlib.util.find_spec(mod) is None]
     if missing:
+        if not AUTO_INSTALL:
+            emit("missing_dependencies", packages=missing)
+            raise RuntimeError(
+                "Missing required local Python ML packages: "
+                + ", ".join(missing)
+                + ". Install them in your configured local Python environment first."
+            )
         emit("installing_dependencies", packages=missing)
         subprocess.run(
             [
@@ -282,12 +313,18 @@ def _render_train_telemetry_callback() -> str:
 
 def _render_layer_and_dtype_helpers() -> str:
     return '''def _resolve_layers(model):
+    candidates = [model]
+    base_model = getattr(model, "base_model", None)
+    if base_model is not None:
+        candidates.extend([getattr(base_model, "model", None), base_model])
     for root in (
+        *candidates,
         getattr(model, "model", None),
         getattr(model, "transformer", None),
         getattr(model, "gpt_neox", None),
-        model,
     ):
+        if root is None:
+            continue
         for attr in ("layers", "h"):
             cand = getattr(root, attr, None)
             if cand is not None and len(cand) > 0:
@@ -295,19 +332,87 @@ def _render_layer_and_dtype_helpers() -> str:
     raise ValueError("Unsupported CausalLM architecture: no transformer layers found")
 
 
-def _select_torch_dtype(torch_mod):
-    if not torch_mod.cuda.is_available():
-        return torch_mod.float32
-    if torch_mod.cuda.is_bf16_supported():
-        return torch_mod.bfloat16
-    return torch_mod.float16'''
+def _select_device(torch_mod) -> str:
+    pref = str(os.environ.get("DATAFORGE_LOCAL_DEVICE") or "auto").strip().lower()
+    cuda_ok = bool(torch_mod.cuda.is_available())
+    mps_mod = getattr(getattr(torch_mod, "backends", None), "mps", None)
+    mps_ok = bool(mps_mod is not None and callable(getattr(mps_mod, "is_available", None)) and mps_mod.is_available())
+    if pref == "cuda" and cuda_ok:
+        return "cuda"
+    if pref == "mps" and mps_ok:
+        return "mps"
+    if pref == "cpu":
+        return "cpu"
+    if cuda_ok:
+        return "cuda"
+    if mps_ok:
+        return "mps"
+    return "cpu"
+
+
+def _select_torch_dtype(torch_mod, device: str | None = None):
+    dev = device or _select_device(torch_mod)
+    if dev == "cuda":
+        if torch_mod.cuda.is_bf16_supported():
+            return torch_mod.bfloat16
+        return torch_mod.float16
+    if dev == "mps":
+        return torch_mod.float16
+    return torch_mod.float32'''
+
+
+def _render_lisa_callback_helper() -> str:
+    return '''def _build_lisa_callback(model, active_layers: int):
+    import random
+    import re
+    from transformers import TrainerCallback
+
+    layer_re = re.compile(r"\\.(?:layers|h|blocks)\\.(\\d+)\\.")
+    buckets: dict[int, list[object]] = {}
+    for name, param in model.named_parameters():
+        if not getattr(param, "requires_grad", False):
+            continue
+        match = layer_re.search(name)
+        if match is not None:
+            buckets.setdefault(int(match.group(1)), []).append(param)
+    sorted_ids = sorted(buckets)
+    keep = max(1, min(int(active_layers), len(sorted_ids))) if sorted_ids else 0
+
+    def _activate(step_val: int) -> None:
+        if keep <= 0 or keep >= len(sorted_ids):
+            return
+        rng = random.Random(42 + int(step_val))
+        chosen = set(rng.sample(sorted_ids, keep))
+        for lid, params in buckets.items():
+            req = lid in chosen
+            for p in params:
+                p.requires_grad = req
+                if not req:
+                    p.grad = None
+        emit("lisa_active_layers", step=int(step_val), layers=sorted(chosen), total_layers=len(sorted_ids))
+
+    class _LisaLayerCallback(TrainerCallback):
+        def on_train_begin(self, args, state, control, **kwargs):
+            _activate(0)
+            return control
+
+        def on_step_end(self, args, state, control, **kwargs):
+            step = int(getattr(state, "global_step", 0) or 0)
+            if step > 0 and step % 20 == 0:
+                _activate(step)
+            return control
+
+    return _LisaLayerCallback()'''
 
 
 def _render_seq2seq_training_script(
     config: FinetuneJobConfig,
     *,
     dataset_path: str,
+    execution_mode: str = "colab_api",
 ) -> str:
+    is_local = execution_mode == "local"
+    req_pkgs = _LOCAL_SEQ2SEQ_PACKAGES if is_local else _SEQ2SEQ_PACKAGES
     cfg_json = json.dumps(
         {
             "base_model": config.base_model,
@@ -325,13 +430,21 @@ def _render_seq2seq_training_script(
         indent=2,
         ensure_ascii=False,
     )
-    prelude = _render_colab_runtime_prelude(cfg_json, required_packages=_SEQ2SEQ_PACKAGES)
+    prelude = _render_colab_runtime_prelude(
+        cfg_json,
+        required_packages=req_pkgs,
+        auto_install=(not is_local),
+    )
+    layer_helpers = _render_layer_and_dtype_helpers()
     seq2seq_helpers = _render_seq2seq_helpers()
     telemetry_helper = _render_train_telemetry_callback()
     return f'''"""Auto-generated by Data-Forge v2 Studio (Seq2Seq Translation LoRA)."""
 from __future__ import annotations
 
 {prelude}
+
+
+{layer_helpers}
 
 
 {seq2seq_helpers}
@@ -377,9 +490,10 @@ def main() -> None:
         Seq2SeqTrainingArguments,
     )
 
-    emit("loading_model", base_model=CONFIG["base_model"], cuda=torch.cuda.is_available(), architecture="seq2seq")
+    device = _select_device(torch)
+    emit("loading_model", base_model=CONFIG["base_model"], cuda=torch.cuda.is_available(), device=device, architecture="seq2seq")
     tokenizer = load_seq2seq_tokenizer(CONFIG["base_model"], CONFIG["src_lang"], CONFIG["tgt_lang"])
-    model = AutoModelForSeq2SeqLM.from_pretrained(CONFIG["base_model"])
+    model = AutoModelForSeq2SeqLM.from_pretrained(CONFIG["base_model"]).to(device)
     forced_bos_id = resolve_forced_bos_id(tokenizer, CONFIG["tgt_lang"])
     if forced_bos_id is not None and hasattr(model, "config"):
         model.config.forced_bos_token_id = forced_bos_id
@@ -433,12 +547,17 @@ def main() -> None:
         "gradient_accumulation_steps": 2,
         "num_train_epochs": int(CONFIG["epochs"]),
         "learning_rate": float(CONFIG["learning_rate"]),
-        "fp16": bool(torch.cuda.is_available()),
+        "fp16": bool(device == "cuda" and not torch.cuda.is_bf16_supported()),
+        "bf16": bool(device == "cuda" and torch.cuda.is_bf16_supported()),
         "logging_steps": 1,
         "save_strategy": "no",
         "report_to": "none",
         "remove_unused_columns": False,
     }}
+    if "dataloader_pin_memory" in args_sig and device != "cuda":
+        train_kwargs["dataloader_pin_memory"] = False
+    if "use_cpu" in args_sig and device == "cpu":
+        train_kwargs["use_cpu"] = True
     if "predict_with_generate" in args_sig:
         train_kwargs["predict_with_generate"] = False
     training_args = Seq2SeqTrainingArguments(**train_kwargs)
@@ -502,11 +621,17 @@ def render_unsloth_training_script(
     config: FinetuneJobConfig,
     *,
     remote_dataset_path: str | None = None,
+    execution_mode: str = "colab_api",
 ) -> str:
-    """Render an ast-valid Python training script (Unsloth CausalLM or Seq2Seq translation)."""
+    """Render an ast-valid Python training script (Unsloth/PEFT CausalLM or Seq2Seq translation)."""
     dataset_path = remote_dataset_path or Path(config.sft_jsonl_path).name
     if is_seq2seq_translation_model(config.base_model):
-        return _render_seq2seq_training_script(config, dataset_path=dataset_path)
+        return _render_seq2seq_training_script(
+            config,
+            dataset_path=dataset_path,
+            execution_mode=execution_mode,
+        )
+    is_local = execution_mode == "local"
     vaccine_path = Path(config.vaccine_vector_path).name if config.vaccine_vector_path else ""
     cfg_json = json.dumps(
         {
@@ -520,18 +645,31 @@ def render_unsloth_training_script(
             "max_seq_length": config.max_seq_length,
             "batch_size": config.batch_size,
             "vaccine_vector_path": vaccine_path or None,
+            "lisa_layers": int(config.lisa_layers),
         },
         indent=2,
     )
-    prelude = _render_colab_runtime_prelude(cfg_json)
+    prelude = _render_colab_runtime_prelude(
+        cfg_json,
+        required_packages=_LOCAL_CAUSAL_PACKAGES if is_local else _UNSLOTH_PACKAGES,
+        auto_install=(not is_local),
+    )
+    layer_helpers = _render_layer_and_dtype_helpers()
     telemetry_helper = _render_train_telemetry_callback()
+    lisa_helper = _render_lisa_callback_helper()
     return f'''"""Auto-generated by Data-Forge v2 Studio (Apache-2.0 unsloth core)."""
 from __future__ import annotations
 
 {prelude}
 
 
+{layer_helpers}
+
+
 {telemetry_helper}
+
+
+{lisa_helper}
 
 
 def load_sft_records(path: str) -> list[dict[str, object]]:
@@ -546,32 +684,92 @@ def load_sft_records(path: str) -> list[dict[str, object]]:
 
 def main() -> None:
     ensure_dependencies()
-    from unsloth import FastLanguageModel
     import torch
     import trl
     from datasets import Dataset
+    from peft import LoraConfig, TaskType, get_peft_model
+
+    device = _select_device(torch)
+    has_unsloth = device == "cuda" and importlib.util.find_spec("unsloth") is not None
+    used_4bit = False
+    emit("loading_model", base_model=CONFIG["base_model"], cuda=torch.cuda.is_available(), device=device)
+
+    if has_unsloth:
+        from unsloth import FastLanguageModel
+
+        model, tokenizer = FastLanguageModel.from_pretrained(
+            model_name=CONFIG["base_model"],
+            max_seq_length=CONFIG["max_seq_length"],
+            dtype=None,
+            load_in_4bit=True,
+        )
+        model = FastLanguageModel.get_peft_model(
+            model,
+            r=CONFIG["lora_r"],
+            target_modules=[
+                "q_proj", "k_proj", "v_proj", "o_proj",
+                "gate_proj", "up_proj", "down_proj",
+            ],
+            lora_alpha=CONFIG["lora_alpha"],
+            lora_dropout=0,
+            bias="none",
+            use_gradient_checkpointing="unsloth",
+        )
+        used_4bit = True
+    else:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        lower_name = CONFIG["base_model"].lower()
+        if device != "cuda" and ("bnb-4bit" in lower_name or "unsloth-bnb" in lower_name):
+            raise RuntimeError(
+                "BitsAndBytes 4-bit checkpoints require NVIDIA CUDA. On Apple MPS or CPU, select a standard Hugging Face CausalLM ID (e.g., Qwen/Qwen3-0.6B or Qwen/Qwen2.5-3B-Instruct)."
+            )
+        tokenizer = AutoTokenizer.from_pretrained(CONFIG["base_model"])
+        if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+        load_kwargs = {{"torch_dtype": _select_torch_dtype(torch, device)}}
+        if device == "cuda" and importlib.util.find_spec("bitsandbytes") is not None:
+            from transformers import BitsAndBytesConfig
+            from peft import prepare_model_for_kbit_training
+
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=_select_torch_dtype(torch, device),
+                bnb_4bit_use_double_quant=True,
+            )
+            load_kwargs["device_map"] = "auto"
+            used_4bit = True
+            model = AutoModelForCausalLM.from_pretrained(CONFIG["base_model"], **load_kwargs)
+            model = prepare_model_for_kbit_training(model)
+        else:
+            model = AutoModelForCausalLM.from_pretrained(CONFIG["base_model"], **load_kwargs)
+            model = model.to(device)
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+        if hasattr(model, "config") and hasattr(model.config, "use_cache"):
+            model.config.use_cache = False
+        available_linear = [
+            name.rsplit(".", 1)[-1]
+            for name, mod in model.named_modules()
+            if isinstance(mod, torch.nn.Linear)
+        ]
+        preferred = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+        target_modules = [m for m in preferred if m in available_linear] or sorted(set(available_linear) - {{"lm_head"}})
+        lora_cfg = LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=int(CONFIG["lora_r"]),
+            lora_alpha=int(CONFIG["lora_alpha"]),
+            lora_dropout=0,
+            bias="none",
+            target_modules=target_modules,
+        )
+        model = get_peft_model(model, lora_cfg)
+
     from transformers import TrainingArguments
     from trl import SFTTrainer
-
-    emit("loading_model", base_model=CONFIG["base_model"], cuda=torch.cuda.is_available())
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=CONFIG["base_model"],
-        max_seq_length=CONFIG["max_seq_length"],
-        dtype=None,
-        load_in_4bit=True,
-    )
-    model = FastLanguageModel.get_peft_model(
-        model,
-        r=CONFIG["lora_r"],
-        target_modules=[
-            "q_proj", "k_proj", "v_proj", "o_proj",
-            "gate_proj", "up_proj", "down_proj",
-        ],
-        lora_alpha=CONFIG["lora_alpha"],
-        lora_dropout=0,
-        bias="none",
-        use_gradient_checkpointing="unsloth",
-    )
 
     vaccine_handle = None
     vaccine_path = CONFIG.get("vaccine_vector_path")
@@ -580,7 +778,7 @@ def main() -> None:
         direction = torch.tensor(vec_meta["vector"], dtype=torch.float32)
         direction = direction / (direction.norm() + 1e-8)
         layer_idx = int(vec_meta["target_layers"][0])
-        layers = getattr(getattr(model, "model", model), "layers", [])
+        layers = _resolve_layers(model)
         if 0 <= layer_idx < len(layers):
             def _vaccine_hook(_module, _inp, output):
                 hidden = output[0] if isinstance(output, tuple) else output
@@ -595,7 +793,7 @@ def main() -> None:
     rows = load_sft_records(CONFIG["dataset_path"])
     texts = []
     for row in rows:
-        if "messages" in row and hasattr(tokenizer, "apply_chat_template"):
+        if "messages" in row and getattr(tokenizer, "chat_template", None):
             try:
                 rendered = tokenizer.apply_chat_template(
                     row["messages"],
@@ -608,6 +806,14 @@ def main() -> None:
                     row["messages"], tokenize=False, add_generation_prompt=False
                 )
             texts.append(rendered)
+        elif "messages" in row:
+            texts.append(
+                "\\n".join(
+                    f"{{m.get('role', 'user')}}: {{m.get('content', '')}}"
+                    for m in row["messages"]
+                    if isinstance(m, dict)
+                )
+            )
         else:
             texts.append(f"### Instruction:\\n{{row.get('instruction', '')}}\\n\\n### Response:\\n{{row.get('output', '')}}")
     dataset = Dataset.from_dict({{"text": texts}})
@@ -616,20 +822,33 @@ def main() -> None:
     out_dir = Path("dataforge_outputs") / CONFIG["output_name"]
     out_dir.mkdir(parents=True, exist_ok=True)
     sft_sig = inspect.signature(SFTTrainer.__init__).parameters
+    cuda_bf16 = bool(device == "cuda" and torch.cuda.is_bf16_supported())
+    ta_sig = inspect.signature(TrainingArguments.__init__).parameters
+    batch_sz = max(1, int(CONFIG["batch_size"]))
+    grad_accum = 1 if len(dataset) <= (batch_sz * 4) else (2 if len(dataset) <= (batch_sz * 16) else 4)
+    eff_batch = batch_sz * grad_accum
+    steps_per_epoch = max(1, (len(dataset) + eff_batch - 1) // eff_batch)
+    total_steps = max(1, steps_per_epoch * max(1, int(CONFIG["epochs"])))
+    warmup_steps = 0 if total_steps < 5 else min(5, total_steps // 5)
     common_args = {{
-        "per_device_train_batch_size": CONFIG["batch_size"],
-        "gradient_accumulation_steps": 4,
-        "warmup_steps": min(5, max(1, len(dataset) // 8)),
+        "per_device_train_batch_size": batch_sz,
+        "gradient_accumulation_steps": grad_accum,
+        "warmup_steps": warmup_steps,
         "num_train_epochs": CONFIG["epochs"],
         "learning_rate": CONFIG["learning_rate"],
-        "fp16": not torch.cuda.is_bf16_supported(),
-        "bf16": torch.cuda.is_bf16_supported(),
+        "fp16": bool(device == "cuda" and not cuda_bf16),
+        "bf16": cuda_bf16,
+        "optim": "paged_adamw_8bit" if used_4bit else "adamw_torch",
         "logging_steps": 1,
         "output_dir": str(out_dir / "checkpoints"),
         "report_to": "none",
     }}
+    if device != "cuda":
+        common_args["dataloader_pin_memory"] = False
     if hasattr(trl, "SFTConfig") and "args" in sft_sig:
         cfg_sig = inspect.signature(trl.SFTConfig.__init__).parameters
+        if device == "cpu" and ("use_cpu" in cfg_sig or "use_cpu" in ta_sig):
+            common_args["use_cpu"] = True
         if "dataset_text_field" in cfg_sig:
             common_args["dataset_text_field"] = "text"
         if "max_seq_length" in cfg_sig:
@@ -638,6 +857,8 @@ def main() -> None:
             common_args["max_length"] = CONFIG["max_seq_length"]
         training_args = trl.SFTConfig(**common_args)
     else:
+        if device == "cpu" and "use_cpu" in ta_sig:
+            common_args["use_cpu"] = True
         training_args = TrainingArguments(**common_args)
 
     trainer_kwargs = {{"model": model, "train_dataset": dataset, "args": training_args}}
@@ -649,13 +870,17 @@ def main() -> None:
         trainer_kwargs["dataset_text_field"] = "text"
     if "max_seq_length" in sft_sig:
         trainer_kwargs["max_seq_length"] = CONFIG["max_seq_length"]
-    telemetry_cb = _build_telemetry_callback()
+    callbacks = [_build_telemetry_callback()]
+    lisa_k = int(CONFIG.get("lisa_layers") or 0)
+    if lisa_k > 0:
+        callbacks.append(_build_lisa_callback(model, lisa_k))
     if "callbacks" in sft_sig:
-        trainer_kwargs["callbacks"] = [telemetry_cb]
+        trainer_kwargs["callbacks"] = callbacks
 
     trainer = SFTTrainer(**trainer_kwargs)
     if "callbacks" not in sft_sig and hasattr(trainer, "add_callback"):
-        trainer.add_callback(telemetry_cb)
+        for cb in callbacks:
+            trainer.add_callback(cb)
     emit("training_started", epochs=CONFIG["epochs"], lora_r=CONFIG["lora_r"])
     stats = trainer.train()
     if vaccine_handle is not None:
@@ -767,8 +992,10 @@ def _render_seq2seq_adapter_compare_script(
     max_new_tokens: int,
     src_lang: str,
     tgt_lang: str,
+    execution_mode: str = "colab_api",
 ) -> str:
     prompt_list = list(prompts)
+    is_local = execution_mode == "local"
     cfg_json = json.dumps(
         {
             "base_model": base_model,
@@ -782,13 +1009,21 @@ def _render_seq2seq_adapter_compare_script(
         indent=2,
         ensure_ascii=False,
     )
-    prelude = _render_colab_runtime_prelude(cfg_json, required_packages=_SEQ2SEQ_PACKAGES)
+    prelude = _render_colab_runtime_prelude(
+        cfg_json,
+        required_packages=_LOCAL_SEQ2SEQ_PACKAGES if is_local else _SEQ2SEQ_PACKAGES,
+        auto_install=(not is_local),
+    )
+    layer_helpers = _render_layer_and_dtype_helpers()
     extract_helper = _render_extract_adapter_helper()
     seq2seq_helpers = _render_seq2seq_helpers()
     return f'''"""Auto-generated by Data-Forge v2 Eval Lab (Seq2Seq Base vs LoRA Adapter)."""
 from __future__ import annotations
 
 {prelude}
+
+
+{layer_helpers}
 
 
 {extract_helper}
@@ -800,7 +1035,7 @@ from __future__ import annotations
 def generate_translation(model, tokenizer, source_text: str, max_tokens: int, forced_bos_id: int | None) -> str:
     import torch
 
-    device = getattr(model, "device", "cuda" if torch.cuda.is_available() else "cpu")
+    device = getattr(model, "device", _select_device(torch))
     inputs = tokenizer([source_text], return_tensors="pt", truncation=True, max_length=512).to(device)
     gen_kwargs = {{
         "max_new_tokens": max_tokens,
@@ -822,8 +1057,9 @@ def main() -> None:
 
     adapter_dir = extract_adapter_safe(CONFIG["adapter_zip_name"], Path("eval_adapter"))
     eval_prompts = list(CONFIG.get("prompts") or [CONFIG["prompt"]])
-    emit("loading_model", base_model=CONFIG["base_model"], cuda=torch.cuda.is_available(), architecture="seq2seq", prompt_count=len(eval_prompts))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device_name = _select_device(torch)
+    emit("loading_model", base_model=CONFIG["base_model"], cuda=torch.cuda.is_available(), device=device_name, architecture="seq2seq", prompt_count=len(eval_prompts))
+    device = torch.device(device_name)
     tokenizer = load_seq2seq_tokenizer(CONFIG["base_model"], CONFIG["src_lang"], CONFIG["tgt_lang"])
     forced_bos_id = resolve_forced_bos_id(tokenizer, CONFIG["tgt_lang"])
     model = AutoModelForSeq2SeqLM.from_pretrained(CONFIG["base_model"]).to(device)
@@ -879,8 +1115,9 @@ def render_adapter_compare_script(
     max_new_tokens: int = 192,
     src_lang: str = "jpn_Jpan",
     tgt_lang: str = "vie_Latn",
+    execution_mode: str = "colab_api",
 ) -> str:
-    """Render Colab GPU script comparing base model vs trained LoRA adapter output."""
+    """Render Colab or local script comparing base model vs trained LoRA adapter output."""
     require_text(base_model, "base_model", max_chars=256)
     require_text(adapter_zip_path, "adapter_zip_path", max_chars=2048)
     eval_prompts = normalize_prompt_batch(prompt, prompts)
@@ -888,6 +1125,7 @@ def render_adapter_compare_script(
     if tokens < 16 or tokens > 1024:
         raise StudioError("DF618", "max_new_tokens must be between 16 and 1024")
     adapter_zip_name = Path(adapter_zip_path).name
+    is_local = execution_mode == "local"
     if is_seq2seq_translation_model(base_model):
         return _render_seq2seq_adapter_compare_script(
             base_model=base_model,
@@ -896,6 +1134,7 @@ def render_adapter_compare_script(
             max_new_tokens=tokens,
             src_lang=src_lang,
             tgt_lang=tgt_lang,
+            execution_mode=execution_mode,
         )
     cfg_json = json.dumps(
         {
@@ -908,12 +1147,21 @@ def render_adapter_compare_script(
         indent=2,
         ensure_ascii=False,
     )
-    prelude = _render_colab_runtime_prelude(cfg_json)
+    local_pkgs = ("torch", "transformers", "peft", "accelerate", "safetensors")
+    prelude = _render_colab_runtime_prelude(
+        cfg_json,
+        required_packages=local_pkgs if is_local else _UNSLOTH_PACKAGES,
+        auto_install=(not is_local),
+    )
+    layer_helpers = _render_layer_and_dtype_helpers()
     extract_helper = _render_extract_adapter_helper()
     return f'''"""Auto-generated by Data-Forge v2 Eval Lab (Base vs LoRA Adapter)."""
 from __future__ import annotations
 
 {prelude}
+
+
+{layer_helpers}
 
 
 {extract_helper}
@@ -946,7 +1194,7 @@ def format_eval_prompt(tokenizer, raw_prompt: str) -> str:
 def generate_text(model, tokenizer, formatted_prompt: str, max_tokens: int) -> str:
     import torch
 
-    device = getattr(model, "device", "cuda" if torch.cuda.is_available() else "cpu")
+    device = getattr(model, "device", _select_device(torch))
     inputs = tokenizer([formatted_prompt], return_tensors="pt").to(device)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     with torch.no_grad():
@@ -963,15 +1211,18 @@ def generate_text(model, tokenizer, formatted_prompt: str, max_tokens: int) -> s
 
 def main() -> None:
     ensure_dependencies()
-    from unsloth import FastLanguageModel
     import torch
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     adapter_dir = extract_adapter_safe(CONFIG["adapter_zip_name"], Path("eval_adapter"))
     eval_prompts = list(CONFIG.get("prompts") or [CONFIG["prompt"]])
-    emit("loading_model", base_model=CONFIG["base_model"], cuda=torch.cuda.is_available(), prompt_count=len(eval_prompts))
-    if torch.cuda.is_available():
+    device = _select_device(torch)
+    has_unsloth = device == "cuda" and importlib.util.find_spec("unsloth") is not None
+    emit("loading_model", base_model=CONFIG["base_model"], cuda=torch.cuda.is_available(), device=device, prompt_count=len(eval_prompts))
+    if has_unsloth:
+        from unsloth import FastLanguageModel
+
         model, tokenizer = FastLanguageModel.from_pretrained(
             model_name=CONFIG["base_model"],
             max_seq_length=2048,
@@ -1007,12 +1258,22 @@ def main() -> None:
                 for fmt_p in formatted_ft
             ]
     else:
+        lower_name = CONFIG["base_model"].lower()
+        if device != "cuda" and ("bnb-4bit" in lower_name or "unsloth-bnb" in lower_name):
+            raise RuntimeError(
+                "BitsAndBytes 4-bit checkpoints require NVIDIA CUDA. On Apple MPS or CPU, select a standard Hugging Face CausalLM ID."
+            )
         tokenizer = AutoTokenizer.from_pretrained(CONFIG["base_model"])
-        model = AutoModelForCausalLM.from_pretrained(CONFIG["base_model"])
+        if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+        model = AutoModelForCausalLM.from_pretrained(
+            CONFIG["base_model"],
+            torch_dtype=_select_torch_dtype(torch, device),
+        ).to(device)
         model.eval()
         formatted_list = [format_eval_prompt(tokenizer, p_item) for p_item in eval_prompts]
         base_outputs = [generate_text(model, tokenizer, fmt_p, CONFIG["max_new_tokens"]) for fmt_p in formatted_list]
-        peft_model = PeftModel.from_pretrained(model, str(adapter_dir))
+        peft_model = PeftModel.from_pretrained(model, str(adapter_dir)).to(device)
         peft_model.eval()
         ft_outputs = [
             generate_text(peft_model, tokenizer, fmt_p, CONFIG["max_new_tokens"])
@@ -1147,8 +1408,9 @@ def render_model_export_script(
     bake_mode: BakeMode = "none",
     alpha: float = 1.0,
     output_name: str = "dataforge_model",
+    execution_mode: str = "colab_api",
 ) -> str:
-    """Render Colab GPU script merging LoRA / baking steering into standalone HF or GGUF weights."""
+    """Render Colab or local script merging LoRA / baking steering into standalone HF or GGUF weights."""
     require_text(base_model, "base_model", max_chars=256)
     if export_format not in {"hf_merged", "gguf_q4_k_m", "gguf_q8_0", "gguf_f16"}:
         raise StudioError("DF618", f"Unsupported export_format: {export_format}")
@@ -1183,8 +1445,15 @@ def render_model_export_script(
     hint = default_local_run_hint(base_model=base_model, export_format=export_format, output_name=slug)
     quant_method = _GGUF_QUANT_METHODS.get(export_format)
     lowered = base_model.lower()
+    is_local = execution_mode == "local"
     if seq2seq:
-        req_pkgs: tuple[str, ...] = ("transformers", "peft", "accelerate", "sentencepiece", "safetensors")
+        req_pkgs: tuple[str, ...] = (
+            ("torch", "transformers", "peft", "accelerate", "safetensors")
+            if is_local
+            else ("transformers", "peft", "accelerate", "sentencepiece", "safetensors")
+        )
+    elif is_local:
+        req_pkgs = ("torch", "transformers", "peft", "accelerate", "safetensors")
     elif export_format != "hf_merged":
         req_pkgs = ("unsloth", "peft", "accelerate", "safetensors")
     elif "bnb" in lowered or "4bit" in lowered:
@@ -1208,7 +1477,11 @@ def render_model_export_script(
         indent=2,
         ensure_ascii=False,
     )
-    prelude = _render_colab_runtime_prelude(cfg_json, required_packages=req_pkgs)
+    prelude = _render_colab_runtime_prelude(
+        cfg_json,
+        required_packages=req_pkgs,
+        auto_install=(not is_local),
+    )
     extract_helper = _render_extract_adapter_helper()
     layer_helpers = _render_layer_and_dtype_helpers()
     return f'''"""Auto-generated by Data-Forge v2 Standalone Local Model Exporter."""
@@ -1231,6 +1504,7 @@ def main() -> None:
     from transformers import AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoTokenizer
 
     slug = CONFIG["slug"]
+    device = _select_device(torch)
     exports_dir = Path("dataforge_exports")
     exports_dir.mkdir(parents=True, exist_ok=True)
     stage_dir = exports_dir / f"{{slug}}_merged_hf"
@@ -1243,6 +1517,7 @@ def main() -> None:
         export_format=CONFIG["export_format"],
         bake_mode=CONFIG["bake_mode"],
         output_name=slug,
+        device=device,
     )
 
     if CONFIG["is_seq2seq"]:
@@ -1258,10 +1533,14 @@ def main() -> None:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     else:
+        if device != "cuda" and ("bnb-4bit" in CONFIG["base_model"].lower() or "unsloth-bnb" in CONFIG["base_model"].lower()):
+            raise RuntimeError(
+                "BitsAndBytes 4-bit checkpoints require NVIDIA CUDA. On Apple MPS or CPU, select a standard Hugging Face CausalLM ID."
+            )
         if CONFIG.get("adapter_zip_name"):
             adapter_dir = extract_adapter_safe(CONFIG["adapter_zip_name"], Path("export_adapter"))
             used_unsloth_merge = False
-            if torch.cuda.is_available() and importlib.util.find_spec("unsloth") is not None:
+            if device == "cuda" and importlib.util.find_spec("unsloth") is not None:
                 try:
                     from unsloth import FastLanguageModel
 
@@ -1283,7 +1562,7 @@ def main() -> None:
                 tokenizer = AutoTokenizer.from_pretrained(CONFIG["base_model"])
                 base = AutoModelForCausalLM.from_pretrained(
                     CONFIG["base_model"],
-                    torch_dtype=_select_torch_dtype(torch),
+                    torch_dtype=_select_torch_dtype(torch, device),
                 )
                 peft_model = PeftModel.from_pretrained(base, str(adapter_dir))
                 merged = peft_model.merge_and_unload()
@@ -1297,7 +1576,7 @@ def main() -> None:
             tokenizer = AutoTokenizer.from_pretrained(CONFIG["base_model"])
             base = AutoModelForCausalLM.from_pretrained(
                 CONFIG["base_model"],
-                torch_dtype=_select_torch_dtype(torch),
+                torch_dtype=_select_torch_dtype(torch, device),
             )
             base.save_pretrained(str(stage_dir))
             tokenizer.save_pretrained(str(stage_dir))
@@ -1316,25 +1595,41 @@ def main() -> None:
 
             model = AutoModelForCausalLM.from_pretrained(
                 str(stage_dir),
-                torch_dtype=_select_torch_dtype(torch),
-                device_map="auto" if torch.cuda.is_available() else None,
+                torch_dtype=_select_torch_dtype(torch, device),
+                device_map="auto" if device == "cuda" else None,
             )
             layers = _resolve_layers(model)
-            target_layers = vec_meta.get("target_layers") or []
+            target_layers = [int(x) for x in (vec_meta.get("target_layers") or []) if 0 <= int(x) < len(layers)]
             default_layer = int(round((len(layers) - 1) * float(vec_meta.get("layer_fraction", 0.6))))
-            layer_idx = max(0, min(len(layers) - 1, int(target_layers[0]) if target_layers else default_layer))
+            layer_idx = max(0, min(len(layers) - 1, target_layers[0] if target_layers else default_layer))
+            bake_layers = (
+                target_layers
+                if len(target_layers) > 1
+                else [i for i in range(max(0, layer_idx - 2), min(len(layers), layer_idx + 3))]
+            )
 
             if CONFIG["bake_mode"] == "orthogonalize":
-                for mod in (
-                    getattr(getattr(layers[layer_idx], "mlp", None), "down_proj", None),
-                    getattr(getattr(layers[layer_idx], "self_attn", None), "o_proj", None),
-                ):
-                    if mod is not None and getattr(mod, "weight", None) is not None:
-                        with torch.no_grad():
-                            d = unit_direction.to(device=mod.weight.device, dtype=mod.weight.dtype)
-                            coeff = d.unsqueeze(0) @ mod.weight
-                            mod.weight.sub_(d.unsqueeze(1) @ coeff)
-                emit("weights_baked", bake_mode="orthogonalize", layer_index=layer_idx)
+                tensors_modified = 0
+                for b_idx in bake_layers:
+                    for mod in (
+                        getattr(getattr(layers[b_idx], "mlp", None), "down_proj", None),
+                        getattr(getattr(layers[b_idx], "mlp", None), "c_proj", None),
+                        getattr(getattr(layers[b_idx], "self_attn", None), "o_proj", None),
+                        getattr(getattr(layers[b_idx], "attn", None), "c_proj", None),
+                    ):
+                        if mod is not None and getattr(mod, "weight", None) is not None and mod.weight.shape[0] == unit_direction.numel():
+                            with torch.no_grad():
+                                d = unit_direction.to(device=mod.weight.device, dtype=mod.weight.dtype)
+                                coeff = d.unsqueeze(0) @ mod.weight
+                                mod.weight.sub_(d.unsqueeze(1) @ coeff)
+                            tensors_modified += 1
+                emit(
+                    "weights_baked",
+                    bake_mode="orthogonalize",
+                    layer_index=layer_idx,
+                    layers_modified=bake_layers,
+                    tensors_modified=tensors_modified,
+                )
             elif CONFIG["bake_mode"] == "bias_shift":
                 down_proj = getattr(getattr(layers[layer_idx], "mlp", None), "down_proj", None)
                 if down_proj is not None:
@@ -1348,12 +1643,20 @@ def main() -> None:
                                 model.config.mlp_bias = True
                         else:
                             down_proj.bias.add_(shift)
+                    persisted = bool(had_bias or getattr(model.config, "mlp_bias", False))
+                    model_type = str(getattr(model.config, "model_type", "") or "unknown")
+                    bake_warning = (
+                        f"Synthesized down_proj.bias on layer {{layer_idx}} (model_type={{model_type}}) without architecture mlp_bias support; transformers.AutoModelForCausalLM.from_pretrained() will ignore it as unexpected_keys. Use bake_mode='orthogonalize' for persistent reload."
+                        if not persisted
+                        else ""
+                    )
                     emit(
                         "weights_baked",
                         bake_mode="bias_shift",
                         layer_index=layer_idx,
                         bias_created=(not had_bias),
                         mlp_bias_persisted=bool(had_bias or getattr(model.config, "mlp_bias", False)),
+                        warning=bake_warning,
                     )
 
             model.save_pretrained(str(stage_dir))
@@ -1364,7 +1667,22 @@ def main() -> None:
                 torch.cuda.empty_cache()
 
     if CONFIG["export_format"] == "hf_merged":
-        archive_path = Path(shutil.make_archive(str(exports_dir / f"{{slug}}_hf_merged"), "zip", str(stage_dir)))
+        if os.environ.get("DATAFORGE_LOCAL_MODE") == "1":
+            dir_bytes = sum(item.stat().st_size for item in stage_dir.rglob("*") if item.is_file())
+            emit(
+                "model_exported",
+                export_format="hf_merged",
+                artifact_path=str(stage_dir),
+                size_bytes=int(dir_bytes),
+                is_directory=True,
+                local_run_hint=CONFIG["local_run_hint"],
+            )
+            return
+        archive_path = exports_dir / f"{{slug}}_hf_merged.zip"
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for item in sorted(stage_dir.rglob("*")):
+                if item.is_file() and not item.is_symlink():
+                    zf.write(item, arcname=item.relative_to(stage_dir).as_posix())
         emit(
             "model_exported",
             export_format="hf_merged",
@@ -1374,6 +1692,10 @@ def main() -> None:
         )
         return
 
+    if device != "cuda" or importlib.util.find_spec("unsloth") is None:
+        raise RuntimeError(
+            "GGUF conversion requires NVIDIA CUDA + 'unsloth'. Use export_format='hf_merged' on Apple MPS/CPU (then convert with mlx_lm or llama.cpp), or run on Google Colab."
+        )
     from unsloth import FastLanguageModel
 
     quant = str(CONFIG["quant_method"])

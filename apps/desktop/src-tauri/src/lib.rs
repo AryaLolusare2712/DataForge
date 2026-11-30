@@ -2591,6 +2591,23 @@ fn validate_regular_file_with_exts(
         .ok_or_else(|| DesktopDiagnostic::new("DF103"))
 }
 
+fn validate_checkpoint_or_file_with_exts(
+    path: &Path,
+    allowed_exts: &[&str],
+) -> Result<String, DesktopDiagnostic> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| DesktopDiagnostic::new("DF102"))?;
+    if !path.is_absolute() || metadata.file_type().is_symlink() {
+        return Err(DesktopDiagnostic::new("DF103"));
+    }
+    if metadata.is_dir() {
+        return path
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| DesktopDiagnostic::new("DF103"));
+    }
+    validate_regular_file_with_exts(path, allowed_exts)
+}
+
 #[tauri::command]
 fn studio_overview(
     app: tauri::AppHandle,
@@ -2618,6 +2635,8 @@ fn studio_colab_configure(
     default_spec: String,
     execution_mode: String,
     allow_gpu_fallback: Option<bool>,
+    local_python: Option<String>,
+    local_device: Option<String>,
 ) -> Result<Value, DesktopDiagnostic> {
     let mut payload = serde_json::json!({
         "client_id": client_id,
@@ -2632,12 +2651,43 @@ fn studio_colab_configure(
             );
         }
     }
+    if let Some(py) = local_python {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("local_python".to_string(), Value::String(py));
+        }
+    }
+    if let Some(dev) = local_device {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("local_device".to_string(), Value::String(dev));
+        }
+    }
     workspace_data_request(
         &app,
         state.inner(),
         preferences.inner(),
         "studio.colab.configure",
         payload,
+    )
+}
+
+#[tauri::command]
+fn studio_local_probe(
+    app: tauri::AppHandle,
+    state: State<'_, Mutex<Bridge>>,
+    preferences: State<'_, Mutex<WorkspacePreference>>,
+    python_executable: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    if let Some(py) = python_executable.filter(|s| !s.trim().is_empty()) {
+        payload.insert("python_executable".to_owned(), Value::String(py));
+    }
+    workspace_request_with_timeout(
+        &app,
+        state.inner(),
+        preferences.inner(),
+        "studio.local.probe",
+        Value::Object(payload),
+        URL_INSPECT_TIMEOUT,
     )
 }
 
@@ -2811,6 +2861,7 @@ fn studio_pairs_from_dataset(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn studio_finetune_launch(
     app: tauri::AppHandle,
     state: State<'_, Mutex<Bridge>>,
@@ -2823,22 +2874,29 @@ fn studio_finetune_launch(
     runtime_spec: String,
     execution_mode: String,
     vaccine_vector_id: String,
+    lisa_layers: Option<String>,
 ) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("base_model".to_owned(), Value::String(base_model));
+    payload.insert(
+        "manifest_artifact_id".to_owned(),
+        Value::String(manifest_artifact_id),
+    );
+    payload.insert("epochs".to_owned(), Value::String(epochs));
+    payload.insert("lora_r".to_owned(), Value::String(lora_r));
+    payload.insert("learning_rate".to_owned(), Value::String(learning_rate));
+    payload.insert("runtime_spec".to_owned(), Value::String(runtime_spec));
+    payload.insert("execution_mode".to_owned(), Value::String(execution_mode));
+    payload.insert("vaccine_vector_id".to_owned(), Value::String(vaccine_vector_id));
+    if let Some(lisa) = lisa_layers.filter(|s| !s.trim().is_empty()) {
+        payload.insert("lisa_layers".to_owned(), Value::String(lisa));
+    }
     workspace_long_request(
         &app,
         state.inner(),
         preferences.inner(),
         "studio.finetune.launch",
-        serde_json::json!({
-            "base_model": base_model,
-            "manifest_artifact_id": manifest_artifact_id,
-            "epochs": epochs,
-            "lora_r": lora_r,
-            "learning_rate": learning_rate,
-            "runtime_spec": runtime_spec,
-            "execution_mode": execution_mode,
-            "vaccine_vector_id": vaccine_vector_id,
-        }),
+        Value::Object(payload),
     )
 }
 
@@ -2978,7 +3036,7 @@ fn studio_weights_inspect(
         payload.insert("run_id".to_owned(), Value::String(id));
     }
     if let Some(raw_path) = path.filter(|s| !s.trim().is_empty()) {
-        let valid_path = validate_regular_file_with_exts(Path::new(&raw_path), &[".safetensors", ".zip"])?;
+        let valid_path = validate_checkpoint_or_file_with_exts(Path::new(&raw_path), &[".safetensors", ".zip"])?;
         payload.insert("path".to_owned(), Value::String(valid_path));
     }
     workspace_request_with_timeout(
@@ -3026,6 +3084,52 @@ fn studio_weights_edit(
         "studio.weights.edit",
         Value::Object(payload),
         WEIGHTS_OP_TIMEOUT,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn studio_weights_stream_bake(
+    app: tauri::AppHandle,
+    state: State<'_, Mutex<Bridge>>,
+    preferences: State<'_, Mutex<WorkspacePreference>>,
+    source_path: String,
+    mode: String,
+    vector_id: Option<String>,
+    output_name: Option<String>,
+    alpha: Option<String>,
+    layer_indices: Option<String>,
+    target_submodules: Option<String>,
+    layer_scale: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let valid_src = validate_checkpoint_or_file_with_exts(Path::new(source_path.trim()), &[".safetensors"])?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("source_path".to_owned(), Value::String(valid_src));
+    payload.insert("mode".to_owned(), Value::String(mode));
+    if let Some(vid) = vector_id.filter(|s| !s.trim().is_empty()) {
+        payload.insert("vector_id".to_owned(), Value::String(vid));
+    }
+    if let Some(out) = output_name.filter(|s| !s.trim().is_empty()) {
+        payload.insert("output_name".to_owned(), Value::String(out));
+    }
+    if let Some(a) = alpha.filter(|s| !s.trim().is_empty()) {
+        payload.insert("alpha".to_owned(), Value::String(a));
+    }
+    if let Some(layers) = layer_indices.filter(|s| !s.trim().is_empty()) {
+        payload.insert("layer_indices".to_owned(), Value::String(layers));
+    }
+    if let Some(subs) = target_submodules.filter(|s| !s.trim().is_empty()) {
+        payload.insert("target_submodules".to_owned(), Value::String(subs));
+    }
+    if let Some(scale) = layer_scale.filter(|s| !s.trim().is_empty()) {
+        payload.insert("layer_scale".to_owned(), Value::String(scale));
+    }
+    workspace_long_request(
+        &app,
+        state.inner(),
+        preferences.inner(),
+        "studio.weights.stream_bake",
+        Value::Object(payload),
     )
 }
 
@@ -3170,6 +3274,7 @@ pub fn run() {
             studio_colab_configure,
             studio_colab_login,
             studio_colab_specs,
+            studio_local_probe,
             studio_import_pairs_file,
             studio_pairs_list,
             studio_pairs_add,
@@ -3182,6 +3287,7 @@ pub fn run() {
             studio_model_export,
             studio_weights_inspect,
             studio_weights_edit,
+            studio_weights_stream_bake,
             studio_vector_inspect,
             studio_vector_edit,
             studio_runs_list,

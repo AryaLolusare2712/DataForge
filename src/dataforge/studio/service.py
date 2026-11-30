@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shlex
 import stat
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -35,6 +36,7 @@ from .finetune import (
     write_model_export_notebook,
     write_unsloth_notebook,
 )
+from .local import probe_local_compute, resolve_local_python, run_local_script
 from .models import (
     DEFAULT_BASE_MODELS,
     FROZEN_TRACK_B_MODULES,
@@ -44,6 +46,7 @@ from .models import (
     ColabConfig,
     ExecutionMode,
     ExportFormat,
+    LocalDevicePreference,
     SteeringComparisonResult,
     SteeringVectorArtifact,
     StudioError,
@@ -68,11 +71,14 @@ from .steering import (
 from .weights import (
     edit_adapter_weights,
     edit_steering_vector,
+    inspect_checkpoint_directory,
     inspect_steering_vector,
     inspect_weights_artifact,
+    stream_bake_checkpoint_weights,
 )
 
 ColabClientFactory = Callable[[str], ColabApiClient]
+LocalRunner = Callable[..., dict[str, Any]]
 
 _TOKEN_SECRET_RE = re.compile(r"(ya29\.|1//)[A-Za-z0-9\-._~+/]+=*")
 _AUTH_HEADER_RE = re.compile(r"(?i)(bearer\s+|client_secret\s*[:=]\s*)\S+")
@@ -98,6 +104,14 @@ def _to_jupyter_contents_path(remote_path: str, *, in_colab: bool) -> str:
 
 
 _EXPORT_DIRECT_DOWNLOAD_CAP_BYTES = 512 * 1024 * 1024
+
+
+def _extract_bake_warning(events: Sequence[Mapping[str, Any]]) -> str:
+    baked_ev = next(
+        (ev for ev in reversed(events) if isinstance(ev, Mapping) and ev.get("stage") == "weights_baked"),
+        {},
+    )
+    return str(baked_ev.get("warning") or "").strip()
 
 
 def _build_eval_batch(
@@ -161,6 +175,7 @@ class StudioService:
         workspace: str | Path,
         *,
         colab_client_factory: ColabClientFactory | None = None,
+        local_runner: LocalRunner | None = None,
     ) -> None:
         self.workspace = Path(workspace)
         self.studio_dir = self.workspace / "studio"
@@ -175,6 +190,7 @@ class StudioService:
         self._colab_client_factory = colab_client_factory or (
             lambda token: ColabApiClient(token)
         )
+        self._local_runner = local_runner or run_local_script
 
     def get_config(self) -> ColabConfig:
         if not self.config_path.is_file():
@@ -236,8 +252,16 @@ class StudioService:
         default_spec: str,
         execution_mode: ExecutionMode,
         allow_gpu_fallback: bool | None = None,
+        local_python: str | None = None,
+        local_device: LocalDevicePreference | None = None,
     ) -> dict[str, Any]:
         prev = self.get_config()
+        resolved_local_py = prev.local_python if local_python is None else str(local_python).strip()
+        resolved_local_dev = (
+            prev.local_device
+            if local_device is None
+            else (str(local_device).strip().lower() or "auto")
+        )
         cfg = ColabConfig(
             client_id=client_id.strip(),
             default_spec=require_text(default_spec, "default_spec", max_chars=64),
@@ -249,9 +273,22 @@ class StudioService:
                 if allow_gpu_fallback is None
                 else bool(allow_gpu_fallback)
             ),
+            local_python=resolved_local_py,
+            local_device=resolved_local_dev,  # type: ignore[arg-type]
         )
         self._save_config(cfg)
         return self.colab_status()
+
+    def local_probe(self, *, python_executable: str = "") -> dict[str, Any]:
+        cfg = self.get_config()
+        target_py = str(python_executable or "").strip() or cfg.local_python
+        report = probe_local_compute(target_py)
+        return {
+            **report,
+            "configured_local_python": cfg.local_python,
+            "configured_local_device": cfg.local_device,
+            "execution_mode": cfg.execution_mode,
+        }
 
     def colab_login(
         self,
@@ -317,6 +354,8 @@ class StudioService:
             byo_account_only=True,
             keep_alive=False,
             allow_gpu_fallback=cfg.allow_gpu_fallback,
+            local_python=cfg.local_python,
+            local_device=cfg.local_device,
         )
         self._save_config(updated)
         return self.colab_status()
@@ -443,11 +482,16 @@ class StudioService:
         pairs = self.pair_store.list_pairs()
         vectors = self.vectors_list()["vectors"]
         runs = self.runs_list()["runs"]
+        colab_st = self.colab_status()
         return {
             "pillars": {k: list(v) for k, v in STUDIO_PILLARS.items()},
             "frozen_modules": list(FROZEN_TRACK_B_MODULES),
             "base_models": list(DEFAULT_BASE_MODELS),
-            "colab": self.colab_status(),
+            "colab": colab_st,
+            "local": {
+                "local_python": colab_st.get("local_python", ""),
+                "local_device": colab_st.get("local_device", "auto"),
+            },
             "datasets": datasets,
             "counts": {
                 "datasets": len(datasets),
@@ -462,12 +506,36 @@ class StudioService:
     def _resolve_execution(self, requested_mode: ExecutionMode | None) -> tuple[ExecutionMode, str | None]:
         cfg = self.get_config()
         mode: ExecutionMode = requested_mode or cfg.execution_mode
-        if mode not in {"colab_api", "notebook_fallback"}:
-            raise StudioError("DF618", "execution_mode must be colab_api or notebook_fallback")
-        if mode == "notebook_fallback":
+        if mode not in {"colab_api", "notebook_fallback", "local"}:
+            raise StudioError("DF618", "execution_mode must be colab_api, notebook_fallback, or local")
+        if mode in {"notebook_fallback", "local"}:
             return mode, None
         token = self.token_store.ensure_fresh_access_token(client_id=cfg.client_id)
         return mode, token
+
+    def _run_local_compute(
+        self,
+        *,
+        uploads: Sequence[tuple[str, bytes]],
+        script: str,
+        job_tag: str,
+        download_dir: Path | None = None,
+        on_stage: Callable[[str], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.get_config()
+        work_dir = self.studio_dir / "local_work" / job_tag
+        return self._local_runner(
+            script=script,
+            work_dir=work_dir,
+            uploads=uploads,
+            python_executable=cfg.local_python,
+            job_tag=job_tag,
+            device_preference=cfg.local_device,
+            download_dir=download_dir,
+            on_stage=on_stage,
+            on_event=on_event,
+        )
 
     def _run_remote_colab(
         self,
@@ -671,6 +739,10 @@ class StudioService:
         remote_res: Mapping[str, Any],
     ) -> str:
         final_spec = str(remote_res.get("resolved_runtime_spec") or requested_spec)
+        if remote_res.get("local_compute"):
+            summary["local_compute"] = True
+            summary["gpu_auto_shutdown"] = False
+            return final_spec
         summary["gpu_auto_shutdown"] = bool(remote_res.get("gpu_auto_shutdown"))
         if final_spec != requested_spec:
             summary["requested_runtime_spec"] = requested_spec
@@ -721,11 +793,16 @@ class StudioService:
         execution_mode: ExecutionMode | None = None,
         vaccine_vector_id: str | None = None,
         output_name: str | None = None,
+        lisa_layers: int = 0,
         async_mode: bool = False,
     ) -> dict[str, Any]:
         cfg = self.get_config()
         resolved_mode, token = self._resolve_execution(execution_mode)
-        resolved_spec = runtime_spec or cfg.default_spec
+        resolved_spec = (
+            f"local_{cfg.local_device}"
+            if resolved_mode == "local"
+            else (runtime_spec or cfg.default_spec)
+        )
 
         sft_bundle = export_unsloth_sft_jsonl(
             self.workspace,
@@ -746,6 +823,7 @@ class StudioService:
                 "epochs": epochs,
                 "lora_r": lora_r,
                 "lr": learning_rate,
+                "lisa_layers": int(lisa_layers),
                 "ts": now,
             },
         )
@@ -759,8 +837,9 @@ class StudioService:
             learning_rate=learning_rate,
             runtime_spec=resolved_spec,
             vaccine_vector_path=vaccine_vec_path,
+            lisa_layers=int(lisa_layers),
         )
-        script_text = render_unsloth_training_script(ft_cfg)
+        script_text = render_unsloth_training_script(ft_cfg, execution_mode=resolved_mode)
         script_path = self.scripts_dir / f"{run_id}_unsloth.py"
         atomic_write_text(script_path, script_text)
         nb_path = write_unsloth_notebook(ft_cfg, self.notebooks_dir / f"{run_id}_unsloth.ipynb")
@@ -777,6 +856,8 @@ class StudioService:
             "record_count": sft_bundle.record_count,
             "vaccine_vector_id": vaccine_vector_id,
         }
+        if int(lisa_layers) > 0:
+            base_cfg_summary["lisa_layers"] = int(lisa_layers)
 
         def _make_record(
             cur_status: str,
@@ -786,18 +867,25 @@ class StudioService:
             error: str | None = None,
             actual_runtime_spec: str | None = None,
             gpu_auto_shutdown: bool = False,
+            local_compute: bool = False,
         ) -> StudioRunRecord:
             merged_artifacts = dict(artifacts)
             if extra_artifacts:
                 merged_artifacts.update(extra_artifacts)
             merged_summary = dict(base_cfg_summary)
             final_runtime_spec = resolved_spec
-            if actual_runtime_spec and actual_runtime_spec != resolved_spec:
-                final_runtime_spec = actual_runtime_spec
-                merged_summary["requested_runtime_spec"] = resolved_spec
-                merged_summary["gpu_fallback_used"] = True
-            if gpu_auto_shutdown:
-                merged_summary["gpu_auto_shutdown"] = True
+            if local_compute:
+                merged_summary["local_compute"] = True
+                merged_summary["gpu_auto_shutdown"] = False
+                if actual_runtime_spec:
+                    final_runtime_spec = actual_runtime_spec
+            else:
+                if actual_runtime_spec and actual_runtime_spec != resolved_spec:
+                    final_runtime_spec = actual_runtime_spec
+                    merged_summary["requested_runtime_spec"] = resolved_spec
+                    merged_summary["gpu_fallback_used"] = True
+                if gpu_auto_shutdown:
+                    merged_summary["gpu_auto_shutdown"] = True
             completed_ev = next(
                 (
                     ev
@@ -840,7 +928,8 @@ class StudioService:
             self._save_run(rec)
             return rec
 
-        if resolved_mode == "colab_api" and token:
+        can_execute_live = (resolved_mode == "colab_api" and bool(token)) or (resolved_mode == "local")
+        if can_execute_live:
             uploads: list[tuple[str, bytes]] = [
                 (
                     Path(sft_bundle.sft_jsonl_path).name,
@@ -851,37 +940,61 @@ class StudioService:
                 uploads.append((Path(vaccine_vec_path).name, Path(vaccine_vec_path).read_bytes()))
             download_dir = self.studio_dir / "adapters" / run_id
 
+            def _execute_live(
+                on_stage_cb: Callable[[str], None] | None = None,
+                on_event_cb: Callable[[dict[str, Any]], None] | None = None,
+            ) -> dict[str, Any]:
+                if resolved_mode == "local":
+                    return self._run_local_compute(
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=run_id,
+                        download_dir=download_dir,
+                        on_stage=on_stage_cb,
+                        on_event=on_event_cb,
+                    )
+                return self._run_remote_colab(
+                    token=str(token),
+                    spec_id=resolved_spec,
+                    uploads=uploads,
+                    script=script_text,
+                    job_tag=run_id,
+                    download_dir=download_dir,
+                    on_stage=on_stage_cb,
+                    on_event=on_event_cb,
+                    allow_gpu_fallback=cfg.allow_gpu_fallback,
+                )
+
             if async_mode:
                 live_events: list[dict[str, Any]] = []
-                stage_state = {"status": "allocating_gpu"}
+                initial_stage = "running_training" if resolved_mode == "local" else "allocating_gpu"
+                stage_state = {"status": initial_stage}
                 live_lock = threading.Lock()
-                initial_run = _make_record("allocating_gpu")
+                initial_run = _make_record(initial_stage, local_compute=(resolved_mode == "local"))
 
                 def _on_stage(stage: str) -> None:
                     with live_lock:
                         stage_state["status"] = stage
-                        _make_record(stage, events=tuple(live_events))
+                        _make_record(
+                            stage,
+                            events=tuple(live_events),
+                            local_compute=(resolved_mode == "local"),
+                        )
 
                 def _on_event(ev: dict[str, Any]) -> None:
                     with live_lock:
                         live_events.append(dict(ev))
                         if len(live_events) > 50:
                             del live_events[:-50]
-                        _make_record(stage_state["status"], events=tuple(live_events))
+                        _make_record(
+                            stage_state["status"],
+                            events=tuple(live_events),
+                            local_compute=(resolved_mode == "local"),
+                        )
 
                 def _worker() -> None:
                     try:
-                        remote_res = self._run_remote_colab(
-                            token=token,
-                            spec_id=resolved_spec,
-                            uploads=uploads,
-                            script=script_text,
-                            job_tag=run_id,
-                            download_dir=download_dir,
-                            on_stage=_on_stage,
-                            on_event=_on_event,
-                            allow_gpu_fallback=cfg.allow_gpu_fallback,
-                        )
+                        remote_res = _execute_live(on_stage_cb=_on_stage, on_event_cb=_on_event)
                         events = tuple(remote_res.get("events") or live_events)
                         downloaded = remote_res.get("downloaded_artifacts")
                         with live_lock:
@@ -891,13 +1004,15 @@ class StudioService:
                                 extra_artifacts=downloaded if isinstance(downloaded, Mapping) else None,
                                 actual_runtime_spec=str(remote_res.get("resolved_runtime_spec") or resolved_spec),
                                 gpu_auto_shutdown=bool(remote_res.get("gpu_auto_shutdown")),
+                                local_compute=bool(remote_res.get("local_compute") or resolved_mode == "local"),
                             )
-                    except Exception as exc:  # noqa: BLE001 - sanitize remote error into run record.
+                    except Exception as exc:  # noqa: BLE001 - sanitize remote/local error into run record.
                         with live_lock:
                             _make_record(
                                 "failed",
                                 events=tuple(live_events),
                                 error=_sanitize_studio_error(str(exc)),
+                                local_compute=(resolved_mode == "local"),
                             )
 
                 threading.Thread(
@@ -911,15 +1026,21 @@ class StudioService:
                     "requires_oauth_for_live_api": False,
                 }
 
-            remote_res = self._run_remote_colab(
-                token=token,
-                spec_id=resolved_spec,
-                uploads=uploads,
-                script=script_text,
-                job_tag=run_id,
-                download_dir=download_dir,
-                allow_gpu_fallback=cfg.allow_gpu_fallback,
-            )
+            try:
+                remote_res = _execute_live()
+            except StudioError as exc:
+                self._record_failed_colab_run(
+                    run_id=run_id,
+                    kind="finetune",
+                    execution_mode=resolved_mode,
+                    base_model=base_model,
+                    runtime_spec=resolved_spec,
+                    created_at=now,
+                    config_summary=dict(base_cfg_summary),
+                    artifacts=dict(artifacts),
+                    error=exc.message,
+                )
+                raise
             events = tuple(remote_res.get("events") or ())
             downloaded = remote_res.get("downloaded_artifacts")
             run = _make_record(
@@ -928,6 +1049,7 @@ class StudioService:
                 extra_artifacts=downloaded if isinstance(downloaded, Mapping) else None,
                 actual_runtime_spec=str(remote_res.get("resolved_runtime_spec") or resolved_spec),
                 gpu_auto_shutdown=bool(remote_res.get("gpu_auto_shutdown")),
+                local_compute=bool(remote_res.get("local_compute") or resolved_mode == "local"),
             )
             return {
                 "run": run.to_dict(),
@@ -955,7 +1077,11 @@ class StudioService:
         cfg = self.get_config()
         clean_trait = require_text(trait, "trait", max_chars=128)
         resolved_mode, token = self._resolve_execution(execution_mode)
-        resolved_spec = runtime_spec or cfg.default_spec
+        resolved_spec = (
+            f"local_{cfg.local_device}"
+            if resolved_mode == "local"
+            else (runtime_spec or cfg.default_spec)
+        )
         pairs = self.pair_store.list_pairs(trait=clean_trait)
         if not pairs:
             raise StudioError(
@@ -969,6 +1095,7 @@ class StudioService:
             pairs_jsonl_path=str(pairs_path),
             trait=clean_trait,
             layer_fraction=layer_fraction,
+            execution_mode=resolved_mode,
         )
         now = utc_now_iso()
         vector_id = stable_digest(
@@ -1013,17 +1140,26 @@ class StudioService:
             "script_path": str(script_path),
         }
 
-        if resolved_mode == "colab_api" and token:
+        if (resolved_mode == "colab_api" and token) or resolved_mode == "local":
+            uploads = [(pairs_path.name, pairs_path.read_bytes())]
             try:
-                remote_res = self._run_remote_colab(
-                    token=token,
-                    spec_id=resolved_spec,
-                    uploads=[(pairs_path.name, pairs_path.read_bytes())],
-                    script=script_text,
-                    job_tag=run_id,
-                    download_dir=self.vectors_dir / "weights",
-                    allow_gpu_fallback=cfg.allow_gpu_fallback,
-                )
+                if resolved_mode == "local":
+                    remote_res = self._run_local_compute(
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=run_id,
+                        download_dir=self.vectors_dir / "weights",
+                    )
+                else:
+                    remote_res = self._run_remote_colab(
+                        token=str(token),
+                        spec_id=resolved_spec,
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=run_id,
+                        download_dir=self.vectors_dir / "weights",
+                        allow_gpu_fallback=cfg.allow_gpu_fallback,
+                    )
             except StudioError as exc:
                 self._record_failed_colab_run(
                     run_id=run_id,
@@ -1108,7 +1244,7 @@ class StudioService:
             )
             if isinstance(dl_vec_path, str) and dl_vec_path and Path(dl_vec_path) != raw_vector_path:
                 Path(dl_vec_path).unlink(missing_ok=True)
-            source = "colab_api_live"
+            source = "local_compute_live" if resolved_mode == "local" else "colab_api_live"
             status = "completed"
         else:
             if resolved_mode == "colab_api":
@@ -1186,6 +1322,7 @@ class StudioService:
             raise StudioError("DF618", "bake_mode must be none, orthogonalize, or bias_shift")
         resolved_mode, token = self._resolve_execution(execution_mode)
         cfg = self.get_config()
+        resolved_spec = f"local_{cfg.local_device}" if resolved_mode == "local" else cfg.default_spec
 
         script_text = render_steering_compare_script(
             base_model=vec.base_model,
@@ -1194,6 +1331,7 @@ class StudioService:
             prompts=eval_prompts,
             alpha=alpha_val,
             bake_mode=bake_mode,
+            execution_mode=resolved_mode,
         )
         now = utc_now_iso()
         run_id = stable_digest(
@@ -1227,7 +1365,7 @@ class StudioService:
             bake_mode=bake_mode,
         )
 
-        if resolved_mode == "colab_api" and token:
+        if (resolved_mode == "colab_api" and token) or resolved_mode == "local":
             inspected_vec = inspect_steering_vector(vec.vector_path, meta=vec.to_dict())
             if not inspected_vec.get("has_dense_vector"):
                 raise StudioError(
@@ -1247,21 +1385,28 @@ class StudioService:
             }
             uploads = [(Path(vec.vector_path).name, Path(vec.vector_path).read_bytes())]
             try:
-                remote_res = self._run_remote_colab(
-                    token=token,
-                    spec_id=cfg.default_spec,
-                    uploads=uploads,
-                    script=script_text,
-                    job_tag=run_id,
-                    allow_gpu_fallback=cfg.allow_gpu_fallback,
-                )
+                if resolved_mode == "local":
+                    remote_res = self._run_local_compute(
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=run_id,
+                    )
+                else:
+                    remote_res = self._run_remote_colab(
+                        token=str(token),
+                        spec_id=resolved_spec,
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=run_id,
+                        allow_gpu_fallback=cfg.allow_gpu_fallback,
+                    )
             except StudioError as exc:
                 self._record_failed_colab_run(
                     run_id=run_id,
                     kind=compare_kind,
                     execution_mode=resolved_mode,
                     base_model=vec.base_model,
-                    runtime_spec=cfg.default_spec,
+                    runtime_spec=resolved_spec,
                     created_at=now,
                     config_summary=dict(compare_summary),
                     artifacts=dict(compare_artifacts),
@@ -1271,13 +1416,16 @@ class StudioService:
             events = tuple(remote_res.get("events") or ())
             final_spec = self._apply_colab_runtime_metadata(
                 compare_summary,
-                requested_spec=cfg.default_spec,
+                requested_spec=resolved_spec,
                 remote_res=remote_res,
             )
             comp_ev = next(
                 (ev for ev in events if ev.get("stage") == "comparison_completed"),
                 {},
             )
+            bake_warning = _extract_bake_warning(events)
+            if bake_warning:
+                compare_summary["bake_warning"] = bake_warning
             base_out_0 = str(comp_ev.get("base_output") or "")
             steered_out_0 = str(comp_ev.get("steered_output") or "")
             score_base_0 = float(comp_ev.get("trait_score_base", 0.0))
@@ -1309,7 +1457,7 @@ class StudioService:
                 trait_score_steered=score_steered_0,
                 top_neurons=tuple(vec.top_neurons),
                 execution_mode=resolved_mode,
-                mode="live_colab",
+                mode="live_local" if resolved_mode == "local" else "live_colab",
                 notebook_path=str(nb_path),
                 script_path=str(script_path),
                 batch_results=batch_rows,
@@ -1435,7 +1583,11 @@ class StudioService:
         clean_prompt = eval_prompts[0]
         resolved_mode, token = self._resolve_execution(execution_mode)
         cfg = self.get_config()
-        resolved_spec = runtime_spec or cfg.default_spec
+        resolved_spec = (
+            f"local_{cfg.local_device}"
+            if resolved_mode == "local"
+            else (runtime_spec or cfg.default_spec)
+        )
 
         train_loss: float | None = None
         raw_loss = source_run.config_summary.get("train_loss")
@@ -1464,6 +1616,7 @@ class StudioService:
             adapter_zip_path=str(adapter_path),
             prompt=clean_prompt,
             prompts=eval_prompts,
+            execution_mode=resolved_mode,
         )
         script_path = self.scripts_dir / f"{eval_run_id}_adapter_compare.py"
         atomic_write_text(script_path, script_text)
@@ -1475,17 +1628,24 @@ class StudioService:
             destination=self.notebooks_dir / f"{eval_run_id}_adapter_compare.ipynb",
         )
 
-        if resolved_mode == "colab_api" and token:
+        if (resolved_mode == "colab_api" and token) or resolved_mode == "local":
             uploads = [(adapter_path.name, adapter_path.read_bytes())]
             try:
-                remote_res = self._run_remote_colab(
-                    token=token,
-                    spec_id=resolved_spec,
-                    uploads=uploads,
-                    script=script_text,
-                    job_tag=eval_run_id,
-                    allow_gpu_fallback=cfg.allow_gpu_fallback,
-                )
+                if resolved_mode == "local":
+                    remote_res = self._run_local_compute(
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=eval_run_id,
+                    )
+                else:
+                    remote_res = self._run_remote_colab(
+                        token=str(token),
+                        spec_id=resolved_spec,
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=eval_run_id,
+                        allow_gpu_fallback=cfg.allow_gpu_fallback,
+                    )
             except StudioError as exc:
                 self._record_failed_colab_run(
                     run_id=eval_run_id,
@@ -1538,7 +1698,7 @@ class StudioService:
                 base_output=base_out_0,
                 finetuned_output=ft_out_0,
                 execution_mode=resolved_mode,
-                mode="live_colab",
+                mode="live_local" if resolved_mode == "local" else "live_colab",
                 notebook_path=str(nb_path),
                 script_path=str(script_path),
                 train_loss=train_loss,
@@ -1669,6 +1829,34 @@ class StudioService:
         run_id: str | None = None,
         artifact_path: str | None = None,
     ) -> dict[str, Any]:
+        clean_run = (run_id or "").strip()
+        clean_path = (artifact_path or "").strip()
+        if not clean_run and clean_path:
+            target_dir = Path(clean_path)
+            if not target_dir.is_absolute():
+                raise StudioError("DF618", "Weight artifact path must be absolute")
+            try:
+                st = target_dir.lstat()
+            except OSError:
+                raise StudioError("DF102", f"Weights path not found: {target_dir}") from None
+            if stat.S_ISLNK(st.st_mode):
+                raise StudioError("DF103", f"Weights path must not be a symlink: {target_dir}")
+            if stat.S_ISDIR(st.st_mode):
+                inspection = inspect_checkpoint_directory(target_dir)
+                inferred_base: str | None = None
+                cfg_json = target_dir / "config.json"
+                if cfg_json.is_file():
+                    with contextlib.suppress(OSError, json.JSONDecodeError):
+                        cfg_data = json.loads(cfg_json.read_text(encoding="utf-8"))
+                        if isinstance(cfg_data, Mapping):
+                            raw_b = cfg_data.get("_name_or_path") or cfg_data.get("model_type")
+                            if isinstance(raw_b, str) and raw_b.strip():
+                                inferred_base = raw_b.strip()
+                return {
+                    **inspection,
+                    "run_id": None,
+                    "base_model": inferred_base,
+                }
         target, source_run = self._resolve_weights_target(run_id=run_id, artifact_path=artifact_path)
         inspection = inspect_weights_artifact(target)
         cfg = inspection.get("adapter_config")
@@ -1747,6 +1935,109 @@ class StudioService:
                 "run_id": new_run_id,
                 "base_model": base_model,
             },
+        }
+
+    def weights_stream_bake(
+        self,
+        *,
+        source_path: str,
+        mode: str = "orthogonalize",
+        output_name: str = "",
+        vector_id: str | None = None,
+        alpha: float = 1.0,
+        layer_indices: Sequence[int] | None = None,
+        target_submodules: Sequence[str] = ("o_proj", "down_proj"),
+        layer_scale: float = 1.0,
+    ) -> dict[str, Any]:
+        """Run O(1) RAM shard-by-shard multi-layer weight surgery on local HF checkpoints."""
+        clean_src = require_text(source_path, "source_path", max_chars=2048)
+        src_path = Path(clean_src)
+        try:
+            st = src_path.lstat()
+        except OSError:
+            raise StudioError("DF102", f"Checkpoint path not found: {src_path}") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise StudioError("DF103", f"Checkpoint path must not be a symlink: {src_path}")
+
+        clean_mode = str(mode or "orthogonalize").strip().lower()
+        clean_vec_id = (vector_id or "").strip()
+        direction: list[float] | None = None
+        vec: SteeringVectorArtifact | None = None
+        if clean_vec_id:
+            vec = self._load_vector(clean_vec_id)
+            try:
+                vec_payload = json.loads(Path(vec.vector_path).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise StudioError("DF618", f"Invalid steering vector payload: {exc}") from exc
+            raw_dir = vec_payload.get("vector") if isinstance(vec_payload, Mapping) else None
+            if not isinstance(raw_dir, list) or not raw_dir:
+                raw_dir = vec_payload.get("direction") if isinstance(vec_payload, Mapping) else None
+            if isinstance(raw_dir, list) and raw_dir:
+                direction = [float(x) for x in raw_dir]
+        if clean_mode in {"orthogonalize", "bias_shift"} and not direction:
+            raise StudioError(
+                "DF618",
+                f"Streaming {clean_mode} requires a vector_id with dense steering weights",
+            )
+
+        now = utc_now_iso()
+        run_id = stable_digest(
+            "surg",
+            {
+                "source": str(src_path),
+                "mode": clean_mode,
+                "vector_id": clean_vec_id or None,
+                "output_name": output_name.strip() or None,
+                "ts": now,
+            },
+        )
+        slug = safe_export_slug(output_name.strip() or f"{src_path.name}-{clean_mode}", fallback=run_id)
+        out_dir = self.exports_dir / f"{run_id}_{slug}"
+
+        cfg = self.get_config()
+        surgery = stream_bake_checkpoint_weights(
+            source_path=src_path,
+            output_dir=out_dir,
+            mode=clean_mode,
+            direction=direction,
+            alpha=float(alpha) if not isinstance(alpha, bool) else float("nan"),
+            layer_indices=layer_indices,
+            target_submodules=target_submodules,
+            layer_scale=layer_scale,
+            numpy_python=resolve_local_python(cfg.local_python),
+        )
+
+        base_model = vec.base_model if vec is not None else src_path.name
+        cfg_file = (src_path if src_path.is_dir() else src_path.parent) / "config.json"
+        if vec is None and cfg_file.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if isinstance(cfg_data, Mapping):
+                    cand = cfg_data.get("_name_or_path") or cfg_data.get("model_type")
+                    if isinstance(cand, str) and cand.strip():
+                        base_model = cand.strip()
+
+        run = StudioRunRecord(
+            run_id=run_id,
+            kind="weight_surgery",
+            status="completed",
+            execution_mode="local",
+            base_model=base_model,
+            runtime_spec="local_streaming_surgery",
+            created_at=now,
+            updated_at=utc_now_iso(),
+            config_summary=dict(surgery),
+            artifacts={
+                "source_path": str(src_path),
+                "output_dir": str(out_dir),
+                "manifest_path": str(out_dir / "dataforge_weight_surgery_manifest.json"),
+            },
+        )
+        self._save_run(run)
+        return {
+            "run": run.to_dict(),
+            "surgery": surgery,
+            "output_dir": str(out_dir),
         }
 
     def vector_inspect(self, *, vector_id: str) -> dict[str, Any]:
@@ -1859,7 +2150,11 @@ class StudioService:
         slug = safe_export_slug(raw_slug)
         resolved_mode, token = self._resolve_execution(execution_mode)
         cfg = self.get_config()
-        resolved_spec = runtime_spec or cfg.default_spec
+        resolved_spec = (
+            f"local_{cfg.local_device}"
+            if resolved_mode == "local"
+            else (runtime_spec or cfg.default_spec)
+        )
         alpha_val = float(alpha) if not isinstance(alpha, bool) else float("nan")
 
         script_text = render_model_export_script(
@@ -1870,6 +2165,7 @@ class StudioService:
             bake_mode=bake_mode,
             alpha=alpha_val,
             output_name=slug,
+            execution_mode=resolved_mode,
         )
         hint = default_local_run_hint(
             base_model=base_model,
@@ -1920,7 +2216,7 @@ class StudioService:
         if vec is not None:
             export_artifacts["vector_path"] = vec.vector_path
 
-        if resolved_mode == "colab_api" and token:
+        if (resolved_mode == "colab_api" and token) or resolved_mode == "local":
             uploads: list[tuple[str, bytes]] = []
             if adapter_path is not None:
                 uploads.append((adapter_path.name, adapter_path.read_bytes()))
@@ -1928,15 +2224,23 @@ class StudioService:
                 vec_path = Path(vec.vector_path)
                 uploads.append((vec_path.name, vec_path.read_bytes()))
             try:
-                remote_res = self._run_remote_colab(
-                    token=token,
-                    spec_id=resolved_spec,
-                    uploads=uploads,
-                    script=script_text,
-                    job_tag=export_run_id,
-                    download_dir=self.exports_dir / export_run_id,
-                    allow_gpu_fallback=cfg.allow_gpu_fallback,
-                )
+                if resolved_mode == "local":
+                    remote_res = self._run_local_compute(
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=export_run_id,
+                        download_dir=self.exports_dir / export_run_id,
+                    )
+                else:
+                    remote_res = self._run_remote_colab(
+                        token=str(token),
+                        spec_id=resolved_spec,
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=export_run_id,
+                        download_dir=self.exports_dir / export_run_id,
+                        allow_gpu_fallback=cfg.allow_gpu_fallback,
+                    )
             except StudioError as exc:
                 self._record_failed_colab_run(
                     run_id=export_run_id,
@@ -1961,6 +2265,9 @@ class StudioService:
                 (ev for ev in reversed(events) if ev.get("stage") == "model_exported"),
                 {},
             )
+            bake_warning = _extract_bake_warning(events)
+            if bake_warning:
+                export_summary["bake_warning"] = bake_warning
             if isinstance(exported_ev.get("size_bytes"), int):
                 export_summary["size_bytes"] = exported_ev["size_bytes"]
             if exported_ev.get("local_run_hint"):
@@ -1976,6 +2283,18 @@ class StudioService:
                 for key, val in downloaded.items():
                     if isinstance(val, str) and val:
                         export_artifacts[key] = val
+
+            if export_format == "hf_merged" and resolved_mode == "local":
+                exported_raw = export_artifacts.get("exported_model_path")
+                if exported_raw:
+                    exported_p = Path(exported_raw)
+                    if exported_p.is_dir():
+                        hint = re.sub(
+                            rf"(?<!\S)\./{re.escape(slug)}(?!\S)",
+                            lambda _m: shlex.quote(str(exported_p)),
+                            hint,
+                        )
+                        export_summary["local_run_hint"] = hint
 
             run = StudioRunRecord(
                 run_id=export_run_id,

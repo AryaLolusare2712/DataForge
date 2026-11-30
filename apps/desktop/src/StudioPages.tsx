@@ -8,10 +8,14 @@ import {
   type StudioComparison,
   type StudioExecutionMode,
   type StudioExportFormat,
+  type StudioLocalDevicePreference,
+  type StudioLocalProbeResult,
   type StudioModelExportResult,
   type StudioOverview,
   type StudioPair,
   type StudioRun,
+  type StudioStreamBakeResult,
+  type StudioStreamSurgeryMode,
   type StudioVector,
 } from "./desktopIpc";
 import { useI18n, type TranslationKey } from "./i18n";
@@ -26,6 +30,8 @@ const MODEL_PRESETS = [
   { id: "unsloth/Qwen2.5-7B-Instruct-bnb-4bit", labelKey: "studio.modelPresetStrong" },
   { id: "unsloth/gemma-2-2b-it-bnb-4bit", labelKey: "studio.modelPresetLight" },
   { id: "facebook/nllb-200-distilled-600M", labelKey: "studio.modelPresetNllb600m" },
+  { id: "Qwen/Qwen2.5-0.5B-Instruct", labelKey: "studio.modelPresetLocalQwen25" },
+  { id: "Qwen/Qwen3-0.6B", labelKey: "studio.modelPresetLocalQwen3" },
 ] as const;
 
 const ACTIVE_RUN_STATUSES = new Set([
@@ -115,11 +121,15 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
   const [showColabConfig, setShowColabConfig] = useState(true);
   const colabInitRef = useRef(false);
 
-  // Colab bridge config
+  // Colab & Local Compute config
   const [clientId, setClientId] = useState("");
   const [defaultSpec, setDefaultSpec] = useState("gpu_t4");
   const [executionMode, setExecutionMode] = useState<StudioExecutionMode>("notebook_fallback");
   const [allowGpuFallback, setAllowGpuFallback] = useState(false);
+  const [localPython, setLocalPython] = useState("");
+  const [localDevice, setLocalDevice] = useState<StudioLocalDevicePreference>("auto");
+  const [localProbe, setLocalProbe] = useState<StudioLocalProbeResult | null>(null);
+  const [probingLocal, setProbingLocal] = useState(false);
 
   // Unsloth fine-tune form
   const [baseModel, setBaseModel] = useState<string>(MODEL_PRESETS[0].id);
@@ -128,6 +138,7 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
   const [epochs, setEpochs] = useState("1");
   const [loraR, setLoraR] = useState("16");
   const [learningRate, setLearningRate] = useState("0.0002");
+  const [lisaLayers, setLisaLayers] = useState("0");
   const [vaccineVectorId, setVaccineVectorId] = useState("");
 
   // Contrastive pair & steering extraction form
@@ -151,6 +162,10 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
     setDefaultSpec((prev) => prev || ov.colab.default_spec);
     setExecutionMode(ov.colab.execution_mode);
     setAllowGpuFallback(Boolean(ov.colab.allow_gpu_fallback));
+    setLocalPython((prev) => prev || ov.colab.local_python || "");
+    if (ov.colab.local_device) {
+      setLocalDevice(ov.colab.local_device);
+    }
     if (!colabInitRef.current) {
       colabInitRef.current = true;
       setShowColabConfig(!ov.colab.connected);
@@ -229,8 +244,16 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
             <p className="d5-subcopy">{t("studio.gpuAutoShutdownNote")}</p>
           </div>
           <div className="d5-actions">
-            <span className={`d5-capability-state ${overview?.colab.connected ? "ready" : "pending"}`}>
-              {overview?.colab.connected ? t("studio.colabConnected") : t("studio.colabFallbackBadge")}
+            <span
+              className={`d5-capability-state ${
+                executionMode === "local" || overview?.colab.connected ? "ready" : "pending"
+              }`}
+            >
+              {executionMode === "local"
+                ? t("studio.localModeBadge")
+                : overview?.colab.connected
+                  ? t("studio.colabConnected")
+                  : t("studio.colabFallbackBadge")}
             </span>
             <button
               type="button"
@@ -284,23 +307,92 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
                 >
                   <option value="notebook_fallback">{t("studio.modeNotebook")}</option>
                   <option value="colab_api">{t("studio.modeColabApi")}</option>
+                  <option value="local">{t("studio.modeLocal")}</option>
                 </select>
               </label>
-              <label className="studio-checkbox studio-span-full">
-                <input
-                  type="checkbox"
-                  checked={allowGpuFallback}
-                  onChange={(e) => setAllowGpuFallback(e.currentTarget.checked)}
-                  disabled={busy}
-                />
-                <span>
-                  {t("studio.allowGpuFallback")}
-                  <small className="d5-subcopy"> {t("studio.allowGpuFallbackNote")}</small>
-                </span>
-              </label>
+              {executionMode === "local" ? (
+                <>
+                  <label className="studio-field">
+                    <span>{t("studio.localPythonPath")}</span>
+                    <input
+                      type="text"
+                      value={localPython}
+                      placeholder={t("studio.localPythonPlaceholder")}
+                      onChange={(e) => setLocalPython(e.currentTarget.value)}
+                      disabled={busy || probingLocal}
+                    />
+                  </label>
+                  <label className="studio-field">
+                    <span>{t("studio.localDevice")}</span>
+                    <select
+                      value={localDevice}
+                      onChange={(e) => setLocalDevice(e.currentTarget.value as StudioLocalDevicePreference)}
+                      disabled={busy || probingLocal}
+                    >
+                      <option value="auto">{t("studio.localDeviceAuto")}</option>
+                      <option value="cuda">CUDA (NVIDIA GPU)</option>
+                      <option value="mps">Apple MPS (Metal)</option>
+                      <option value="cpu">CPU</option>
+                    </select>
+                  </label>
+                </>
+              ) : (
+                <label className="studio-checkbox studio-span-full">
+                  <input
+                    type="checkbox"
+                    checked={allowGpuFallback}
+                    onChange={(e) => setAllowGpuFallback(e.currentTarget.checked)}
+                    disabled={busy}
+                  />
+                  <span>
+                    {t("studio.allowGpuFallback")}
+                    <small className="d5-subcopy"> {t("studio.allowGpuFallbackNote")}</small>
+                  </span>
+                </label>
+              )}
             </>
           )}
         </div>
+        {showColabConfig && executionMode === "local" && localProbe && (
+          <div className="studio-stack" data-testid="local-probe-panel" aria-live="polite">
+            <div className="d5-toolbar">
+              <strong>{t("studio.localProbeTitle")}</strong>
+              <span className="d5-badge">
+                {`${localProbe.accelerator.toUpperCase()}${
+                  localProbe.cuda_device_name ? ` (${localProbe.cuda_device_name})` : ""
+                } · ${localProbe.system_ram_gb} GB RAM${
+                  localProbe.cuda_vram_gb > 0 ? ` · ${localProbe.cuda_vram_gb} GB VRAM` : ""
+                } · ${localProbe.disk_free_gb} GB`}
+              </span>
+            </div>
+            <div className="d5-actions">
+              <span className={`d5-capability-state ${localProbe.finetune_ready ? "ready" : "pending"}`}>
+                {localProbe.finetune_ready ? t("studio.localReadyFinetune") : t("studio.localMissingDeps")}
+              </span>
+              <span className={`d5-capability-state ${localProbe.steering_ready ? "ready" : "pending"}`}>
+                {t("studio.localReadySteering")}
+              </span>
+              <span className={`d5-capability-state ${localProbe.streaming_surgery_ready ? "ready" : "pending"}`}>
+                {t("studio.localReadySurgery")}
+              </span>
+            </div>
+            {localProbe.probe_error && <div className="action-error">{localProbe.probe_error}</div>}
+            {localProbe.install_hint && (
+              <p className="d5-subcopy">
+                {t("studio.localInstallHint")} <code>{localProbe.install_hint}</code>
+              </p>
+            )}
+            {localProbe.tier_recommendations.length > 0 && (
+              <ul className="studio-pair-list">
+                {localProbe.tier_recommendations.map((rec) => (
+                  <li key={rec.tier} className="studio-pair-item">
+                    <strong>{rec.tier}</strong> [{rec.status}]: {rec.note}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
         {showColabConfig && (
           <div className="d5-actions">
             <button
@@ -308,12 +400,50 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
               className="primary-action"
               disabled={busy}
               onClick={() => void runBusy(async () => {
-                await desktopIpc.studioColabConfigure(clientId.trim(), defaultSpec, executionMode, allowGpuFallback);
+                const localCustomized =
+                  executionMode === "local" ||
+                  localPython.trim() !== (overview?.colab.local_python ?? "") ||
+                  localDevice !== (overview?.colab.local_device ?? "auto");
+                if (localCustomized) {
+                  await desktopIpc.studioColabConfigure(
+                    clientId.trim(),
+                    defaultSpec,
+                    executionMode,
+                    allowGpuFallback,
+                    localPython.trim(),
+                    localDevice,
+                  );
+                } else {
+                  await desktopIpc.studioColabConfigure(
+                    clientId.trim(),
+                    defaultSpec,
+                    executionMode,
+                    allowGpuFallback,
+                  );
+                }
                 setNotice(t("studio.colabSaved"));
               })}
             >
               {t("studio.saveColabConfig")}
             </button>
+            {executionMode === "local" && (
+              <button
+                type="button"
+                className="secondary-action"
+                disabled={busy || probingLocal}
+                onClick={() => {
+                  setProbingLocal(true);
+                  setErrorMsg(null);
+                  void desktopIpc
+                    .studioLocalProbe(localPython.trim() || undefined)
+                    .then((res) => setLocalProbe(res))
+                    .catch((err) => setErrorMsg(formatStudioError(err, t)))
+                    .finally(() => setProbingLocal(false));
+                }}
+              >
+                {probingLocal ? t("studio.localProbing") : t("studio.localProbeBtn")}
+              </button>
+            )}
             <button
               type="button"
               className="secondary-action"
@@ -424,6 +554,17 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
                   <input type="text" value={learningRate} onChange={(e) => setLearningRate(e.currentTarget.value)} disabled={busy} />
                 </label>
                 <label className="studio-field">
+                  <span>{t("studio.lisaLayers")}</span>
+                  <select value={lisaLayers} onChange={(e) => setLisaLayers(e.currentTarget.value)} disabled={busy}>
+                    {["0", "1", "2", "4", "8", "16"].map((k) => (
+                      <option key={k} value={k}>
+                        {k === "0" ? t("studio.noneOption") : `${k} layers`}
+                      </option>
+                    ))}
+                  </select>
+                  <small className="d5-subcopy">{t("studio.lisaLayersHint")}</small>
+                </label>
+                <label className="studio-field">
                   <span>{t("studio.vaccineVector")}</span>
                   <select value={vaccineVectorId} onChange={(e) => setVaccineVectorId(e.currentTarget.value)} disabled={busy}>
                     <option value="">{t("studio.noneOption")}</option>
@@ -449,6 +590,7 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
                     runtimeSpec: defaultSpec,
                     executionMode,
                     vaccineVectorId,
+                    ...(Number(lisaLayers) > 0 ? { lisaLayers } : {}),
                   });
                   setNotice(`${t("studio.runCreated")}: ${res.run.run_id} (${res.run.status})`);
                 })}
@@ -713,6 +855,16 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
   const [exportBakeMode, setExportBakeMode] = useState<StudioBakeMode>("none");
   const [exportOutputName, setExportOutputName] = useState("");
   const [exportResult, setExportResult] = useState<StudioModelExportResult | null>(null);
+  const [streamSourcePath, setStreamSourcePath] = useState("");
+  const [streamMode, setStreamMode] = useState<StudioStreamSurgeryMode>("orthogonalize");
+  const [streamVectorId, setStreamVectorId] = useState("");
+  const [streamAlpha, setStreamAlpha] = useState("1.0");
+  const [streamLayerScale, setStreamLayerScale] = useState("1.0");
+  const [streamLayersText, setStreamLayersText] = useState("");
+  const [streamSubmodules, setStreamSubmodules] = useState<string[]>(["o_proj", "down_proj"]);
+  const [streamOutputName, setStreamOutputName] = useState("");
+  const [streamResult, setStreamResult] = useState<StudioStreamBakeResult | null>(null);
+  const [streamingBusy, setStreamingBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -726,6 +878,10 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
       const hashVector = readQueryParamFromHash("vector");
       setSelectedVectorId((prev) => {
         if (hashVector && ov.vectors.some((v) => v.vector_id === hashVector)) return hashVector;
+        if (prev && ov.vectors.some((v) => v.vector_id === prev)) return prev;
+        return ov.vectors[0]?.vector_id ?? "";
+      });
+      setStreamVectorId((prev) => {
         if (prev && ov.vectors.some((v) => v.vector_id === prev)) return prev;
         return ov.vectors[0]?.vector_id ?? "";
       });
@@ -852,6 +1008,43 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
     }
   }
 
+  async function runStreamSurgery() {
+    if (!streamSourcePath.trim() || streamSubmodules.length === 0 || busy || streamingBusy) return;
+    if (streamMode !== "layer_scale" && !streamVectorId) return;
+    const rawTokens = streamLayersText
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const parsedLayers: number[] = [];
+    for (const token of rawTokens) {
+      const n = Number(token);
+      if (!Number.isInteger(n) || n < 0) {
+        setErrorMsg(t("common.error.action"));
+        return;
+      }
+      parsedLayers.push(n);
+    }
+    setStreamingBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await desktopIpc.studioWeightsStreamBake({
+        sourcePath: streamSourcePath.trim(),
+        mode: streamMode,
+        ...(streamMode !== "layer_scale" && streamVectorId ? { vectorId: streamVectorId } : {}),
+        ...(streamOutputName.trim() ? { outputName: streamOutputName.trim() } : {}),
+        ...(streamMode !== "layer_scale" ? { alpha: streamAlpha } : { layerScale: streamLayerScale }),
+        ...(parsedLayers.length > 0 ? { layerIndices: JSON.stringify(parsedLayers) } : {}),
+        targetSubmodules: JSON.stringify(streamSubmodules),
+      });
+      setStreamResult(res);
+      void refreshOverview(true);
+    } catch (err) {
+      setErrorMsg(formatStudioError(err, t));
+    } finally {
+      setStreamingBusy(false);
+    }
+  }
+
   if (!ready) {
     return (
       <section className="d5-panel">
@@ -927,6 +1120,7 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
                     >
                       <option value="notebook_fallback">{t("studio.modeNotebook")}</option>
                       <option value="colab_api">{t("studio.modeColabApi")}</option>
+                      <option value="local">{t("studio.modeLocal")}</option>
                     </select>
                   </label>
                 </div>
@@ -1034,6 +1228,158 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
         onAdapterEdited={(id) => setSelectedRunId(id)}
         busy={busy}
       />
+      <section className="d5-panel" aria-labelledby="stream-surgery-title">
+        <div className="d5-toolbar">
+          <div>
+            <h2 id="stream-surgery-title">{t("eval.streamSurgeryTitle")}</h2>
+            <p className="d5-subcopy">{t("eval.streamSurgerySubtitle")}</p>
+          </div>
+          <span className="d5-badge">{t("studio.localReadySurgery")}</span>
+        </div>
+        <div className="studio-form-grid">
+          <label className="studio-field studio-span-full">
+            <span>{t("eval.streamSourcePath")}</span>
+            <input
+              type="text"
+              value={streamSourcePath}
+              placeholder={t("eval.streamSourcePlaceholder")}
+              onChange={(e) => setStreamSourcePath(e.currentTarget.value)}
+              disabled={busy || streamingBusy}
+            />
+          </label>
+          <label className="studio-field">
+            <span>{t("eval.streamMode")}</span>
+            <select
+              value={streamMode}
+              onChange={(e) => setStreamMode(e.currentTarget.value as StudioStreamSurgeryMode)}
+              disabled={busy || streamingBusy}
+            >
+              <option value="orthogonalize">{t("eval.streamModeOrthogonalize")}</option>
+              <option value="bias_shift">{t("eval.streamModeBiasShift")}</option>
+              <option value="layer_scale">{t("eval.streamModeLayerScale")}</option>
+            </select>
+          </label>
+          {streamMode !== "layer_scale" ? (
+            <>
+              <label className="studio-field">
+                <span>{t("eval.streamVector")}</span>
+                <select
+                  value={streamVectorId}
+                  onChange={(e) => setStreamVectorId(e.currentTarget.value)}
+                  disabled={busy || streamingBusy}
+                >
+                  <option value="">{t("eval.chooseVector")}</option>
+                  {vectors.map((v) => (
+                    <option key={`stream-v-${v.vector_id}`} value={v.vector_id}>
+                      {v.trait} · {v.base_model}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="studio-field">
+                <span>{t("eval.streamAlpha")}</span>
+                <input
+                  type="text"
+                  value={streamAlpha}
+                  onChange={(e) => setStreamAlpha(e.currentTarget.value)}
+                  disabled={busy || streamingBusy}
+                />
+              </label>
+            </>
+          ) : (
+            <label className="studio-field">
+              <span>{t("eval.streamLayerScale")}</span>
+              <input
+                type="text"
+                value={streamLayerScale}
+                onChange={(e) => setStreamLayerScale(e.currentTarget.value)}
+                disabled={busy || streamingBusy}
+              />
+            </label>
+          )}
+          <label className="studio-field">
+            <span>{t("eval.streamLayers")}</span>
+            <input
+              type="text"
+              value={streamLayersText}
+              placeholder={t("eval.streamLayersPlaceholder")}
+              onChange={(e) => setStreamLayersText(e.currentTarget.value)}
+              disabled={busy || streamingBusy}
+            />
+          </label>
+          <label className="studio-field">
+            <span>{t("eval.streamOutputName")}</span>
+            <input
+              type="text"
+              value={streamOutputName}
+              onChange={(e) => setStreamOutputName(e.currentTarget.value)}
+              disabled={busy || streamingBusy}
+            />
+          </label>
+        </div>
+        <div className="wvi-submodules-block">
+          <span className="wvi-visual-label">{t("eval.streamSubmodules")}</span>
+          <div className="wvi-submodule-checks">
+            {["o_proj", "down_proj", "c_proj", "q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"].map((sub) => (
+              <label key={`stream-sub-${sub}`} className="studio-checkbox">
+                <input
+                  type="checkbox"
+                  aria-label={`stream:${sub}`}
+                  checked={streamSubmodules.includes(sub)}
+                  disabled={busy || streamingBusy}
+                  onChange={() =>
+                    setStreamSubmodules((prev) =>
+                      prev.includes(sub) ? prev.filter((item) => item !== sub) : [...prev, sub],
+                    )
+                  }
+                />
+                <span>{sub}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        {streamMode === "bias_shift" && (
+          <div className="wvi-notice" data-testid="stream-bias-shift-notice">
+            {t("eval.streamBiasShiftNotice")}
+          </div>
+        )}
+        <div className="d5-actions">
+          <button
+            type="button"
+            className="primary-action"
+            disabled={
+              busy ||
+              streamingBusy ||
+              !streamSourcePath.trim() ||
+              streamSubmodules.length === 0 ||
+              (streamMode !== "layer_scale" && !streamVectorId)
+            }
+            onClick={() => void runStreamSurgery()}
+          >
+            {streamingBusy ? t("eval.streamRunning") : t("eval.streamRunBtn")}
+          </button>
+        </div>
+        {streamResult && (
+          <div className="studio-stack" data-testid="stream-surgery-result" aria-live="polite">
+            <p className="d5-subcopy">
+              <strong>{t("eval.streamResultSaved")}:</strong> <code>{streamResult.output_dir}</code>
+            </p>
+            <p className="d5-subcopy">
+              shards {streamResult.surgery.modified_shards}/{streamResult.surgery.shard_count} · untouched{" "}
+              {streamResult.surgery.copied_untouched_shards} · tensors {streamResult.surgery.modified_tensors} ·
+              synthesized biases {streamResult.surgery.synthesized_biases} · TBW{" "}
+              {streamResult.surgery.estimated_ssd_tbw_pct_of_600tbw}%
+            </p>
+            {streamResult.surgery.warnings && streamResult.surgery.warnings.length > 0 && (
+              <div className="wvi-notice" role="alert" data-testid="stream-surgery-warnings">
+                {streamResult.surgery.warnings.map((warn, idx) => (
+                  <div key={`sw-${idx}`}>{warn}</div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
       <section className="d5-panel" aria-labelledby="eval-controls-title">
         <h2 id="eval-controls-title">{t("eval.controlsTitle")}</h2>
         <div className="studio-form-grid">

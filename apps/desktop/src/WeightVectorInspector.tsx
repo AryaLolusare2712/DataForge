@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   DesktopIpcError,
   desktopIpc,
+  isCheckpointDirectoryInspection,
   type StudioRun,
+  type StudioWeightsInspectResult,
   type VectorInspectionResult,
   type WeightHistogramBin,
   type WeightInspectionResult,
@@ -345,7 +347,7 @@ export function WeightInspectorSection({
   const [inspectRunId, setInspectRunId] = useState(selectedAdapterRunId);
   const lastPropRunIdRef = useRef(selectedAdapterRunId);
   const [customPath, setCustomPath] = useState("");
-  const [inspection, setInspection] = useState<WeightInspectionResult | null>(null);
+  const [inspection, setInspection] = useState<StudioWeightsInspectResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -385,30 +387,37 @@ export function WeightInspectorSection({
     }
   }, [selectedAdapterRunId, selectableRuns, inspectRunId]);
 
-  const allLayerKeys = useMemo(
-    () => (inspection ? inspection.layers.map((l) => l.layer_key) : []),
+  const fileInspection = useMemo<WeightInspectionResult | null>(
+    () => (inspection && !isCheckpointDirectoryInspection(inspection) ? inspection : null),
     [inspection],
+  );
+  const checkpointInspection =
+    inspection && isCheckpointDirectoryInspection(inspection) ? inspection : null;
+
+  const allLayerKeys = useMemo(
+    () => (fileInspection ? fileInspection.layers.map((l) => l.layer_key) : []),
+    [fileInspection],
   );
 
   const maxEffectiveNorm = useMemo(() => {
-    if (!inspection) return 1;
+    if (!fileInspection) return 1;
     let peak = 1e-9;
-    for (const layer of inspection.layers) {
-      for (const sub of inspection.submodules) {
+    for (const layer of fileInspection.layers) {
+      for (const sub of fileInspection.submodules) {
         const stats = layer.submodules[sub];
         if (stats && stats.effective_norm > peak) peak = stats.effective_norm;
       }
     }
     return peak;
-  }, [inspection]);
+  }, [fileInspection]);
 
   const cellTensors = useMemo<WeightTensorSummary[]>(() => {
-    if (!inspection || !selectedCell) return [];
-    return inspection.tensors.filter(
+    if (!fileInspection || !selectedCell) return [];
+    return fileInspection.tensors.filter(
       (tensor) =>
         tensor.layer_key === selectedCell.layerKey && tensor.submodule === selectedCell.submodule,
     );
-  }, [inspection, selectedCell]);
+  }, [fileInspection, selectedCell]);
 
   function findFirstPopulatedCell(res: WeightInspectionResult): { layerKey: string; submodule: string } | null {
     for (const layer of res.layers) {
@@ -432,7 +441,7 @@ export function WeightInspectorSection({
         trimmedPath ? { path: trimmedPath } : { runId: targetRunId },
       );
       setInspection(res);
-      setSelectedCell(findFirstPopulatedCell(res));
+      setSelectedCell(isCheckpointDirectoryInspection(res) ? null : findFirstPopulatedCell(res));
       setSelectedLayers([]);
       setLayerScales({});
       setActiveLayerScale(1.0);
@@ -482,20 +491,20 @@ export function WeightInspectorSection({
   }
 
   async function handleSaveEdit() {
-    if (!inspection || !outputName.trim() || loading || saving || busy) return;
+    if (!fileInspection || !outputName.trim() || loading || saving || busy) return;
     const trimmedGlobal = globalScale.trim();
     const parsedGlobal = Number(trimmedGlobal);
     if (!trimmedGlobal || !Number.isFinite(parsedGlobal) || parsedGlobal < -3 || parsedGlobal > 3) {
       setErrorMsg(t("weights.invalidGlobalScale"));
       return;
     }
-    const targetPayload = inspection.run_id
-      ? { runId: inspection.run_id }
-      : inspection.source_path
-        ? { path: inspection.source_path }
+    const targetPayload = fileInspection.run_id
+      ? { runId: fileInspection.run_id }
+      : fileInspection.source_path
+        ? { path: fileInspection.source_path }
         : null;
     if (!targetPayload) return;
-    const beforeNorm = computeTotalEffectiveNorm(inspection);
+    const beforeNorm = computeTotalEffectiveNorm(fileInspection);
     setSaving(true);
     setErrorMsg(null);
     setStatusMsg(null);
@@ -546,8 +555,8 @@ export function WeightInspectorSection({
   }
 
   const canInspect = Boolean(customPath.trim() || inspectRunId || selectableRuns[0]?.run_id);
-  const loraR = inspection?.adapter_config?.r;
-  const loraAlpha = inspection?.adapter_config?.lora_alpha;
+  const loraR = fileInspection?.adapter_config?.r;
+  const loraAlpha = fileInspection?.adapter_config?.lora_alpha;
   const activeScaleEntries = Object.entries(layerScales);
   const selectedRangeSummary = formatLayerRanges(selectedLayers, allLayerKeys);
 
@@ -612,24 +621,100 @@ export function WeightInspectorSection({
         </label>
       </div>
 
-      {inspection && (
+      {checkpointInspection && (
+        <div className="studio-stack" data-testid="checkpoint-directory-summary">
+          <div className="wvi-kpi-row">
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiArchitecture")}</span>
+              <strong>{checkpointInspection.base_model ?? "HF Checkpoint"}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiShards")}</span>
+              <strong>{checkpointInspection.shard_count}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiTensors")}</span>
+              <strong>{checkpointInspection.total_tensors}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiParams")}</span>
+              <strong>{formatCompactCount(checkpointInspection.total_params)}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiSize")}</span>
+              <strong>{formatBytes(checkpointInspection.total_bytes)}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiPeakRam")}</span>
+              <strong>{formatBytes(checkpointInspection.estimated_peak_ram_bytes)}</strong>
+            </div>
+          </div>
+
+          <div className="wvi-notice">{t("weights.checkpointDirNotice")}</div>
+
+          <p className="d5-subcopy">
+            {t("weights.checkpointMetaSummary", {
+              layers:
+                checkpointInspection.layer_indices.length > 0
+                  ? `${checkpointInspection.layer_count} (L${checkpointInspection.layer_indices[0]}–L${checkpointInspection.layer_indices[checkpointInspection.layer_indices.length - 1]})`
+                  : String(checkpointInspection.layer_count),
+              dtypes:
+                Object.entries(checkpointInspection.dtype_counts)
+                  .map(([dt, count]) => `${dt}:${count}`)
+                  .join(", ") || "-",
+              hidden:
+                checkpointInspection.hidden_sizes.length > 0
+                  ? checkpointInspection.hidden_sizes.join(", ")
+                  : "-",
+            })}
+          </p>
+
+          {checkpointInspection.targetable_submodules.length > 0 && (
+            <div className="wvi-submodules-block">
+              <span className="wvi-visual-label">{t("weights.checkpointSubmodulesLabel")}</span>
+              <div className="eval-neuron-chips">
+                {checkpointInspection.targetable_submodules.map((sub) => (
+                  <span key={`ckpt-sub-${sub}`} className="d5-badge">
+                    {sub}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {checkpointInspection.shards.length > 0 && (
+            <div className="wvi-submodules-block">
+              <span className="wvi-visual-label">{t("weights.checkpointShardsLabel")}</span>
+              <div className="wvi-stats-line">
+                {checkpointInspection.shards.map((shard) => (
+                  <span key={`ckpt-shard-${shard.name}`} className="d5-badge">
+                    {`${shard.name} · ${formatBytes(shard.bytes)} · ${shard.tensor_count}t`}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {fileInspection && (
         <div className="studio-stack">
           <div className="wvi-kpi-row">
             <div className="wvi-kpi-card">
               <span>{t("weights.kpiArchitecture")}</span>
-              <strong>{inspection.architecture_summary}</strong>
+              <strong>{fileInspection.architecture_summary}</strong>
             </div>
             <div className="wvi-kpi-card">
               <span>{t("weights.kpiTensors")}</span>
-              <strong>{inspection.total_tensors}</strong>
+              <strong>{fileInspection.total_tensors}</strong>
             </div>
             <div className="wvi-kpi-card">
               <span>{t("weights.kpiParams")}</span>
-              <strong>{formatCompactCount(inspection.total_params)}</strong>
+              <strong>{formatCompactCount(fileInspection.total_params)}</strong>
             </div>
             <div className="wvi-kpi-card">
               <span>{t("weights.kpiSize")}</span>
-              <strong>{formatBytes(inspection.file_bytes)}</strong>
+              <strong>{formatBytes(fileInspection.file_bytes)}</strong>
             </div>
             {(loraR !== undefined || loraAlpha !== undefined) && (
               <div className="wvi-kpi-card">
@@ -639,7 +724,7 @@ export function WeightInspectorSection({
             )}
           </div>
 
-          {inspection.layers.length > 0 && inspection.submodules.length > 0 && (
+          {fileInspection.layers.length > 0 && fileInspection.submodules.length > 0 && (
             <div className="wvi-heatmap-block">
               <div className="d5-toolbar">
                 <h3>{t("weights.heatmapTitle")}</h3>
@@ -650,7 +735,7 @@ export function WeightInspectorSection({
                   <thead>
                     <tr>
                       <th>{t("weights.heatmapLayerCol")}</th>
-                      {inspection.submodules.map((sub) => (
+                      {fileInspection.submodules.map((sub) => (
                         <th key={sub} className={zeroModules.includes(sub) ? "wvi-heat-muted" : undefined}>
                           {sub}
                         </th>
@@ -658,7 +743,7 @@ export function WeightInspectorSection({
                     </tr>
                   </thead>
                   <tbody>
-                    {inspection.layers.map((layer) => {
+                    {fileInspection.layers.map((layer) => {
                       const layerOverride = layerScales[layer.layer_key];
                       const parsedGlobalScale = Number.isFinite(Number(globalScale)) ? Number(globalScale) : 1.0;
                       const layerScaled = layerOverride !== undefined && Math.abs(layerOverride - 1) > 1e-6;
@@ -668,7 +753,7 @@ export function WeightInspectorSection({
                             <span className="wvi-layer-tag">{layer.layer_key}</span>
                             {layerScaled && <span className="wvi-lp-scale">{` ${layerOverride.toFixed(2)}×`}</span>}
                           </th>
-                          {inspection.submodules.map((sub) => {
+                          {fileInspection.submodules.map((sub) => {
                             const stats = layer.submodules[sub];
                             if (!stats) {
                               return <td key={sub} className="wvi-heat-empty">·</td>;
@@ -866,11 +951,11 @@ export function WeightInspectorSection({
               </div>
             )}
 
-            {inspection.submodules.length > 0 && (
+            {fileInspection.submodules.length > 0 && (
               <div className="wvi-submodules-block">
                 <span className="wvi-visual-label">{t("weights.zeroModulesLabel")}</span>
                 <div className="wvi-submodule-checks">
-                  {inspection.submodules.map((sub) => (
+                  {fileInspection.submodules.map((sub) => (
                     <label key={sub} className="studio-checkbox">
                       <input
                         type="checkbox"
