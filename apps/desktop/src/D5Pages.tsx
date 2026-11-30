@@ -1,0 +1,657 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { DesktopIpcError, desktopIpc } from "./desktopIpc";
+import { useI18n } from "./i18n";
+import type { TranslationKey } from "./i18n";
+import type {
+  BackendStatus,
+  DatasetListResult,
+  DatasetSummary,
+  DiagnosticDoctorResult,
+  DiagnosticFindingView,
+  DiagnosticReportResult,
+  ExportDestination,
+  ExportPreparation,
+  ExportResult,
+  RecentCapabilityFailure,
+  RecentPluginFailure,
+  SearchResponse,
+  WorkspaceResult,
+} from "./desktopIpc";
+
+const safeError = (error: unknown, t: (key: TranslationKey) => string) => error instanceof DesktopIpcError
+  ? error.diagnostic.code === "DF612"
+    ? t("export.folderCollision")
+    : `${t("common.error.operation")} (${error.diagnostic.code})`
+  : t("common.error.operation");
+
+const exportStateKeys: Record<"incomplete" | "ready" | "completed", TranslationKey> = {
+  incomplete: "export.state.incomplete",
+  ready: "export.state.ready",
+  completed: "export.state.completed",
+};
+
+function DatasetPicker({
+  datasets,
+  selected,
+  onSelect,
+  onNext,
+  hasNext,
+  loading,
+  t,
+}: {
+  datasets: DatasetSummary[];
+  selected: string;
+  onSelect: (id: string) => void;
+  onNext: () => void;
+  hasNext: boolean;
+  loading: boolean;
+  t: (key: TranslationKey) => string;
+}) {
+  return <div className="d5-dataset-picker">
+    <label htmlFor="d5-dataset">{t("search.verifiedDataset")}</label>
+    <select id="d5-dataset" value={selected} disabled={loading || datasets.length === 0} onChange={(event) => onSelect(event.target.value)}>
+      {datasets.length === 0 && <option value="">{t("export.noDatasets")}</option>}
+      {datasets.map((item) => <option key={item.manifestArtifactId} value={item.manifestArtifactId}>
+        {datasetTitle(item, t)} · {t(item.verificationState === "VALID" ? "export.verified" : "export.needsAttention")}
+      </option>)}
+    </select>
+    <button type="button" className="secondary-action" onClick={onNext} disabled={!hasNext || loading}>{t("export.moreDatasets")}</button>
+  </div>;
+}
+
+function useDatasets(ready: boolean, t: (key: TranslationKey) => string) {
+  const [page, setPage] = useState<DatasetListResult | null>(null);
+  const [cursor, setCursor] = useState("");
+  const [history, setHistory] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(async (nextCursor: string) => {
+    if (!ready) return;
+    setLoading(true);
+    try {
+      const next = await desktopIpc.listDatasets("20", nextCursor);
+      setPage(next);
+      setCursor(nextCursor);
+      setError(null);
+    } catch (reason) { setError(safeError(reason, t)); }
+    finally { setLoading(false); }
+  }, [ready, t]);
+  useEffect(() => { void load(""); }, [load]);
+  const next = () => {
+    if (!page?.nextCursor) return;
+    setHistory((items) => [...items, cursor]);
+    void load(page.nextCursor);
+  };
+  const previous = () => {
+    const prior = history.at(-1);
+    if (prior === undefined) return;
+    setHistory((items) => items.slice(0, -1));
+    void load(prior);
+  };
+  return { datasets: page?.datasets ?? [], loading, error, next, previous, hasNext: Boolean(page?.nextCursor), hasPrevious: history.length > 0 };
+}
+
+function Empty({ children }: { children: string }) {
+  return <p className="d5-empty">{children}</p>;
+}
+
+export function SearchPage({ ready }: { ready: boolean }) {
+  const { t } = useI18n();
+  const listing = useDatasets(ready, t);
+  const [selected, setSelected] = useState("");
+  const [selectedNameResult, setSelectedNameResult] = useState<DatasetSummary | null>(null);
+  const [query, setQuery] = useState("");
+  const [submitted, setSubmitted] = useState("");
+  const [result, setResult] = useState<SearchResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const requestSequence = useRef(0);
+  const lastQueryKey = useRef("");
+  const [nameMatches, setNameMatches] = useState<DatasetListResult | null>(null);
+  const [nameCursor, setNameCursor] = useState("");
+  const [nameHistory, setNameHistory] = useState<string[]>([]);
+  const [nameSearching, setNameSearching] = useState(false);
+  const nameSearchSequence = useRef(0);
+  const lastNameQuery = useRef("");
+  const pageDataset = listing.datasets.find((item) => item.manifestArtifactId === selected);
+  const dataset = selectedNameResult?.manifestArtifactId === selected ? selectedNameResult : pageDataset;
+  const nameQuery = query.trim().toLowerCase();
+  const matchingDatasets = nameMatches?.datasets ?? [];
+  const pickerDatasets = dataset && !listing.datasets.some((item) => item.manifestArtifactId === selected)
+    ? [dataset, ...listing.datasets]
+    : listing.datasets;
+
+  useEffect(() => {
+    const requestId = ++nameSearchSequence.current;
+    let active = true;
+    if (!nameQuery) {
+      lastNameQuery.current = "";
+      setNameMatches(null);
+      setNameCursor("");
+      setNameHistory([]);
+      setNameSearching(false);
+      return () => { active = false; };
+    }
+    if (lastNameQuery.current !== nameQuery) {
+      lastNameQuery.current = nameQuery;
+      setNameMatches(null);
+      setNameHistory([]);
+      if (nameCursor) {
+        setNameCursor("");
+        return () => { active = false; };
+      }
+    }
+    setNameSearching(true);
+    const timer = window.setTimeout(() => {
+      void desktopIpc.searchDatasetNames(nameQuery, "20", nameCursor)
+        .then((page) => { if (active && requestId === nameSearchSequence.current) setNameMatches(page); })
+        .catch((reason: unknown) => { if (active && requestId === nameSearchSequence.current) setError(safeError(reason, t)); })
+        .finally(() => { if (active && requestId === nameSearchSequence.current) setNameSearching(false); });
+    }, 220);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [nameQuery, nameCursor, t]);
+
+  useEffect(() => {
+    if (!listing.datasets.some((item) => item.manifestArtifactId === selected)
+      && selectedNameResult?.manifestArtifactId !== selected) {
+      setSelected(listing.datasets.find((item) => item.verificationState === "VALID")?.manifestArtifactId ?? "");
+      setResult(null);
+    }
+  }, [listing.datasets, selected, selectedNameResult]);
+
+  const search = useCallback(async (cursor = "", queryValue = query.trim()) => {
+    if (!queryValue) { setError(t("search.enterWords")); setResult(null); return; }
+    if (!dataset || dataset.verificationState !== "VALID") return;
+    const requestId = ++requestSequence.current;
+    lastQueryKey.current = `${dataset.manifestArtifactId}\u0000${dataset.manifestContentHash}\u0000${queryValue}`;
+    setLoading(true);
+    setError(null);
+    try {
+      const page = await desktopIpc.searchCorpus(dataset.manifestArtifactId, dataset.manifestContentHash, queryValue, cursor);
+      if (requestId !== requestSequence.current) return;
+      setResult(page);
+      setSubmitted(queryValue);
+    } catch (reason) {
+      if (requestId === requestSequence.current) { setError(safeError(reason, t)); setResult(null); }
+    } finally { if (requestId === requestSequence.current) setLoading(false); }
+  }, [dataset, query, t]);
+
+  useEffect(() => {
+    const queryValue = query.trim();
+    if (!queryValue || !dataset || dataset.verificationState !== "VALID") return;
+    const key = `${dataset.manifestArtifactId}\u0000${dataset.manifestContentHash}\u0000${queryValue}`;
+    const timer = window.setTimeout(() => {
+      if (lastQueryKey.current !== key) void search("", queryValue);
+    }, 220);
+    return () => { window.clearTimeout(timer); requestSequence.current += 1; };
+  }, [query, dataset, search]);
+
+  if (!ready) return <section className="d5-panel"><Empty>{t("search.localWorkspace")}</Empty></section>;
+  return <section className="d5-page" aria-label={t("search.localCorpus")}>
+    <div className="d5-panel">
+      <p className="d5-explainer"><strong>{t("search.matchingRecords")}</strong> — {t("search.explainer")}</p>
+      <DatasetPicker datasets={pickerDatasets} selected={selected} onSelect={(id) => { requestSequence.current += 1; lastQueryKey.current = ""; setLoading(false); setSelectedNameResult(null); setSelected(id); setResult(null); setSubmitted(""); setError(null); }} onNext={listing.next} hasNext={listing.hasNext} loading={listing.loading} t={t} />
+      <div className="d5-page-nav"><button type="button" className="secondary-action" onClick={listing.previous} disabled={!listing.hasPrevious || listing.loading}>{t("export.previousDatasets")}</button><span>{listing.loading ? t("export.loading") : t("export.shown", { count: listing.datasets.length })}</span></div>
+      <form className="d5-search-form" aria-label={t("search.localCorpus")} onSubmit={(event) => { event.preventDefault(); void search(); }}>
+        <label htmlFor="d5-query">{t("search.wordsToFind")}</label>
+        <div><input id="d5-query" value={query} maxLength={512} onChange={(event) => { requestSequence.current += 1; lastQueryKey.current = ""; setLoading(false); setQuery(event.target.value); setResult(null); setSubmitted(""); setError(null); }} placeholder={t("search.placeholder")} /><button type="submit" className="primary-action" disabled={loading || !dataset || dataset.verificationState !== "VALID"}>{loading ? t("search.searching") : t("search.search")}</button></div>
+      </form>
+      {nameQuery && <div className="d5-dataset-name-matches" aria-live="polite">
+        <strong>{t("search.matchingDatasets")}</strong>
+        {nameSearching ? <p>{t("export.loading")}</p> : matchingDatasets.length === 0 ? <p>{t("search.noDatasetMatches")}</p> : matchingDatasets.map((item) => (
+          <button key={item.manifestArtifactId} type="button" className="secondary-action" onClick={() => {
+            requestSequence.current += 1;
+            lastQueryKey.current = "";
+            setLoading(false);
+            setSelectedNameResult(item);
+            setSelected(item.manifestArtifactId);
+            setResult(null);
+            setSubmitted("");
+            setError(null);
+          }}>{item.displayName ?? t("datasets.dataset")}</button>
+        ))}
+        {nameMatches && <div className="page-controls">
+          <button type="button" className="secondary-action" disabled={!nameHistory.length || nameSearching} onClick={() => {
+            const previous = nameHistory[nameHistory.length - 1];
+            if (previous === undefined) return;
+            setNameHistory((items) => items.slice(0, -1));
+            setNameCursor(previous);
+          }}>{t("datasets.previous")}</button>
+          <button type="button" className="secondary-action" disabled={!nameMatches.nextCursor || nameSearching} onClick={() => {
+            if (!nameMatches.nextCursor) return;
+            setNameHistory((items) => [...items, nameCursor]);
+            setNameCursor(nameMatches.nextCursor);
+          }}>{t("datasets.next")}</button>
+        </div>}
+      </div>}
+      {listing.error && <p className="d5-error" role="alert">{listing.error}</p>}
+      {error && <p className="d5-error" role="alert">{error}</p>}
+    </div>
+    {result && <div className="d5-panel d5-results" aria-live="polite">
+      <div className="d5-results-heading"><div><span className="eyebrow">{t("search.matchingRecords")}</span><h2>{dataset ? datasetTitle(dataset, t) : t("search.verifiedDataset")}</h2><p>{t("search.query", { query: submitted, count: result.results.length })}</p><details><summary>{t("search.datasetIdentifiers")}</summary><dl><dt>{t("datasets.datasetId")}</dt><dd><code>{result.datasetId}</code></dd><dt>{t("export.manifestArtifact")}</dt><dd><code>{result.manifestArtifactId}</code></dd><dt>{t("import.contentHash")}</dt><dd><code>{result.manifestContentHash}</code></dd></dl></details></div><span className="d5-quality">{t("search.localLexical")}</span></div>
+      {result.results.length === 0 ? <Empty>{t("search.noResults")}</Empty> : result.results.map((row) => <article className="d5-result" key={row.recordId}>
+        <p>{row.snippet}</p>
+        <details><summary>{t("search.recordProvenance")}</summary><dl>
+          <dt>{t("datasets.recordId")}</dt><dd><code>{row.recordId}</code></dd>
+          <dt>{t("import.sourceId")}</dt><dd><code>{row.sourceAssetId}</code></dd>
+          <dt>{t("import.contentHash")}</dt><dd><code>{row.recordContentSha256}</code></dd>
+          <dt>{t("datasets.recordArtifact")}</dt><dd><code>{row.recordArtifactId}</code></dd>
+          <dt>{t("search.matchingWords")}</dt><dd>{row.matchedTerms.join(", ")}</dd>
+        </dl></details>
+      </article>)}
+      <div className="d5-page-nav"><span>{result.page.end ? t("search.endResults") : t("search.moreResults")}</span><button type="button" className="secondary-action" disabled={!result.page.nextCursor || loading} onClick={() => void search(result.page.nextCursor, submitted)}>{t("search.nextResults")}</button></div>
+    </div>}
+  </section>;
+}
+
+export function ExportPage({ ready }: { ready: boolean }) {
+  const { t, language } = useI18n();
+  const listing = useDatasets(ready, t);
+  const [selected, setSelected] = useState("");
+  const [prepared, setPrepared] = useState<ExportPreparation | null>(null);
+  const [destination, setDestination] = useState<(ExportDestination & { displayName: string; displayPath: string }) | null>(null);
+  const [result, setResult] = useState<ExportResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dataset = listing.datasets.find((item) => item.manifestArtifactId === selected);
+
+  useEffect(() => {
+    if (!listing.datasets.some((item) => item.manifestArtifactId === selected)) {
+      const first = listing.datasets.find((item) => item.verificationState === "VALID") ?? listing.datasets[0];
+      setSelected(first?.manifestArtifactId ?? "");
+      setPrepared(null);
+    }
+  }, [listing.datasets, selected]);
+  useEffect(() => {
+    let active = true;
+    if (!ready || !dataset || dataset.verificationState !== "VALID") { setPrepared(null); return; }
+    setPrepared(null);
+    setResult(null);
+    setLoading(true);
+    void desktopIpc.prepareExport(dataset.manifestArtifactId, dataset.manifestContentHash)
+      .then((value) => { if (active) { setPrepared(value); setError(null); } })
+      .catch((reason) => { if (active) { setError(safeError(reason, t)); setPrepared(null); } })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [ready, selected, dataset?.manifestContentHash, dataset?.manifestArtifactId, t]);
+
+  async function chooseDestination() {
+    setError(null);
+    try {
+      const selection = await desktopIpc.selectExportDestination();
+      setDestination(selection.selected && selection.displayName && selection.displayPath
+        ? { ...selection, displayName: selection.displayName, displayPath: selection.displayPath }
+        : null);
+      setResult(null);
+      if (selection.selected && (!selection.displayName || !selection.displayPath)) setError(t("export.destinationUnavailable"));
+    } catch (reason) { setDestination(null); setResult(null); setError(safeError(reason, t)); }
+  }
+
+  async function runExport() {
+    if (!dataset || !prepared || prepared.verificationState !== "VALID" || !destination) return;
+    setLoading(true);
+    setError(null);
+    setResult(null);
+    try { setResult(await desktopIpc.runExport(dataset.manifestArtifactId, dataset.manifestContentHash)); }
+    catch (reason) {
+      setError(safeError(reason, t));
+      if (reason instanceof DesktopIpcError && reason.diagnostic.code === "DF612") setDestination(null);
+    }
+    finally { setLoading(false); }
+  }
+
+  if (!ready) return <section className="d5-panel"><Empty>{t("export.localWorkspace")}</Empty></section>;
+  const previewCounts = prepared?.verificationState === "VALID" ? prepared.splitCounts : dataset?.splitCounts;
+  const files = previewCounts
+    ? [...["train", "validation", "test"].filter((name) => Object.hasOwn(previewCounts, name)).map((name) => `${name}.jsonl`), "manifest.json"]
+    : [];
+  const acceptedCount = dataset?.counts?.accepted;
+  const exportReady = Boolean(dataset && dataset.verificationState === "VALID" && prepared?.verificationState === "VALID");
+  const outputPath = destination && result ? exportLocation(destination.displayPath, result.outputName) : null;
+  const step1State = result ? "completed" : exportReady ? "ready" : "incomplete";
+  const step2State = result ? "completed" : destination ? "ready" : "incomplete";
+  const step3State = result ? "completed" : exportReady && destination ? "ready" : "incomplete";
+  const step3Reason = !dataset ? "export.step3SelectDataset" : !exportReady ? "export.step3VerifyDataset" : !destination ? "export.chooseBeforeExport" : null;
+  return <section className="d5-page" aria-label={t("nav.export")}>
+    <div className={`d5-export-step d5-export-step-${step1State}`} data-export-step="1" data-state={step1State}>
+      {listing.error && <p className="d5-error" role="alert">{listing.error}</p>}
+      <div className="d5-export-step-heading"><span className="step-number" aria-hidden="true">1</span><div><span className="export-step-label">{t("export.step1")}</span><h2>{t("export.processedDatasets")}</h2><p>{t("export.step1Help")}</p></div><span className={`export-step-state ${step1State}`}>{t(exportStateKeys[step1State])}</span></div>
+      {listing.loading && listing.datasets.length === 0 ? <Empty>{t("export.loadingDatasets")}</Empty>
+        : listing.datasets.length === 0 ? <div className="d5-empty-state">
+          <Empty>{t("export.noDatasets")}</Empty>
+          <nav aria-label={t("export.nextSteps")}><a href="#/sources">{t("export.goImport")}</a><a href="#/jobs">{t("export.viewJobs")}</a></nav>
+        </div>
+          : <div className="d5-export-datasets" role="group" aria-label={t("export.selectDataset")}>
+            {listing.datasets.map((item) => <button
+              key={item.manifestArtifactId}
+              type="button"
+              className={`d5-export-dataset${item.manifestArtifactId === selected ? " selected" : ""}`}
+              aria-pressed={item.manifestArtifactId === selected}
+              onClick={() => { setSelected(item.manifestArtifactId); setError(null); setDestination(null); setResult(null); }}
+            >
+              <strong>{datasetTitle(item, t)}</strong>
+              <span>{dateLabel(item.publishedAt, language, t)} · {countLabel(item.counts?.accepted, t)} · {t(item.verificationState === "VALID" ? "export.verified" : "export.needsAttention")}</span>
+              <span>{splitCountLabel(item.splitCounts, t)}</span>
+            </button>)}
+          </div>}
+      {listing.datasets.length > 0 && <div className="d5-page-nav"><button type="button" className="secondary-action" onClick={listing.previous} disabled={!listing.hasPrevious || listing.loading}>{t("export.previousDatasets")}</button><span>{listing.loading ? t("export.loading") : t("export.shown", { count: listing.datasets.length })}</span><button type="button" className="secondary-action" onClick={listing.next} disabled={!listing.hasNext || listing.loading}>{t("export.moreDatasets")}</button></div>}
+      {dataset && <section className="d5-selected-dataset" aria-label={t("export.selectedDataset")}>
+        <h3>{t("export.selectedDataset")}</h3>
+        <strong>{datasetTitle(dataset, t)}</strong>
+        <span>{dateLabel(dataset.publishedAt, language, t)} · {countLabel(acceptedCount, t)} · SILVER</span>
+        <span className={`d5-state ${dataset.verificationState === "VALID" ? "good" : "warn"}`}>
+          {loading ? t("export.verifying") : prepared?.verificationState === "VALID" ? t("export.verifiedBy") : dataset.verificationState === "FAILED" ? t("export.couldNotVerify") : t("export.verificationRequired")}
+        </span>
+        {dataset.verificationState !== "VALID" && <p>{t("export.cannotExportUnverified")}</p>}
+        <details><summary>{t("export.identifiers")}</summary><dl>
+          {dataset.datasetId && <><dt>{t("datasets.datasetId")}</dt><dd><code>{dataset.datasetId}</code></dd></>}
+          <dt>{t("export.manifestArtifact")}</dt><dd><code>{dataset.manifestArtifactId}</code></dd>
+        </dl></details>
+      </section>}
+      {error && <p className="d5-error" role="alert">{error}</p>}
+    </div>
+    <section className={`d5-export-step d5-export-step-${step2State}`} data-export-step="2" data-state={step2State} aria-labelledby="export-destination-heading">
+      <div className="d5-export-step-heading"><span className="step-number" aria-hidden="true">2</span><div><span className="export-step-label">{t("export.step2")}</span><h2 id="export-destination-heading">{t("export.chooseDestination")}</h2><p>{t("export.step2Help")}</p></div><span className={`export-step-state ${step2State}`}>{t(exportStateKeys[step2State])}</span></div>
+      <button type="button" className="secondary-action" onClick={() => void chooseDestination()} disabled={loading || !exportReady}>{t("export.chooseDestination")}</button>
+      {destination ? <p className="export-path"><strong>{t("export.saveTo")}</strong><code title={destination.displayPath} tabIndex={0}>{destination.displayPath}</code></p> : <p className="export-destination-required" role="status">{!dataset ? t("export.step3SelectDataset") : !exportReady ? t("export.step3VerifyDataset") : t("export.noDestination")}</p>}
+    </section>
+    <section className={`d5-export-step d5-export-step-${step3State}`} data-export-step="3" data-state={step3State} aria-labelledby="export-action-heading">
+      <div className="d5-export-step-heading"><span className="step-number" aria-hidden="true">3</span><div><span className="export-step-label">{t("export.step3")}</span><h2 id="export-action-heading">{t("export.exportDataset")}</h2><p>{t("export.step3Help")}</p></div><span className={`export-step-state ${step3State}`}>{t(exportStateKeys[step3State])}</span></div>
+      <h3>{t("export.willExport")}</h3>
+      {files.length > 0 ? <ul className="export-expected-files">{files.map((file) => <li key={file}>{file}</li>)}</ul> : <p>{t("export.waitingContents")}</p>}
+      {step3Reason && <p className="export-destination-required" role="status">{t(step3Reason)}</p>}
+      <button type="button" className="primary-action" onClick={() => void runExport()} disabled={loading || !exportReady || !destination}>{loading ? t("export.exporting") : t("export.exportDataset")}</button>
+    </section>
+    {result && <div className="d5-panel d5-success" role="status"><strong>{t("export.complete")}</strong><span>{t("export.successFiles", { quality: result.qualityCeiling })}</span>{outputPath ? <p className="export-path"><strong>{t("export.savedToLabel")}</strong><code data-testid="export-success-path" title={outputPath} tabIndex={0}>{outputPath}</code></p> : <p>{t("export.destinationUnavailable")}</p>}<ul>{result.files.map((file) => <li key={file}><code>{file}</code></li>)}</ul></div>}
+  </section>;
+}
+
+function datasetTitle(dataset: DatasetSummary, t: (key: TranslationKey, values?: Record<string, string | number>) => string): string {
+  const profileNames: Record<string, TranslationKey> = {
+    source_only: "dataset.profile.source_only",
+    teacher_pair: "dataset.profile.teacher_pair",
+    source_pair: "dataset.profile.source_pair",
+    parallel_book_dataset: "dataset.profile.parallel_book_dataset",
+  };
+  return dataset.displayName ?? (dataset.profileId
+    ? t(profileNames[dataset.profileId] ?? "dataset.profile.unknown")
+    : dataset.counts?.accepted !== undefined
+      ? `${t("datasets.dataset")} · ${countLabel(dataset.counts.accepted, t)}`
+      : t("dataset.profile.unknown"));
+}
+
+function dateLabel(value: string, language: "en" | "vi", t: (key: TranslationKey) => string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf())
+    ? t("dataset.creationUnavailable")
+    : new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US", { dateStyle: "medium", timeZone: "UTC" }).format(date);
+}
+
+function countLabel(value: number | undefined, t: (key: TranslationKey, values?: Record<string, string | number>) => string): string {
+  return value === undefined ? t("dataset.countUnavailable") : t(value === 1 ? "dataset.acceptedOne" : "dataset.acceptedMany", { count: value });
+}
+
+function splitCountLabel(value: DatasetSummary["splitCounts"], t: (key: TranslationKey, values?: Record<string, string | number>) => string): string {
+  if (!value) return t("dataset.splitUnavailable");
+  return ["train", "validation", "test"]
+    .filter((name) => Object.hasOwn(value, name))
+    .map((name) => t("export.countLabel", { name, count: value[name] ?? 0 }))
+    .join(" · ");
+}
+
+function exportLocation(parent: string, outputName: string): string | null {
+  if (!/^dataforge-dataset-[a-f0-9]{16}$/.test(outputName)) return null;
+  return `${parent.replace(/\/+$/, "")}/${outputName}`;
+}
+
+type CapabilityState = "Ready" | "Unavailable" | "Needs attention" | "Checking" | "Not checked";
+type CapabilitySummary = { name: string; state: CapabilityState; description: string; nextStep?: string };
+type Translate = ReturnType<typeof useI18n>["t"];
+
+function severityKey(value: number): TranslationKey {
+  return (["diagnostics.severity.info", "diagnostics.severity.warning", "diagnostics.severity.error", "diagnostics.severity.critical"] as const)[value]
+    ?? "diagnostics.severity.unknown";
+}
+
+function reportTitle(command: string, t: Translate): string {
+  if (command.includes("documents")) return t("diagnostics.documents");
+  if (command.includes("media")) return t("diagnostics.media");
+  if (command.includes("teachers")) return t("diagnostics.translation");
+  return command.includes("verify") ? t("diagnostics.savedObjectVerification") : t("diagnostics.systemStatus");
+}
+
+function Finding({ finding, t }: { finding: DiagnosticFindingView; t: Translate }) {
+  const severity = severityKey(finding.severity);
+  return <article className="d5-finding">
+    <div><span className={`d5-state severity-${t(severity).toLowerCase()}`}>{t(severity)}</span><strong>{t("diagnostics.finding")}</strong><code>{finding.code}</code></div>
+    {finding.suggestedAction && <p>{t("diagnostics.actionInDetails")}</p>}
+    <details><summary>{t("diagnostics.technicalDetails")}</summary><dl>
+      <dt>{t("diagnostics.safeSummary")}</dt><dd><code>{finding.safeSummary}</code></dd>
+      {finding.suggestedAction && <><dt>{t("diagnostics.nextStep")}</dt><dd><code>{finding.suggestedAction}</code></dd></>}
+      {finding.stage && <><dt>{t("diagnostics.stage")}</dt><dd><code>{finding.stage}</code></dd></>}
+      {finding.artifact && <><dt>{t("diagnostics.artifact")}</dt><dd><code>{finding.artifact}</code></dd></>}
+      {Object.entries(finding.evidence).map(([key, value]) => <div className="d5-evidence-row" key={key}><dt>{key.replaceAll("_", " ")}</dt><dd><code>{String(value)}</code></dd></div>)}
+    </dl></details>
+  </article>;
+}
+
+function Report({ report, t }: { report: DiagnosticReportResult; t: Translate }) {
+  return <section className="d5-report">
+    <div className="d5-report-heading"><h3>{reportTitle(report.command, t)}</h3><span>{report.ok ? t("diagnostics.reportNoErrors") : t("diagnostics.needsAttention")}</span></div>
+    {report.findings.length === 0 ? <p className="d5-no-findings">{t("diagnostics.findings")}</p> : report.findings.map((finding, index) => <Finding key={`${finding.code}:${finding.artifact ?? ""}:${index}`} finding={finding} t={t} />)}
+    {report.findingsTruncated && <p className="d5-error">{t("diagnostics.findingsLimited")}</p>}
+    <details><summary>{t("diagnostics.safeStatus")}</summary><pre>{JSON.stringify(report.data, null, 2)}</pre></details>
+  </section>;
+}
+
+function reportDataValue(data: Record<string, unknown>, camel: string, snake: string): unknown {
+  return data[camel] ?? data[snake];
+}
+
+function capabilityStateLabel(state: CapabilityState, t: Translate): string {
+  const keys: Record<CapabilityState, TranslationKey> = {
+    Ready: "diagnostics.ready",
+    Unavailable: "diagnostics.statusUnavailable",
+    "Needs attention": "diagnostics.stateNeedsAttention",
+    Checking: "diagnostics.stateChecking",
+    "Not checked": "diagnostics.stateNotChecked",
+  };
+  return t(keys[state]);
+}
+
+function capabilitySummaries(
+  status: DiagnosticReportResult | null,
+  doctor: DiagnosticDoctorResult | null,
+  ready: boolean,
+  t: Translate,
+): CapabilitySummary[] {
+  const stateDbAvailable = status
+    ? reportDataValue(status.data, "stateDbAvailable", "state_db_available") === true
+    : false;
+  const coreState: CapabilityState = !ready ? "Unavailable" : !status ? "Checking" : status.ok && stateDbAvailable ? "Ready" : "Needs attention";
+  const coreDescription = coreState === "Ready"
+    ? t("diagnostics.coreReady")
+    : coreState === "Checking"
+      ? t("diagnostics.coreChecking")
+      : t("diagnostics.coreNeedsWorkspace");
+  const capabilities: CapabilitySummary[] = [{ name: t("diagnostics.core"), state: coreState, description: coreDescription }];
+  const reports = doctor?.reports ?? [];
+  const sharedCapabilities = doctor?.capabilities ?? [];
+  const capabilityKeys = [
+    ["documents", "diagnostics.documents"],
+    ["media", "diagnostics.media"],
+    ["asr", "plugins.asr"],
+  ] as const;
+  for (const [id, nameKey] of capabilityKeys) {
+    const value = sharedCapabilities.find((item) => item.id === id);
+    if (!value) {
+      capabilities.push({ name: t(nameKey), state: doctor ? "Not checked" : "Checking", description: t("diagnostics.capabilityNeedsAttention") });
+      continue;
+    }
+    const readyState = value.state === "READY";
+    const state: CapabilityState = readyState ? "Ready" : "Unavailable";
+    const detail = id === "documents"
+      ? value.state === "ASSETS_REQUIRED" ? t("plugins.chooseDocumentAssets") : value.state === "READY" ? t("diagnostics.docsReady") : t("diagnostics.docsUnavailable")
+      : id === "media"
+        ? value.state === "READY" ? t("diagnostics.mediaReady") : t("plugins.ffmpegRequired")
+        : value.state === "MODEL_REQUIRED" ? t("plugins.chooseAsrModel") : value.state === "READY" ? t("diagnostics.mediaReady") : t("plugins.installAsr");
+    capabilities.push({
+      name: t(nameKey), state, description: detail,
+      ...(!readyState ? { nextStep: t("diagnostics.optionalSetup") } : {}),
+    });
+  }
+
+  const teacherReport = reports.find((report) => report.command.includes("teachers"));
+  if (teacherReport) {
+    const teacherTables = reportDataValue(teacherReport.data, "teacherTables", "teacher_tables");
+    capabilities.push({
+      name: t("diagnostics.translation"), state: teacherTables === true ? "Ready" : "Unavailable",
+      description: teacherTables === true ? t("diagnostics.teacherReady") : t("diagnostics.teacherUnavailable"),
+      ...(teacherTables === true ? {} : { nextStep: t("diagnostics.teacherNext") }),
+    });
+  }
+  return capabilities;
+}
+
+function CapabilityCard({ capability, t }: { capability: CapabilitySummary; t: Translate }) {
+  const state = capabilityStateLabel(capability.state, t);
+  return <article className="d5-capability">
+    <div><strong>{capability.name}</strong><span className={`d5-capability-state ${capability.state === "Ready" ? "ready" : capability.state === "Unavailable" || capability.state === "Needs attention" ? "unavailable" : "pending"}`}>{state}</span></div>
+    <p>{capability.description}</p>
+    {capability.nextStep && <p className="d5-next-step"><strong>{t("diagnostics.nextStep")}</strong> {capability.nextStep}</p>}
+  </article>;
+}
+
+export function DiagnosticsPage({ backend, workspace }: { backend: BackendStatus; workspace: WorkspaceResult }) {
+  const { t } = useI18n();
+  const ready = backend.state === "connected" && workspace.state === "valid";
+  const [status, setStatus] = useState<DiagnosticReportResult | null>(null);
+  const [doctor, setDoctor] = useState<DiagnosticDoctorResult | null>(null);
+  const [recentCapabilityFailure, setRecentCapabilityFailure] = useState<RecentCapabilityFailure | null>(null);
+  const [recentPluginFailure, setRecentPluginFailure] = useState<RecentPluginFailure | null>(null);
+  const [fixResults, setFixResults] = useState<{ appliedCount: number; reports: DiagnosticReportResult[] } | null>(null);
+  const [verify, setVerify] = useState<DiagnosticReportResult | null>(null);
+  const [verifyKind, setVerifyKind] = useState<"run" | "artifact">("artifact");
+  const [identifier, setIdentifier] = useState("");
+  const [confirmFix, setConfirmFix] = useState(false);
+  const [fixAcknowledged, setFixAcknowledged] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const refreshAll = useCallback(async () => {
+    if (!ready) return;
+    setLoading(true);
+    try {
+      const [statusResult, doctorResult, pluginResult] = await Promise.all([
+        desktopIpc.diagnosticStatus(),
+        desktopIpc.diagnosticDoctor(),
+        desktopIpc.listPlugins().catch(() => null),
+      ]);
+      setStatus(statusResult); setDoctor(doctorResult);
+      setRecentCapabilityFailure(pluginResult?.recent_capability_failure ?? null);
+      setRecentPluginFailure(pluginResult?.recent_plugin_failure ?? null);
+      setError(null);
+    } catch (reason) { setError(safeError(reason, t)); }
+    finally { setLoading(false); }
+  }, [ready, t]);
+  const refreshStatus = useCallback(async () => {
+    if (!ready) return;
+    setLoading(true);
+    try {
+      const [nextStatus, pluginResult] = await Promise.all([
+        desktopIpc.diagnosticStatus(),
+        desktopIpc.listPlugins().catch(() => null),
+      ]);
+      setStatus(nextStatus);
+      setRecentCapabilityFailure(pluginResult?.recent_capability_failure ?? null);
+      setRecentPluginFailure(pluginResult?.recent_plugin_failure ?? null);
+      setError(null);
+    }
+    catch (reason) { setError(safeError(reason, t)); }
+    finally { setLoading(false); }
+  }, [ready, t]);
+  useEffect(() => { void refreshAll(); }, [refreshAll]);
+
+  const runDoctor = useCallback(async () => {
+    setLoading(true); setError(null); setConfirmFix(false); setFixAcknowledged(false);
+    try { setDoctor(await desktopIpc.diagnosticDoctor()); setFixResults(null); }
+    catch (reason) { setError(safeError(reason, t)); }
+    finally { setLoading(false); }
+  }, [t]);
+
+  async function verifyTarget(event: React.FormEvent) {
+    event.preventDefault();
+    if (!identifier.trim()) { setError(t("diagnostics.errorInput")); return; }
+    setLoading(true); setError(null);
+    try { setVerify(await desktopIpc.diagnosticVerify(verifyKind, identifier.trim())); }
+    catch (reason) { setError(safeError(reason, t)); }
+    finally { setLoading(false); }
+  }
+
+  async function applySafeFix() {
+    if (!doctor?.safeFixAvailable || !confirmFix || !fixAcknowledged) return;
+    setLoading(true); setError(null); setConfirmFix(false); setFixAcknowledged(false);
+    try {
+      const result = await desktopIpc.diagnosticFixSafe(doctor.safeFixCandidateCount);
+      setFixResults(result); setDoctor(await desktopIpc.diagnosticDoctor()); setStatus(await desktopIpc.diagnosticStatus());
+    } catch (reason) { setError(safeError(reason, t)); }
+    finally { setLoading(false); }
+  }
+
+  if (!ready) return <section className="d5-panel" aria-label={t("diagnostics.notReadyTitle")}>
+    <Empty>{t("diagnostics.notReady")}</Empty>
+    <a href="#/home">{t("diagnostics.openOverview")}</a>
+    {backend.diagnostic && <details className="d5-technical-details"><summary>{t("diagnostics.technicalDetails")}</summary><dl><dt>{t("diagnostics.id")}</dt><dd><code>{backend.diagnostic.code}</code></dd><dt>{t("diagnostics.safeSummary")}</dt><dd>{backend.diagnostic.summary}</dd></dl></details>}
+  </section>;
+  const reports = doctor?.reports ?? [];
+  const capabilities = capabilitySummaries(status, doctor, ready, t);
+  const needsAttention = capabilities.filter((item) => item.state === "Unavailable" || item.state === "Needs attention");
+  const readyCapabilities = capabilities.filter((item) => item.state === "Ready");
+  const unchecked = capabilities.filter((item) => item.state === "Checking" || item.state === "Not checked");
+  return <section className="d5-page" aria-label={t("diagnostics.notReadyTitle")}>
+    <div className="d5-panel">
+      <div className="d5-toolbar"><p>{t("diagnostics.localReadOnly")}</p><button type="button" className="secondary-action" onClick={() => void refreshStatus()} disabled={loading}>{t("diagnostics.refresh")}</button></div>
+      <section className="d5-system-summary" aria-label={t("diagnostics.systemStatus")} aria-live="polite">
+        <h2>{t("diagnostics.systemStatus")}</h2><p>{t("diagnostics.statusExplainer")}</p>
+        <div className="d5-capability-group"><h3>{t("diagnostics.needsAttentionPlural")}</h3>{needsAttention.length ? needsAttention.map((item) => <CapabilityCard key={item.name} capability={item} t={t} />) : <p className="d5-compact-state">{t("diagnostics.noAttention")}</p>}</div>
+        <div className="d5-capability-group"><h3>{t("diagnostics.ready")}</h3>{readyCapabilities.length ? readyCapabilities.map((item) => <CapabilityCard key={item.name} capability={item} t={t} />) : <p className="d5-compact-state">{t("diagnostics.noReady")}</p>}</div>
+        {unchecked.length > 0 && <div className="d5-capability-group"><h3>{t("diagnostics.notChecked")}</h3>{unchecked.map((item) => <CapabilityCard key={item.name} capability={item} t={t} />)}</div>}
+      </section>
+      {recentCapabilityFailure && <section className="d5-capability-install-failure" role="status">
+        <strong>{t("diagnostics.recentCapabilityFailure")}</strong>
+        <p>{t(recentCapabilityFailure.capability === "documents" ? "plugins.documents" : "plugins.asr")} — {t("plugins.installFailed", { code: recentCapabilityFailure.error_code || "DF910" })}</p>
+        {recentCapabilityFailure.technical_detail && <details>
+          <summary>{t("diagnostics.technicalDetails")}</summary>
+          <pre>{recentCapabilityFailure.technical_detail}</pre>
+        </details>}
+      </section>}
+      {recentPluginFailure && <section className="d5-capability-install-failure" role="status">
+        <strong>{t("diagnostics.recentPluginFailure")}</strong>
+        <p><code>{recentPluginFailure.diagnostic_code}</code> · {recentPluginFailure.phase}</p>
+      </section>}
+      <div className="d5-actions"><button type="button" className="primary-action" onClick={() => void runDoctor()} disabled={loading}>{loading ? t("diagnostics.checking") : t("diagnostics.checkOptional")}</button><p>{t("diagnostics.featureChecks")}</p></div>
+      {error && <p className="d5-error" role="alert">{error}</p>}
+      <details className="d5-technical-details"><summary>{t("diagnostics.technicalDetails")}</summary>
+        {status && <Report report={status} t={t} />}
+        {reports.map((report) => <Report key={report.command} report={report} t={t} />)}
+        {doctor && <pre>{JSON.stringify(doctor.capabilities, null, 2)}</pre>}
+        {doctor && doctor.safeFixCandidateCount > 0 && <section className="d5-safe-fix">
+          <p>{doctor.safeFixCandidateCount <= doctor.safeFixLimit ? t("diagnostics.repairCandidates", { count: doctor.safeFixCandidateCount }) : t("diagnostics.tooManyCandidates", { count: doctor.safeFixLimit })}</p>
+          {doctor.safeFixAvailable && !confirmFix && <button type="button" className="secondary-action" onClick={() => setConfirmFix(true)} disabled={loading}>{t("diagnostics.fixReview")}</button>}
+          {confirmFix && <div role="alertdialog" aria-label={t("diagnostics.confirmFix")}><p>{t("diagnostics.confirmFixText")}</p><label><input type="checkbox" checked={fixAcknowledged} onChange={(event) => setFixAcknowledged(event.target.checked)} /> {t("diagnostics.acknowledgeFix")}</label><button type="button" className="danger-button" onClick={() => void applySafeFix()} disabled={!fixAcknowledged || loading}>{t("diagnostics.fixNow")}</button><button type="button" className="secondary-action" onClick={() => { setConfirmFix(false); setFixAcknowledged(false); }}>{t("diagnostics.cancel")}</button></div>}
+        </section>}
+        {fixResults && <p className="d5-success" role="status">{t("diagnostics.fixComplete", { count: fixResults.appliedCount })}</p>}
+      </details>
+    </div>
+    <details className="d5-advanced"><summary>{t("diagnostics.advanced")}</summary>
+      <div className="d5-panel"><h2>{t("diagnostics.verifyObject")}</h2>
+        <form className="d5-verify-form" onSubmit={(event) => void verifyTarget(event)}>
+          <label htmlFor="d5-verify-kind">{t("diagnostics.objectType")}</label><select id="d5-verify-kind" value={verifyKind} onChange={(event) => setVerifyKind(event.target.value as "run" | "artifact")}><option value="artifact">{t("diagnostics.artifact")}</option><option value="run">{t("diagnostics.run")}</option></select>
+          <label htmlFor="d5-verify-id">{t("diagnostics.exactId")}</label><input id="d5-verify-id" value={identifier} maxLength={256} onChange={(event) => setIdentifier(event.target.value)} />
+          <button type="submit" className="secondary-action" disabled={loading}>{t("diagnostics.verify")}</button>
+        </form>
+        {verify && <Report report={verify} t={t} />}
+      </div>
+    </details>
+  </section>;
+}

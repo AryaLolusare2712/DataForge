@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-capability",
+  "description": "No privileged desktop APIs are required by the D1 shell.",
+  "windows": ["main"],
+  "permissions": []
+}

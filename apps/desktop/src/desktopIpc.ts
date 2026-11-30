@@ -1,0 +1,1091 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type DesktopDiagnosticCode =
+  | "DF002" | "DF003" | "DF021" | "DF026" | "DF027"
+  | "DF099"
+  | "DF102" | "DF103" | "DF105" | "DF106" | "DF107" | "DF108"
+  | "DF109" | "DF110" | "DF111" | "DF199"
+  | "DF431" | "DF433" | "DF434" | "DF435" | "DF436" | "DF438"
+  | "DF441" | "DF444" | "DF445" | "DF446" | "DF448" | "DF449"
+  | "DF475" | "DF476" | "DF477" | "DF478" | "DF479" | "DF480" | "DF481" | "DF499"
+  | "DF600" | "DF601" | "DF602" | "DF603" | "DF604" | "DF605" | "DF606" | "DF607" | "DF608" | "DF609" | "DF610" | "DF611" | "DF612" | "DF613"
+  | "DF809" | "DF810" | "DF812"
+  | "DF900" | "DF901" | "DF902" | "DF903" | "DF904" | "DF905"
+  | "DF906" | "DF907" | "DF908" | "DF909" | "DF910" | "DF911"
+  | "DF614" | "DF615" | "DF616" | "DF617" | "DF618" | "DF619"
+  | "DF620" | "DF621" | "DF622" | "DF623" | "DF624" | "DF625"
+  | "DF626" | "DF627" | "DF628" | "DF629";
+
+export type DesktopDiagnostic = {
+  code: DesktopDiagnosticCode;
+  severity: "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+  summary: string;
+  pluginInvocation?: PluginInvocationDiagnostic;
+};
+
+export type PluginInvocationDiagnostic = {
+  responseReceived: boolean;
+  responseValid: boolean;
+  operationCompleted: boolean;
+  operationPhase: "SPAWN" | "REQUEST_WRITE" | "RESPONSE_READ" | "RESPONSE_VALIDATE"
+    | "OPERATION_COMPLETE" | "TEARDOWN" | "REAP" | null;
+  protocolStage: string | null;
+  childSpawnAttempted: boolean;
+  childExitCode: number | null;
+  teardownClass: "CLEAN_EXIT" | "PEER_ALREADY_EXITED_CLEANLY" | "PEER_EXITED_NONZERO"
+    | "PEER_CLOSED_DURING_EOF" | "FORCED_REAP" | null;
+};
+
+export type BackendStatus = {
+  state: "starting" | "connected" | "unavailable" | "disconnected";
+  diagnostic: DesktopDiagnostic | null;
+};
+
+export type WorkspaceResult = {
+  state: "not_selected" | "missing" | "valid" | "invalid" | "version_mismatch";
+  created?: boolean | null;
+  displayName?: string | null;
+};
+
+export type SelectedFile = {
+  displayName: string;
+  suffix: string;
+  sizeBytes: number;
+};
+
+export type SourceIngestResult = {
+  sourceAssetId: string;
+  materializationId: string;
+  artifactId: string;
+  contentHash: string;
+  logicalSuffix: string;
+  reused: boolean;
+};
+
+export type UrlInspection = {
+  canonicalUrl: string;
+  finalUrl: string;
+  urlClass: string;
+  pluginId: string;
+  pluginVersion: string;
+  permissions: string[];
+  logicalSuffix: string;
+  contentType: string;
+  contentLength: number | null;
+};
+
+export type ProfileCapability = {
+  id: "text" | "subtitle" | "document" | "media";
+  available: boolean;
+  reason: string | null;
+};
+
+export type JobTask = {
+  taskId: string;
+  taskKind: string;
+  state: string;
+  stateVersion: number;
+  attemptCount: number;
+  attemptOutcomes: Record<string, number>;
+  runId: string | null;
+  diagnosticCode: string | null;
+};
+
+export type JobDetail = {
+  jobId: string;
+  state: string;
+  stateVersion: number;
+  expectedTaskCount: number;
+  expectedTaskSetHash: string;
+  retryPolicyId: string;
+  counts: Record<string, number>;
+  metrics: Record<string, number>;
+  tasksTruncated: boolean;
+  tasks: JobTask[];
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  canCancel: boolean;
+  canResume: boolean;
+  canRetry: boolean;
+};
+
+export type JobSubmission = {
+  jobId: string;
+  reused: boolean;
+  state: string;
+  expectedTaskCount: number;
+};
+
+export type DatasetSummary = {
+  manifestArtifactId: string;
+  manifestContentHash: string;
+  datasetId: string | null;
+  displayName: string | null;
+  manifestSchema: string;
+  publishedAt: string;
+  verificationState: "VALID" | "FAILED";
+  diagnosticCode: string | null;
+  counts: Record<string, number> | null;
+  splitCounts: Record<string, number | null> | null;
+  profileId: string | null;
+  qualityCeiling: string;
+};
+
+export type DatasetListResult = {
+  datasets: DatasetSummary[];
+  nextCursor: string;
+  end: boolean;
+  limit: number;
+};
+
+export type DatasetDetail = DatasetSummary & {
+  policies: Record<string, unknown>;
+  split: Record<string, unknown>;
+  provenance: { role: string; artifactId: string; contentHash: string }[];
+  exports: Record<string, { artifactId: string; contentHash: string; recordCount: number }>;
+};
+
+export type DatasetPage = {
+  datasetId: string;
+  split: "train" | "validation" | "test";
+  totalCount: number;
+  startOrdinal: number;
+  rows: {
+    recordId: string;
+    inputPreview: string | null;
+    outputPreview: string | null;
+    sourceRecordId: string | null;
+    sourceGroupId: string | null;
+    sourcePairEvidenceId: string | null;
+    qaStatus: "ACCEPT";
+  }[];
+  previousCursor: string;
+  nextCursor: string;
+  end: boolean;
+  limit: number;
+};
+
+export type SearchResponse = {
+  datasetId: string;
+  manifestArtifactId: string;
+  manifestContentHash: string;
+  results: {
+    recordId: string;
+    sourceAssetId: string;
+    recordContentSha256: string;
+    recordArtifactId: string;
+    recordArtifactHash: string;
+    snippet: string;
+    matchedTerms: string[];
+  }[];
+  page: { limit: number; nextCursor: string; end: boolean };
+};
+
+export type ExportPreparation = {
+  verificationState: "VALID" | "FAILED";
+  manifestArtifactId: string;
+  manifestContentHash: string;
+  datasetId: string | null;
+  manifestSchema: string;
+  qualityCeiling: string;
+  counts: Record<string, number> | null;
+  splitCounts: Record<string, number | null> | null;
+};
+
+export type ExportDestination = { selected: boolean; displayName: string | null; displayPath: string | null };
+export type ExportResult = {
+  datasetId: string;
+  manifestArtifactId: string;
+  manifestContentHash: string;
+  outputName: string;
+  files: string[];
+  result: "TECHNICAL EXPORT SUCCESS";
+  qualityCeiling: "SILVER";
+  overwrite: false;
+};
+
+export type DiagnosticFindingView = {
+  code: string;
+  severity: number;
+  stage?: string | null;
+  artifact?: string | null;
+  safeSummary: string;
+  suggestedAction?: string | null;
+  autoFixable: boolean;
+  evidence: Record<string, string | number | boolean>;
+};
+
+export type DiagnosticReportResult = {
+  schemaVersion: "dataforge.diagnostics.v1";
+  command: string;
+  ok: boolean;
+  summary: Record<string, number>;
+  data: Record<string, unknown>;
+  findings: DiagnosticFindingView[];
+  findingsTruncated: boolean;
+};
+
+export type DiagnosticDoctorResult = {
+  reports: DiagnosticReportResult[];
+  capabilities: CapabilityStatus[];
+  safeFixCandidateCount: number;
+  safeFixAvailable: boolean;
+  safeFixLimit: number;
+};
+
+export type CapabilityStatus = {
+  id: "documents" | "media" | "asr" | "text" | "subtitle";
+  state: string;
+  formats: string[];
+  ocrEnabled: boolean;
+  reason: string | null;
+  fingerprint: string | null;
+  diagnosticCode: DesktopDiagnosticCode | null;
+};
+
+export type DiagnosticFixResult = {
+  reports: DiagnosticReportResult[];
+  fixResults: DiagnosticFindingView[];
+  appliedCount: number;
+};
+
+export type PluginView = {
+  id: string;
+  name: string;
+  version: string;
+  source: string;
+  revision: string;
+  repository_url: string | null;
+  runtime_type: "builtin" | "python";
+  trust_class: "DATAFORGE_VERIFIED" | "COMMUNITY" | "LOCAL_DEVELOPMENT" | "UNVERIFIED";
+  trusted_revision: string | null;
+  state: string;
+  enabled: boolean;
+  health: string;
+  capabilities: string[];
+  permissions: string[];
+  permission_semantics: "DECLARED_NOT_OS_ENFORCED" | "DATAFORGE_HOST_MEDIATED";
+  execution_boundary: "OUT_OF_PROCESS_NOT_OS_SANDBOXED";
+  manifest_sha256: string | null;
+  tree_sha256: string | null;
+  dependency_lock_sha256: string | null;
+  installed_at: string | null;
+};
+
+export type RecentCapabilityFailure = {
+  capability: "documents" | "asr";
+  error_code: string;
+  technical_detail: string | null;
+};
+export type RecentPluginFailure = {
+  plugin_id: string;
+  diagnostic_code: "DF910";
+  phase: "INPUT_VALIDATION" | "MANIFEST_VALIDATION" | "HEALTH_CHECK" | "TIMEOUT_VALIDATION"
+    | "REGISTRY_VERIFICATION" | "CHILD_SPAWN" | "STARTUP_HANDSHAKE" | "REQUEST_SEND"
+    | "RESPONSE_WAIT" | "SHUTDOWN" | "TEARDOWN" | "COMPLETE" | "UNKNOWN";
+};
+export type PluginManagerResult = {
+  plugins: PluginView[];
+  developer_mode: boolean;
+  capabilities: CapabilityStatus[];
+  recent_capability_failure?: RecentCapabilityFailure | null;
+  recent_plugin_failure?: RecentPluginFailure | null;
+};
+
+export type StudioExecutionMode = "colab_api" | "notebook_fallback";
+export type StudioBakeMode = "none" | "orthogonalize" | "bias_shift";
+
+export type StudioColabStatus = {
+  client_id: string;
+  default_spec: string;
+  execution_mode: StudioExecutionMode;
+  byo_account_only: boolean;
+  keep_alive: boolean;
+  allow_gpu_fallback?: boolean;
+  connected: boolean;
+  has_refresh_token: boolean;
+  expires_at: string | null;
+  scopes: string[];
+  oauth_ready: boolean;
+  specs_count: number;
+};
+
+export type StudioColabSpec = {
+  spec_id?: string;
+  accelerator_type?: string;
+  acceleratorType?: string;
+  variant?: string;
+  shape?: string;
+  vram_gb?: number;
+  recommended_for?: string;
+  eligible?: boolean;
+  source?: string;
+};
+
+export type StudioPair = {
+  pair_id: string;
+  trait: string;
+  prompt: string;
+  positive_response: string;
+  negative_response: string;
+  source_dataset_id: string | null;
+  source_record_id: string | null;
+  tags: string[];
+  created_at: string;
+};
+
+export type StudioNeuronAttribution = {
+  neuron_index: number;
+  weight: number;
+  polarity: "positive" | "negative";
+};
+
+export type StudioVector = {
+  vector_id: string;
+  trait: string;
+  base_model: string;
+  target_layers: number[];
+  layer_fraction: number;
+  pair_count: number;
+  vector_dim: number;
+  top_neurons: StudioNeuronAttribution[];
+  vector_path: string;
+  notebook_path: string | null;
+  source: string;
+  created_at: string;
+};
+
+export type StudioRun = {
+  run_id: string;
+  kind: "finetune" | "steering_extract" | "steering_eval" | "steering_bake" | "adapter_eval" | "model_export";
+  status: string;
+  execution_mode: StudioExecutionMode;
+  base_model: string;
+  runtime_spec: string;
+  created_at: string;
+  updated_at: string;
+  config_summary: Record<string, unknown>;
+  artifacts: Record<string, string>;
+  events: Record<string, unknown>[];
+  error: string | null;
+};
+
+export type StudioExportFormat = "hf_merged" | "gguf_q4_k_m" | "gguf_q8_0" | "gguf_f16";
+
+export type StudioOverview = {
+  pillars: Record<string, string[]>;
+  frozen_modules: string[];
+  base_models: string[];
+  colab: StudioColabStatus;
+  datasets: DatasetSummary[];
+  counts: { datasets: number; pairs: number; vectors: number; runs: number };
+  vectors: StudioVector[];
+  runs: StudioRun[];
+};
+
+export type StudioSftQaWarning = {
+  code: string;
+  severity: "info" | "warning";
+  count: number;
+  message: string;
+  sample_rows?: number[];
+};
+
+export type StudioSftImportResult = {
+  manifest_artifact_id: string;
+  dataset_id: string | null;
+  display_name: string;
+  record_count: number;
+  accepted_count: number;
+  skipped_count: number;
+  split_counts: Record<string, number | null>;
+  source_format: string;
+  qa_warnings?: StudioSftQaWarning[];
+};
+
+export type StudioSteeringBatchItem = {
+  index: number;
+  prompt: string;
+  base_output: string;
+  steered_output: string;
+  trait_score_base: number;
+  trait_score_steered: number;
+  trait_score_delta: number;
+  changed: boolean;
+};
+
+export type StudioSteeringBatchSummary = {
+  prompt_count: number;
+  evaluated_count: number;
+  changed_count: number;
+  changed_vs_base_pct: number;
+  mean_trait_score_base: number;
+  mean_trait_score_steered: number;
+  mean_trait_score_delta: number;
+};
+
+export type StudioComparison = {
+  vector_id: string;
+  prompt: string;
+  alpha: number;
+  bake_mode: StudioBakeMode;
+  base_output: string;
+  steered_output: string;
+  finetuned_output: string | null;
+  trait_score_base: number;
+  trait_score_steered: number;
+  trait_score_delta: number;
+  top_neurons: StudioNeuronAttribution[];
+  execution_mode: StudioExecutionMode;
+  mode: string;
+  notebook_path: string | null;
+  script_path: string | null;
+  batch_results?: StudioSteeringBatchItem[];
+  batch_summary?: StudioSteeringBatchSummary | null;
+};
+
+export type StudioAdapterBatchItem = {
+  index: number;
+  prompt: string;
+  base_output: string;
+  finetuned_output: string;
+  changed: boolean;
+};
+
+export type StudioAdapterBatchSummary = {
+  prompt_count: number;
+  evaluated_count: number;
+  changed_count: number;
+  changed_vs_base_pct: number;
+  mean_base_chars: number;
+  mean_finetuned_chars: number;
+};
+
+export type StudioAdapterComparison = {
+  run_id: string;
+  base_model: string;
+  adapter_zip_path: string;
+  prompt: string;
+  base_output: string;
+  finetuned_output: string;
+  execution_mode: StudioExecutionMode;
+  mode: string;
+  notebook_path: string | null;
+  script_path: string | null;
+  train_loss: number | null;
+  batch_results?: StudioAdapterBatchItem[];
+  batch_summary?: StudioAdapterBatchSummary | null;
+};
+
+export type StudioModelExportResult = {
+  run: StudioRun;
+  export_format: StudioExportFormat;
+  output_name: string;
+  exported_model_path: string | null;
+  modelfile_path: string | null;
+  notebook_path: string | null;
+  script_path: string | null;
+  local_run_hint: string;
+  size_bytes: number | null;
+  download_skipped_reason: string | null;
+  remote_artifact_path: string | null;
+  requires_oauth_for_live_api: boolean;
+};
+
+export type WeightHistogramBin = {
+  start: number;
+  end: number;
+  count: number;
+  norm: number;
+};
+
+export type WeightTensorSummary = {
+  name: string;
+  dtype: string;
+  shape: number[];
+  numel: number;
+  bytes: number;
+  block_group: string;
+  layer_index: number | null;
+  layer_key: string;
+  submodule: string;
+  lora_side: string;
+  sampled: boolean;
+  l2_norm: number;
+  rms: number;
+  mean: number;
+  std: number;
+  min_val: number;
+  max_val: number;
+  abs_max: number;
+  zero_fraction: number;
+  histogram: WeightHistogramBin[];
+  tile: number[][];
+};
+
+export type WeightSubmoduleStats = {
+  l2_norm: number;
+  effective_norm: number;
+  rms: number;
+  params: number;
+  rank: number | null;
+};
+
+export type WeightLayerSummary = {
+  layer_key: string;
+  block_group: string;
+  layer_index: number | null;
+  total_params: number;
+  l2_norm: number;
+  effective_norm: number;
+  submodules: Record<string, WeightSubmoduleStats>;
+};
+
+export type WeightInspectionResult = {
+  source_path: string;
+  tensor_file: string;
+  file_bytes: number;
+  architecture_summary: string;
+  total_tensors: number;
+  total_params: number;
+  dtype_counts: Record<string, number>;
+  metadata: Record<string, string>;
+  adapter_config: Record<string, unknown> | null;
+  submodules: string[];
+  layers: WeightLayerSummary[];
+  tensors: WeightTensorSummary[];
+  run_id: string | null;
+  base_model: string | null;
+};
+
+export type WeightEditSummary = {
+  output_path: string;
+  output_bytes: number;
+  modified_tensors: number;
+  zeroed_tensors: number;
+  global_scale: number;
+  layer_scales: Record<string, number>;
+  zero_modules: string[];
+};
+
+export type WeightEditResult = {
+  run: StudioRun;
+  edit_summary: WeightEditSummary;
+  inspection: WeightInspectionResult;
+};
+
+export type VectorInspectionResult = {
+  vector_id: string;
+  trait: string;
+  base_model: string;
+  target_layers: number[];
+  layer_fraction: number;
+  vector_path: string;
+  has_dense_vector: boolean;
+  status: string;
+  vector_dim: number;
+  l2_norm: number;
+  mean: number;
+  std: number;
+  min_val: number;
+  max_val: number;
+  abs_max: number;
+  raw_diff_norm?: number | null;
+  mean_hidden_norm?: number | null;
+  top_neurons: StudioNeuronAttribution[];
+  histogram: WeightHistogramBin[];
+  magnitude_profile: number[];
+};
+
+export type VectorEditResult = {
+  vector: StudioVector;
+  inspection: VectorInspectionResult;
+};
+export type PluginInstallOperation = {
+  install_id: string;
+  state: "PREPARING" | "DOWNLOADING" | "INSTALLING" | "VERIFYING" | "READY" | "FAILED";
+  plugin: PluginView | null;
+  error_code: string | null;
+  capability?: string;
+  technical_detail?: string | null;
+};
+
+export type PluginInspection = {
+  status: "READY_TO_REVIEW" | "ADAPTER_REQUIRED";
+  repository_url?: string;
+  revision?: string;
+  manifest?: {
+    plugin_id: string;
+    name: string;
+    version: string;
+    plugin_api: number;
+    description: string;
+    author: string;
+    license: string;
+    entrypoint: string;
+    capabilities: string[];
+    permissions: string[];
+    platforms: string[];
+    dataforge_compatibility: string;
+    source: string;
+    revision: string;
+    dependencies: string[];
+    runtime_type: "builtin" | "python";
+  };
+  manifest_sha256?: string;
+  tree_sha256?: string;
+  permission_diff?: { added: string[]; removed: string[] };
+  existing_plugin?: boolean;
+};
+
+export type ReviewSummary = {
+  reviewId: string;
+  candidateId: string;
+  qaResultId: string;
+  qaStatus: "REJECT" | "SUSPICIOUS";
+  state: "OPEN" | "CLAIMED" | "DECIDED" | "CANCELLED" | "INVALID";
+  version: number;
+  updatedAt: string;
+  mode: string;
+  sourcePreview: string | null;
+  outputPreview: string | null;
+  sourceRecordId: string | null;
+  sourceGroupId: string | null;
+  findings: { validator_id?: string; validatorId?: string; severity: string; detail_code?: string; detailCode?: string }[];
+};
+
+export type ReviewListResult = {
+  items: ReviewSummary[];
+  nextCursor: string;
+  end: boolean;
+  limit: number;
+};
+
+export type ReviewDetail = ReviewSummary & {
+  candidate: {
+    mode: string;
+    inputPreview: string | null;
+    editableInput: string | null;
+    editAvailable: boolean;
+    targetPreview: string | null;
+    targetIsNull: boolean;
+    lineage: Record<string, string>;
+  };
+  qa: {
+    status: string;
+    qaResultId: string;
+    policyId: string;
+    findings: { validatorId: string; severity: string; detailCode: string }[];
+  };
+  decision: { action: string; decisionId: string; actorRef: string | null; acceptedAt: string } | null;
+  replacement: {
+    candidateId: string;
+    inputPreview: string | null;
+    targetPreview: string | null;
+    artifactId: string;
+    artifactHash: string;
+    reqa: { status: string; qaResultId: string; policyId: string } | null;
+    acceptedArtifactId: string | null;
+    acceptedArtifactHash: string | null;
+  } | null;
+  events: { eventSeq: number; eventType: string; stateAfter: string; itemVersion: number; createdAt: string; reasonCode: string | null }[];
+  provenance: Record<string, string | null>;
+  replacementJobId?: string | null;
+};
+
+const summaries: Record<DesktopDiagnosticCode, string> = {
+  DF002: "STATE_DB_OPEN_FAILED",
+  DF003: "STATE_SCHEMA_UNSUPPORTED",
+  DF021: "SCHEDULER_CLAIM_CONFLICT",
+  DF026: "SCHEDULER_ACCOUNTING_INCONSISTENCY",
+  DF027: "SCHEDULER_COORDINATOR_RECOVERY_FAILED",
+  DF099: "DIAGNOSTIC_INTERNAL_ERROR",
+  DF102: "LOCAL_SOURCE_NOT_FOUND",
+  DF103: "LOCAL_SOURCE_UNSUPPORTED",
+  DF105: "SOURCE_CHANGED_DURING_INGESTION",
+  DF106: "SOURCE_ARTIFACT_INVALID",
+  DF107: "SOURCE_HISTORY_CONFLICT",
+  DF108: "SOURCE_LOCK_BUSY",
+  DF109: "SOURCE_STATE_INVALID",
+  DF110: "SOURCE_IDENTITY_COLLISION",
+  DF111: "SOURCE_MATERIALIZATION_FAILED",
+  DF199: "CONNECTOR_INTERNAL_ERROR",
+  DF431: "REVIEW_SELECTION_IDENTITY_INVALID",
+  DF433: "REVIEW_REGISTRATION_CONFLICT",
+  DF434: "REVIEW_ITEM_NOT_FOUND",
+  DF435: "REVIEW_STATE_TRANSITION_INVALID",
+  DF436: "REVIEW_VERSION_CONFLICT",
+  DF438: "REVIEW_DECISION_INVALID",
+  DF441: "REVIEW_PACKAGE_INVALID",
+  DF444: "REVIEW_IMPORT_STALE_ITEM",
+  DF445: "REVIEW_REPLACEMENT_INVALID",
+  DF446: "REVIEW_REPLACEMENT_LINEAGE_INVALID",
+  DF448: "REVIEW_REQA_LINK_INVALID",
+  DF449: "REVIEW_INTERNAL_ERROR",
+  DF475: "DATASET_MANIFEST_INVALID",
+  DF476: "DATASET_MANIFEST_ARTIFACT_MISSING",
+  DF477: "DATASET_MANIFEST_HASH_MISMATCH",
+  DF478: "DATASET_MANIFEST_COUNT_MISMATCH",
+  DF479: "DATASET_IDENTITY_MISMATCH",
+  DF480: "DATASET_EXPORT_POLICY_INVALID",
+  DF481: "DATASET_MANIFEST_GROUP_LEAKAGE",
+  DF499: "DATASET_INTERNAL_ERROR",
+  DF600: "TOOL_REQUEST_INVALID",
+  DF601: "TOOL_PERMISSION_DENIED",
+  DF602: "TOOL_LIMIT_INVALID",
+  DF603: "TOOL_CURSOR_INVALID",
+  DF604: "SEARCH_INDEX_UNAVAILABLE",
+  DF605: "SEARCH_INDEX_CORRUPT",
+  DF606: "SEARCH_INDEX_CORPUS_MISMATCH",
+  DF607: "SEARCH_EXECUTION_FAILED",
+  DF608: "SEARCH_MODE_UNSUPPORTED",
+  DF609: "JOB_REQUEST_UNSUPPORTED",
+  DF610: "REVIEW_QUERY_INVALID",
+  DF611: "TOOL_TRANSPORT_UNAVAILABLE",
+  DF612: "EXPORT_DESTINATION_CONFLICT",
+  DF613: "TOOL_TARGET_NOT_FOUND",
+  DF809: "CLEANUP_FILTER_FAILED",
+  DF810: "CLEANUP_DEDUP_INCONSISTENT",
+  DF812: "INSTRUCTION_TARGET_MISSING",
+  DF900: "PLUGIN_MANIFEST_INVALID",
+  DF901: "PLUGIN_API_INCOMPATIBLE",
+  DF902: "PLUGIN_PERMISSION_DENIED",
+  DF903: "PLUGIN_UNAVAILABLE",
+  DF904: "PLUGIN_HEALTH_FAILED",
+  DF905: "PLUGIN_PROCESS_START_FAILED",
+  DF906: "PLUGIN_PROCESS_CRASHED",
+  DF907: "PLUGIN_PROTOCOL_INVALID",
+  DF908: "PLUGIN_OPERATION_TIMEOUT",
+  DF909: "PLUGIN_OPERATION_CANCELLED",
+  DF910: "PLUGIN_OPERATION_FAILED",
+  DF911: "PLUGIN_URL_UNSUPPORTED",
+  DF614: "DESKTOP_PROTOCOL_VERSION_UNSUPPORTED",
+  DF615: "DESKTOP_FRAME_INVALID",
+  DF616: "DESKTOP_FRAME_TOO_LARGE",
+  DF617: "DESKTOP_JSON_INVALID",
+  DF618: "DESKTOP_REQUEST_INVALID",
+  DF619: "DESKTOP_METHOD_UNSUPPORTED",
+  DF620: "DESKTOP_SIDECAR_UNAVAILABLE",
+  DF621: "DESKTOP_SIDECAR_START_FAILED",
+  DF622: "DESKTOP_HANDSHAKE_FAILED",
+  DF623: "DESKTOP_HANDSHAKE_TIMEOUT",
+  DF624: "DESKTOP_SIDECAR_CRASHED",
+  DF625: "DESKTOP_CHANNEL_CLOSED",
+  DF626: "DESKTOP_REQUEST_TIMEOUT",
+  DF627: "DESKTOP_RESPONSE_INVALID",
+  DF628: "DESKTOP_SHUTDOWN_FAILED",
+  DF629: "DESKTOP_INTERNAL_ERROR",
+};
+
+const diagnosticCodes = new Set<string>(Object.keys(summaries));
+
+export class DesktopIpcError extends Error {
+  readonly diagnostic: DesktopDiagnostic;
+
+  constructor(diagnostic: DesktopDiagnostic) {
+    super(diagnostic.summary);
+    this.name = "DesktopIpcError";
+    this.diagnostic = diagnostic;
+  }
+}
+
+export function mapDesktopIpcError(error: unknown): DesktopIpcError {
+  const objectError = typeof error === "object" && error !== null
+    ? error as Record<string, unknown>
+    : undefined;
+  const candidate = objectError?.code;
+  const code = typeof candidate === "string" && diagnosticCodes.has(candidate)
+    ? candidate as DesktopDiagnosticCode
+    : "DF620";
+  const severity = code === "DF021" ? "INFO" : code === "DF108" ? "WARNING"
+    : ["DF002", "DF003", "DF026", "DF027"].includes(code) ? "CRITICAL" : "ERROR";
+  const pluginInvocation = code === "DF910" ? parsePluginInvocationDiagnostic(objectError?.pluginInvocation) : undefined;
+  return new DesktopIpcError({ code, severity, summary: summaries[code], ...(pluginInvocation ? { pluginInvocation } : {}) });
+}
+
+function parsePluginInvocationDiagnostic(value: unknown): PluginInvocationDiagnostic | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const details = value as Record<string, unknown>;
+  const phases = new Set(["SPAWN", "REQUEST_WRITE", "RESPONSE_READ", "RESPONSE_VALIDATE", "OPERATION_COMPLETE", "TEARDOWN", "REAP"]);
+  const stages = new Set([
+    "MANIFEST_VALIDATION", "REGISTRY_VERIFICATION", "CHILD_SPAWN",
+    "READY_REQUEST_WRITE", "READY_RESPONSE_READ", "READY_RESPONSE_VALIDATE",
+    "HEALTH_REQUEST_WRITE", "HEALTH_RESPONSE_READ", "HEALTH_RESPONSE_VALIDATE",
+    "OPERATION_REQUEST_WRITE", "OPERATION_RESPONSE_READ", "OPERATION_RESPONSE_VALIDATE",
+    "STDIN_EOF", "STDOUT_DRAIN", "CHILD_REAP",
+  ]);
+  const teardowns = new Set(["CLEAN_EXIT", "PEER_ALREADY_EXITED_CLEANLY", "PEER_EXITED_NONZERO", "PEER_CLOSED_DURING_EOF", "FORCED_REAP"]);
+  const validEnum = (item: unknown, allowed: Set<string>) => item === null || (typeof item === "string" && allowed.has(item));
+  if (typeof details.responseReceived !== "boolean"
+    || typeof details.responseValid !== "boolean"
+    || typeof details.operationCompleted !== "boolean"
+    || typeof details.childSpawnAttempted !== "boolean"
+    || !(details.childExitCode === null || (typeof details.childExitCode === "number" && Number.isInteger(details.childExitCode) && details.childExitCode >= -255 && details.childExitCode <= 65535))
+    || !validEnum(details.operationPhase, phases)
+    || !validEnum(details.protocolStage, stages)
+    || !validEnum(details.teardownClass, teardowns)) return undefined;
+  return {
+    responseReceived: details.responseReceived,
+    responseValid: details.responseValid,
+    operationCompleted: details.operationCompleted,
+    operationPhase: details.operationPhase as PluginInvocationDiagnostic["operationPhase"],
+    protocolStage: details.protocolStage as string | null,
+    childSpawnAttempted: details.childSpawnAttempted,
+    childExitCode: details.childExitCode as number | null,
+    teardownClass: details.teardownClass as PluginInvocationDiagnostic["teardownClass"],
+  };
+}
+
+type CommandPayloads = {
+  initialize_backend: undefined;
+  backend_status: undefined;
+  health_ping: undefined;
+  workspace_check: undefined;
+  workspace_select: undefined;
+  workspace_init: undefined;
+  source_select_file: undefined;
+  profile_list: undefined;
+  profile_list_for_suffix: { suffix: string };
+  source_url_inspect: { url: string };
+  source_url_ingest: { url: string };
+  source_ingest_file: undefined;
+  job_submit: { materializationId: string; profile: string };
+  job_list_recent: undefined;
+  job_status: { jobId: string };
+  job_cancel: { jobId: string };
+  job_resume: { jobId: string };
+  job_retry: { jobId: string };
+  dataset_list: { limit: string; cursor: string };
+  dataset_search_names: { query: string; limit: string; cursor: string };
+  dataset_get: { manifestArtifactId: string };
+  dataset_rename: { manifestArtifactId: string; displayName: string };
+  dataset_page: { manifestArtifactId: string; split: string; limit: string; cursor: string };
+  review_list: { stateFilter: string; limit: string; cursor: string };
+  review_get: { reviewId: string };
+  review_accept: { reviewId: string; expectedVersion: string };
+  review_reject: { reviewId: string; expectedVersion: string; reasonCode: string };
+  review_edit: { reviewId: string; expectedVersion: string; input: string };
+  search_query: { manifestArtifactId: string; manifestContentHash: string; query: string; limit: string; cursor: string };
+  export_pick_destination: undefined;
+  export_prepare: { manifestArtifactId: string; manifestContentHash: string };
+  export_run: { manifestArtifactId: string; manifestContentHash: string };
+  diagnostics_status: undefined;
+  diagnostics_doctor: undefined;
+  diagnostics_verify: { kind: "run" | "artifact"; identifier: string };
+  diagnostics_fix_safe: { confirmation: string; expectedCount: string };
+  plugin_list: undefined;
+  plugin_invoke: { pluginId: string; payload: Record<string, unknown> };
+  plugin_developer_mode_set: { enabled: boolean };
+  plugin_repository_inspect: { repositoryUrl: string };
+  plugin_repository_install: { repositoryUrl: string; revision: string; manifestSha256: string; treeSha256: string };
+  plugin_capability_install: { capability: "documents" | "asr"; networkConsent: boolean };
+  capability_select_path: { key: "docling_artifacts" | "asr_model" };
+  plugin_install_status: { installId: string };
+  plugin_trust_revision: { pluginId: string; repositoryUrl: string; revision: string };
+  plugin_set_enabled: { pluginId: string; enabled: boolean };
+  plugin_remove: { pluginId: string };
+  studio_overview: undefined;
+  studio_colab_status: undefined;
+  studio_colab_configure: { clientId: string; defaultSpec: string; executionMode: StudioExecutionMode; allowGpuFallback?: boolean };
+  studio_colab_login: { clientId: string; pickClientFile: boolean };
+  studio_colab_specs: undefined;
+  studio_import_pairs_file: undefined;
+  studio_pairs_list: { traitName: string };
+  studio_pairs_add: { traitName: string; prompt: string; positiveResponse: string; negativeResponse: string };
+  studio_pairs_delete: { pairId: string };
+  studio_pairs_from_dataset: { manifestArtifactId: string; traitName: string };
+  studio_finetune_launch: {
+    baseModel: string;
+    manifestArtifactId: string;
+    epochs: string;
+    loraR: string;
+    learningRate: string;
+    runtimeSpec: string;
+    executionMode: string;
+    vaccineVectorId: string;
+  };
+  studio_steering_extract: {
+    baseModel: string;
+    traitName: string;
+    layerFraction: string;
+    runtimeSpec: string;
+    executionMode: string;
+  };
+  studio_steering_compare: {
+    vectorId: string;
+    prompt: string;
+    prompts?: string;
+    alpha: string;
+    bakeMode: StudioBakeMode;
+    executionMode: string;
+  };
+  studio_adapter_compare: {
+    runId: string;
+    prompt: string;
+    prompts?: string;
+    runtimeSpec: string;
+    executionMode: string;
+  };
+  studio_model_export: {
+    runId?: string;
+    vectorId?: string;
+    exportFormat: StudioExportFormat;
+    bakeMode: StudioBakeMode;
+    alpha: string;
+    outputName?: string;
+    runtimeSpec: string;
+    executionMode: string;
+  };
+  studio_weights_inspect: {
+    runId?: string;
+    path?: string;
+  };
+  studio_weights_edit: {
+    runId?: string;
+    path?: string;
+    outputName: string;
+    globalScale: string;
+    layerScales?: string;
+    zeroModules?: string;
+  };
+  studio_vector_inspect: {
+    vectorId: string;
+  };
+  studio_vector_edit: {
+    vectorId: string;
+    newTraitName?: string;
+    scale: string;
+    clampAbs?: string;
+    zeroNeuronIndices?: string;
+    keepTopK?: string;
+    normalize: boolean;
+  };
+  studio_runs_list: undefined;
+  shutdown_backend: undefined;
+};
+
+async function call<K extends keyof CommandPayloads, T>(
+  command: K,
+  payload: CommandPayloads[K],
+): Promise<T> {
+  try {
+    return await invoke<T>(command, payload === undefined ? undefined : { ...(payload as object) });
+  } catch (error) {
+    throw mapDesktopIpcError(error);
+  }
+}
+
+function normalizeDatasetSummary(raw: DatasetSummary | Record<string, unknown>): DatasetSummary {
+  const item = raw as Record<string, unknown>;
+  const verification = item.verificationState ?? item.verification_state;
+  return {
+    manifestArtifactId: String(item.manifestArtifactId ?? item.manifest_artifact_id ?? ""),
+    manifestContentHash: String(item.manifestContentHash ?? item.manifest_content_hash ?? ""),
+    datasetId: (item.datasetId ?? item.dataset_id ?? null) as string | null,
+    displayName: (item.displayName ?? item.display_name ?? null) as string | null,
+    manifestSchema: String(item.manifestSchema ?? item.manifest_schema ?? ""),
+    publishedAt: String(item.publishedAt ?? item.published_at ?? ""),
+    verificationState: verification === "FAILED" ? "FAILED" : "VALID",
+    diagnosticCode: (item.diagnosticCode ?? item.diagnostic_code ?? null) as string | null,
+    counts: (item.counts ?? null) as Record<string, number> | null,
+    splitCounts: (item.splitCounts ?? item.split_counts ?? null) as Record<string, number | null> | null,
+    profileId: (item.profileId ?? item.profile_id ?? null) as string | null,
+    qualityCeiling: String(item.qualityCeiling ?? item.quality_ceiling ?? "SILVER"),
+  };
+}
+
+export const desktopIpc = {
+  initializeBackend: () => call<"initialize_backend", BackendStatus>("initialize_backend", undefined),
+  backendStatus: () => call<"backend_status", BackendStatus>("backend_status", undefined),
+  healthPing: () => call<"health_ping", { state: "healthy"; dataforgeVersion: string }>("health_ping", undefined),
+  workspaceCheck: () => call<"workspace_check", WorkspaceResult>("workspace_check", undefined),
+  selectWorkspace: () => call<"workspace_select", WorkspaceResult>("workspace_select", undefined),
+  initializeWorkspace: () => call<"workspace_init", WorkspaceResult>("workspace_init", undefined),
+  selectSourceFile: () => call<"source_select_file", SelectedFile | null>("source_select_file", undefined),
+  listProfiles: () => call<"profile_list", { profiles: ProfileCapability[] }>("profile_list", undefined),
+  listProfilesForSuffix: (suffix: string) => call<"profile_list_for_suffix", { profiles: ProfileCapability[] }>("profile_list_for_suffix", { suffix }),
+  inspectUrl: (url: string) => call<"source_url_inspect", UrlInspection>("source_url_inspect", { url }),
+  ingestUrl: (url: string) => call<"source_url_ingest", SourceIngestResult>("source_url_ingest", { url }),
+  ingestSelectedFile: () => call<"source_ingest_file", SourceIngestResult>("source_ingest_file", undefined),
+  submitJob: (materializationId: string, profile: string) => call<"job_submit", JobSubmission>("job_submit", { materializationId, profile }),
+  listRecentJobs: () => call<"job_list_recent", { jobs: JobDetail[] }>("job_list_recent", undefined),
+  jobStatus: (jobId: string) => call<"job_status", JobDetail>("job_status", { jobId }),
+  cancelJob: (jobId: string) => call<"job_cancel", JobDetail>("job_cancel", { jobId }),
+  resumeJob: (jobId: string) => call<"job_resume", JobDetail>("job_resume", { jobId }),
+  retryJob: (jobId: string) => call<"job_retry", JobDetail>("job_retry", { jobId }),
+  listDatasets: (limit = "20", cursor = "") => call<"dataset_list", DatasetListResult>("dataset_list", { limit, cursor }),
+  searchDatasetNames: (query: string, limit = "20", cursor = "") => call<"dataset_search_names", DatasetListResult>("dataset_search_names", { query, limit, cursor }),
+  getDataset: (manifestArtifactId: string) => call<"dataset_get", DatasetDetail>("dataset_get", { manifestArtifactId }),
+  renameDataset: (manifestArtifactId: string, displayName: string) => call<"dataset_rename", DatasetDetail>("dataset_rename", { manifestArtifactId, displayName }),
+  datasetPage: (manifestArtifactId: string, split: DatasetPage["split"], cursor = "") => call<"dataset_page", DatasetPage>("dataset_page", { manifestArtifactId, split, limit: "50", cursor }),
+  listReviews: (stateFilter = "OPEN", limit = "20", cursor = "") => call<"review_list", ReviewListResult>("review_list", { stateFilter, limit, cursor }),
+  getReview: (reviewId: string) => call<"review_get", ReviewDetail>("review_get", { reviewId }),
+  acceptReview: (reviewId: string, expectedVersion: number) => call<"review_accept", ReviewDetail>("review_accept", { reviewId, expectedVersion: String(expectedVersion) }),
+  rejectReview: (reviewId: string, expectedVersion: number, reasonCode: string) => call<"review_reject", ReviewDetail>("review_reject", { reviewId, expectedVersion: String(expectedVersion), reasonCode }),
+  editReview: (reviewId: string, expectedVersion: number, input: string) => call<"review_edit", ReviewDetail>("review_edit", { reviewId, expectedVersion: String(expectedVersion), input }),
+  searchCorpus: (manifestArtifactId: string, manifestContentHash: string, query: string, cursor = "") => call<"search_query", SearchResponse>("search_query", { manifestArtifactId, manifestContentHash, query, limit: "20", cursor }),
+  selectExportDestination: () => call<"export_pick_destination", ExportDestination>("export_pick_destination", undefined),
+  prepareExport: (manifestArtifactId: string, manifestContentHash: string) => call<"export_prepare", ExportPreparation>("export_prepare", { manifestArtifactId, manifestContentHash }),
+  runExport: (manifestArtifactId: string, manifestContentHash: string) => call<"export_run", ExportResult>("export_run", { manifestArtifactId, manifestContentHash }),
+  diagnosticStatus: () => call<"diagnostics_status", DiagnosticReportResult>("diagnostics_status", undefined),
+  diagnosticDoctor: () => call<"diagnostics_doctor", DiagnosticDoctorResult>("diagnostics_doctor", undefined),
+  diagnosticVerify: (kind: "run" | "artifact", identifier: string) => call<"diagnostics_verify", DiagnosticReportResult>("diagnostics_verify", { kind, identifier }),
+  diagnosticFixSafe: (expectedCount: number) => call<"diagnostics_fix_safe", DiagnosticFixResult>("diagnostics_fix_safe", { confirmation: "REVALIDATE_STALE_CACHE_MAPPINGS", expectedCount: String(expectedCount) }),
+  listPlugins: () => call<"plugin_list", PluginManagerResult>("plugin_list", undefined),
+  invokePlugin: (pluginId: string, payload: Record<string, unknown>) => call<"plugin_invoke", Record<string, unknown>>("plugin_invoke", { pluginId, payload }),
+  setDeveloperMode: (enabled: boolean) => call<"plugin_developer_mode_set", { developer_mode: boolean }>("plugin_developer_mode_set", { enabled }),
+  inspectPluginRepository: (repositoryUrl: string) => call<"plugin_repository_inspect", PluginInspection>("plugin_repository_inspect", { repositoryUrl }),
+  installPluginRepository: (inspection: PluginInspection) => call<"plugin_repository_install", PluginInstallOperation>("plugin_repository_install", {
+    repositoryUrl: inspection.repository_url ?? "",
+    revision: inspection.revision ?? "",
+    manifestSha256: inspection.manifest_sha256 ?? "",
+    treeSha256: inspection.tree_sha256 ?? "",
+  }),
+  pluginInstallStatus: (installId: string) => call<"plugin_install_status", PluginInstallOperation>("plugin_install_status", { installId }),
+  installCapability: (capability: "documents" | "asr", networkConsent: boolean) => call<"plugin_capability_install", PluginInstallOperation>("plugin_capability_install", { capability, networkConsent }),
+  selectCapabilityPath: (key: "docling_artifacts" | "asr_model") => call<"capability_select_path", { selected?: boolean; capabilities?: CapabilityStatus[] }>("capability_select_path", { key }),
+  trustPluginRevision: (pluginId: string, repositoryUrl: string, revision: string) => call<"plugin_trust_revision", { plugin: PluginView }>("plugin_trust_revision", { pluginId, repositoryUrl, revision }),
+  setPluginEnabled: (pluginId: string, enabled: boolean) => call<"plugin_set_enabled", { plugin: PluginView }>("plugin_set_enabled", { pluginId, enabled }),
+  removePlugin: (pluginId: string) => call<"plugin_remove", { plugins: PluginView[] }>("plugin_remove", { pluginId }),
+  studioOverview: async () => {
+    const raw = await call<"studio_overview", StudioOverview>("studio_overview", undefined);
+    return {
+      ...raw,
+      datasets: Array.isArray(raw.datasets) ? raw.datasets.map(normalizeDatasetSummary) : [],
+    };
+  },
+  studioColabStatus: () => call<"studio_colab_status", StudioColabStatus>("studio_colab_status", undefined),
+  studioColabConfigure: (clientId: string, defaultSpec: string, executionMode: StudioExecutionMode, allowGpuFallback?: boolean) =>
+    call<"studio_colab_configure", StudioColabStatus>("studio_colab_configure", allowGpuFallback === undefined ? { clientId, defaultSpec, executionMode } : { clientId, defaultSpec, executionMode, allowGpuFallback }),
+  studioColabLogin: (clientId: string, pickClientFile: boolean) =>
+    call<"studio_colab_login", StudioColabStatus | null>("studio_colab_login", { clientId, pickClientFile }),
+  studioColabSpecs: () => call<"studio_colab_specs", { specs: StudioColabSpec[]; source: string; warning?: string }>("studio_colab_specs", undefined),
+  studioImportPairsFile: () =>
+    call<"studio_import_pairs_file", StudioSftImportResult | null>("studio_import_pairs_file", undefined),
+  studioPairsList: (traitName = "") => call<"studio_pairs_list", { pairs: StudioPair[]; traits: string[]; total: number }>("studio_pairs_list", { traitName }),
+  studioPairsAdd: (traitName: string, prompt: string, positiveResponse: string, negativeResponse: string) =>
+    call<"studio_pairs_add", { pair: StudioPair; created: boolean }>("studio_pairs_add", { traitName, prompt, positiveResponse, negativeResponse }),
+  studioPairsDelete: (pairId: string) => call<"studio_pairs_delete", { pair_id: string; deleted: boolean }>("studio_pairs_delete", { pairId }),
+  studioPairsFromDataset: (manifestArtifactId: string, traitName: string) =>
+    call<"studio_pairs_from_dataset", { imported_count: number; duplicate_count: number; pairs: StudioPair[] }>("studio_pairs_from_dataset", { manifestArtifactId, traitName }),
+  studioFinetuneLaunch: (payload: CommandPayloads["studio_finetune_launch"]) =>
+    call<"studio_finetune_launch", { run: StudioRun; requires_oauth_for_live_api: boolean }>("studio_finetune_launch", payload),
+  studioSteeringExtract: (payload: CommandPayloads["studio_steering_extract"]) =>
+    call<"studio_steering_extract", { vector: StudioVector; run: StudioRun; requires_oauth_for_live_api: boolean }>("studio_steering_extract", payload),
+  studioSteeringCompare: (payload: CommandPayloads["studio_steering_compare"]) =>
+    call<"studio_steering_compare", { comparison: StudioComparison; run: StudioRun; requires_oauth_for_live_api: boolean }>("studio_steering_compare", payload),
+  studioAdapterCompare: (payload: CommandPayloads["studio_adapter_compare"]) =>
+    call<"studio_adapter_compare", { comparison: StudioAdapterComparison; run: StudioRun; requires_oauth_for_live_api: boolean }>("studio_adapter_compare", payload),
+  studioModelExport: (payload: CommandPayloads["studio_model_export"]) =>
+    call<"studio_model_export", StudioModelExportResult>("studio_model_export", payload),
+  studioWeightsInspect: (payload: CommandPayloads["studio_weights_inspect"]) =>
+    call<"studio_weights_inspect", WeightInspectionResult>("studio_weights_inspect", payload),
+  studioWeightsEdit: (payload: CommandPayloads["studio_weights_edit"]) =>
+    call<"studio_weights_edit", WeightEditResult>("studio_weights_edit", payload),
+  studioVectorInspect: (vectorId: string) =>
+    call<"studio_vector_inspect", VectorInspectionResult>("studio_vector_inspect", { vectorId }),
+  studioVectorEdit: (payload: CommandPayloads["studio_vector_edit"]) =>
+    call<"studio_vector_edit", VectorEditResult>("studio_vector_edit", payload),
+  studioRunsList: () => call<"studio_runs_list", { runs: StudioRun[] }>("studio_runs_list", undefined),
+  shutdownBackend: () => call<"shutdown_backend", void>("shutdown_backend", undefined),
+};

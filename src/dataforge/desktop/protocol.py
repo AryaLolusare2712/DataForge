@@ -1,0 +1,443 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import BinaryIO
+from uuid import UUID
+
+from .errors import ProtocolFault
+
+PROTOCOL_VERSION = "dataforge.desktop.v1"
+MAX_PAYLOAD_BYTES = 1024 * 1024
+_REQUEST_METHODS = frozenset(
+    {
+        "health.ping",
+        "workspace.check",
+        "workspace.init",
+        "source.ingest_file",
+        "source.url.inspect",
+        "source.url.ingest",
+        "profile.list",
+        "job.submit",
+        "job.list_recent",
+        "job.status",
+        "job.cancel",
+        "job.resume",
+        "job.retry",
+        "dataset.list",
+        "dataset.search_names",
+        "dataset.get",
+        "dataset.rename",
+        "dataset.page",
+        "review.list",
+        "review.get",
+        "review.accept",
+        "review.reject",
+        "review.edit",
+        "search.query",
+        "export.prepare",
+        "export.run",
+        "diagnostics.status",
+        "diagnostics.doctor",
+        "diagnostics.verify",
+        "diagnostics.fix_safe",
+        "plugin.list",
+        "plugin.developer_mode.set",
+        "plugin.invoke",
+        "plugin.repository.inspect",
+        "plugin.repository.install",
+        "plugin.capability.install",
+        "plugin.install.status",
+        "capability.path.set",
+        "plugin.trust_revision",
+        "plugin.set_enabled",
+        "plugin.remove",
+        "studio.overview",
+        "studio.colab.status",
+        "studio.colab.configure",
+        "studio.colab.login",
+        "studio.colab.specs",
+        "studio.dataset.import_pairs",
+        "studio.pairs.list",
+        "studio.pairs.add",
+        "studio.pairs.delete",
+        "studio.pairs.from_dataset",
+        "studio.finetune.launch",
+        "studio.steering.extract",
+        "studio.steering.compare",
+        "studio.adapter.compare",
+        "studio.model.export",
+        "studio.weights.inspect",
+        "studio.weights.edit",
+        "studio.vector.inspect",
+        "studio.vector.edit",
+        "studio.runs.list",
+        "shutdown",
+    }
+)
+_PAYLOAD_KEYS = {
+    "health.ping": frozenset(),
+    "workspace.check": frozenset({"workspace"}),
+    "workspace.init": frozenset({"workspace"}),
+    "source.ingest_file": frozenset({"workspace", "source"}),
+    "source.url.inspect": frozenset({"workspace", "url"}),
+    "source.url.ingest": frozenset({"workspace", "url"}),
+    "profile.list": frozenset({"suffix"}),
+    "job.submit": frozenset({"workspace", "materialization_id", "profile"}),
+    "job.list_recent": frozenset({"workspace"}),
+    "job.status": frozenset({"workspace", "job_id"}),
+    "job.cancel": frozenset({"workspace", "job_id"}),
+    "job.resume": frozenset({"workspace", "job_id"}),
+    "job.retry": frozenset({"workspace", "job_id"}),
+    "dataset.list": frozenset({"workspace", "limit", "cursor"}),
+    "dataset.search_names": frozenset({"workspace", "query", "limit", "cursor"}),
+    "dataset.get": frozenset({"workspace", "manifest_artifact_id"}),
+    "dataset.rename": frozenset({"workspace", "manifest_artifact_id", "display_name"}),
+    "dataset.page": frozenset({"workspace", "manifest_artifact_id", "split", "limit", "cursor"}),
+    "review.list": frozenset({"workspace", "state", "limit", "cursor"}),
+    "review.get": frozenset({"workspace", "review_id"}),
+    "review.accept": frozenset({"workspace", "review_id", "expected_version"}),
+    "review.reject": frozenset({"workspace", "review_id", "expected_version", "reason_code"}),
+    "review.edit": frozenset({"workspace", "review_id", "expected_version", "input"}),
+    "search.query": frozenset({"workspace", "manifest_artifact_id", "manifest_content_hash", "query", "limit", "cursor"}),
+    "export.prepare": frozenset({"workspace", "manifest_artifact_id", "manifest_content_hash"}),
+    "export.run": frozenset({"workspace", "manifest_artifact_id", "manifest_content_hash", "destination_root"}),
+    "diagnostics.status": frozenset({"workspace"}),
+    "diagnostics.doctor": frozenset({"workspace"}),
+    "diagnostics.verify": frozenset({"workspace", "kind", "identifier"}),
+    "diagnostics.fix_safe": frozenset({"workspace", "confirmation", "expected_count"}),
+    "plugin.list": frozenset(),
+    "plugin.developer_mode.set": frozenset({"enabled", "confirmation"}),
+    "plugin.invoke": frozenset({"plugin_id", "payload"}),
+    "plugin.repository.inspect": frozenset({"repository_url"}),
+    "plugin.repository.install": frozenset({"repository_url", "revision", "manifest_sha256", "tree_sha256", "confirmation"}),
+    "plugin.capability.install": frozenset({"capability", "network_consent", "confirmation"}),
+    "plugin.install.status": frozenset({"install_id"}),
+    "capability.path.set": frozenset({"key", "path"}),
+    "plugin.trust_revision": frozenset({"plugin_id", "repository_url", "revision", "confirmation"}),
+    "plugin.set_enabled": frozenset({"plugin_id", "enabled"}),
+    "plugin.remove": frozenset({"plugin_id", "confirmation"}),
+    "studio.overview": frozenset({"workspace"}),
+    "studio.colab.status": frozenset({"workspace"}),
+    "studio.colab.configure": frozenset({"workspace", "client_id", "default_spec", "execution_mode"}),
+    "studio.colab.login": frozenset({"workspace", "client_id", "client_id_file"}),
+    "studio.colab.specs": frozenset({"workspace"}),
+    "studio.dataset.import_pairs": frozenset({"workspace", "source", "display_name"}),
+    "studio.pairs.list": frozenset({"workspace", "trait"}),
+    "studio.pairs.add": frozenset({"workspace", "trait", "prompt", "positive_response", "negative_response"}),
+    "studio.pairs.delete": frozenset({"workspace", "pair_id"}),
+    "studio.pairs.from_dataset": frozenset({"workspace", "manifest_artifact_id", "trait"}),
+    "studio.finetune.launch": frozenset(
+        {
+            "workspace",
+            "base_model",
+            "manifest_artifact_id",
+            "epochs",
+            "lora_r",
+            "learning_rate",
+            "runtime_spec",
+            "execution_mode",
+            "vaccine_vector_id",
+        }
+    ),
+    "studio.steering.extract": frozenset(
+        {"workspace", "base_model", "trait", "layer_fraction", "runtime_spec", "execution_mode"}
+    ),
+    "studio.steering.compare": frozenset(
+        {"workspace", "vector_id", "prompt", "alpha", "bake_mode", "execution_mode"}
+    ),
+    "studio.adapter.compare": frozenset(
+        {"workspace", "run_id", "prompt", "runtime_spec", "execution_mode"}
+    ),
+    "studio.model.export": frozenset(
+        {"workspace", "export_format", "bake_mode", "alpha", "runtime_spec", "execution_mode"}
+    ),
+    "studio.weights.inspect": frozenset({"workspace"}),
+    "studio.weights.edit": frozenset({"workspace", "output_name", "global_scale"}),
+    "studio.vector.inspect": frozenset({"workspace", "vector_id"}),
+    "studio.vector.edit": frozenset({"workspace", "vector_id", "scale", "normalize"}),
+    "studio.runs.list": frozenset({"workspace"}),
+    "shutdown": frozenset(),
+}
+_OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
+    "studio.colab.configure": frozenset({"allow_gpu_fallback"}),
+    "studio.steering.compare": frozenset({"prompts"}),
+    "studio.adapter.compare": frozenset({"prompts"}),
+    "studio.model.export": frozenset({"run_id", "vector_id", "output_name"}),
+    "studio.weights.inspect": frozenset({"run_id", "path"}),
+    "studio.weights.edit": frozenset({"run_id", "path", "layer_scales", "zero_modules"}),
+    "studio.vector.edit": frozenset(
+        {"new_trait_name", "clamp_abs", "zero_neuron_indices", "keep_top_k"}
+    ),
+}
+_PATH_FIELDS = frozenset({"workspace", "source", "destination_root", "path"})
+_IDENTIFIER_FIELDS = frozenset({"materialization_id", "job_id"})
+_CANONICAL_UUID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_CONFIRMATIONS = {
+    "diagnostics.fix_safe": "REVALIDATE_STALE_CACHE_MAPPINGS",
+    "plugin.developer_mode.set": "OWNER_CONFIRMED_DEVELOPER_MODE",
+    "plugin.repository.install": "INSTALL_PINNED_PLUGIN_REVISION",
+    "plugin.capability.install": "INSTALL_FIRST_PARTY_CAPABILITY",
+    "plugin.trust_revision": "TRUST_EXACT_PLUGIN_REVISION",
+    "plugin.remove": "REMOVE_PLUGIN_RUNTIME_ONLY",
+}
+
+
+@dataclass(frozen=True)
+class DesktopRequest:
+    request_id: str
+    method: str
+    payload: dict[str, object]
+
+
+def encode_frame(payload: bytes) -> bytes:
+    size = len(payload)
+    if size == 0:
+        raise ProtocolFault("DF615")
+    if size > MAX_PAYLOAD_BYTES:
+        raise ProtocolFault("DF616")
+    return size.to_bytes(4, "big", signed=False) + payload
+
+
+def _read_exact(stream: BinaryIO, size: int, *, boundary: bool) -> bytes | None:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining:
+        chunk = stream.read(remaining)
+        if not chunk:
+            if boundary and not chunks:
+                return None
+            raise ProtocolFault("DF615")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_frame(stream: BinaryIO) -> bytes | None:
+    prefix = _read_exact(stream, 4, boundary=True)
+    if prefix is None:
+        return None
+    size = int.from_bytes(prefix, "big", signed=False)
+    if size == 0:
+        raise ProtocolFault("DF615")
+    if size > MAX_PAYLOAD_BYTES:
+        raise ProtocolFault("DF616")
+    payload = _read_exact(stream, size, boundary=False)
+    assert payload is not None
+    return payload
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def _reject_constant(_value: str) -> None:
+    raise ValueError("non-finite number")
+
+
+def decode_payload(payload: bytes) -> dict[str, object]:
+    if not payload or len(payload) > MAX_PAYLOAD_BYTES:
+        raise ProtocolFault("DF615" if not payload else "DF616")
+    try:
+        decoded = payload.decode("utf-8", errors="strict")
+        value = json.loads(
+            decoded,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+        raise ProtocolFault("DF617") from None
+    if not isinstance(value, dict):
+        raise ProtocolFault("DF618")
+    return value
+
+
+def parse_request(payload: bytes) -> DesktopRequest:
+    value = decode_payload(payload)
+    if value.get("protocol") != PROTOCOL_VERSION:
+        raise ProtocolFault("DF614")
+    if set(value) != {"protocol", "type", "id", "method", "payload"}:
+        raise ProtocolFault("DF618")
+    if value.get("type") != "request":
+        raise ProtocolFault("DF618")
+    request_id = value.get("id")
+    if (
+        not isinstance(request_id, str)
+        or _CANONICAL_UUID.fullmatch(request_id) is None
+    ):
+        raise ProtocolFault("DF618")
+    try:
+        if str(UUID(request_id)) != request_id:
+            raise ValueError("noncanonical uuid")
+    except ValueError:
+        raise ProtocolFault("DF618") from None
+    method = value.get("method")
+    if not isinstance(method, str):
+        raise ProtocolFault("DF618")
+    if method not in _REQUEST_METHODS:
+        raise ProtocolFault("DF619")
+    request_payload = value.get("payload")
+    if not isinstance(request_payload, dict):
+        raise ProtocolFault("DF618")
+    expected_keys = _PAYLOAD_KEYS[method]
+    optional_keys = _OPTIONAL_PAYLOAD_KEYS.get(method, frozenset())
+    actual_keys = set(request_payload)
+    if not (expected_keys <= actual_keys <= (expected_keys | optional_keys)):
+        raise ProtocolFault("DF618")
+    for key, item in request_payload.items():
+        if method == "plugin.invoke" and key == "payload":
+            if not isinstance(item, dict):
+                raise ProtocolFault("DF618")
+            continue
+        if key == "workspace" and method == "workspace.check" and item is None:
+            continue
+        optional_empty = (
+            key in {"cursor", "state"}
+            or (key == "display_name" and method == "dataset.rename")
+            or (method == "studio.colab.configure" and key == "client_id")
+            or (method == "studio.colab.login" and key in {"client_id", "client_id_file"})
+            or (method == "studio.dataset.import_pairs" and key == "display_name")
+            or (method == "studio.pairs.list" and key == "trait")
+            or (
+                method in {"studio.weights.inspect", "studio.weights.edit"}
+                and key in {"run_id", "path", "layer_scales", "zero_modules"}
+            )
+            or (
+                method == "studio.vector.edit"
+                and key in {"new_trait_name", "clamp_abs", "zero_neuron_indices", "keep_top_k"}
+            )
+            or (
+                method in {"studio.steering.compare", "studio.adapter.compare"}
+                and key == "prompts"
+            )
+            or (
+                method == "studio.model.export"
+                and key in {"run_id", "vector_id", "output_name"}
+            )
+            or (
+                method.startswith("studio.")
+                and key in {"vaccine_vector_id", "runtime_spec", "execution_mode"}
+            )
+        )
+        if (
+            not isinstance(item, str)
+            or (not item and not optional_empty)
+            or len(item) > 16384
+            or "\x00" in item
+        ):
+            raise ProtocolFault("DF618")
+        if ((key in _PATH_FIELDS and item) or (key == "client_id_file" and item)) and not item.startswith("/"):
+            raise ProtocolFault("DF618")
+        if key in _IDENTIFIER_FIELDS and len(item) > 256:
+            raise ProtocolFault("DF618")
+        if key == "profile" and item not in {"text", "subtitle", "document", "media"}:
+            raise ProtocolFault("DF618")
+        if key == "suffix" and (len(item) > 12 or not item.startswith(".")):
+            raise ProtocolFault("DF618")
+        if key == "limit":
+            maximum = 50 if method == "dataset.page" else 20
+            if not item.isdecimal() or len(item) > 2 or int(item) > maximum:
+                raise ProtocolFault("DF618")
+        if key == "cursor" and len(item) > (2048 if method == "search.query" else 512):
+            raise ProtocolFault("DF618")
+        if key == "state" and item not in {"", "OPEN", "CLAIMED", "DECIDED", "CANCELLED", "INVALID"}:
+            raise ProtocolFault("DF618")
+        if key == "split" and item not in {"train", "validation", "test"}:
+            raise ProtocolFault("DF618")
+        if key == "expected_version" and (not item.isdecimal() or len(item) > 10):
+            raise ProtocolFault("DF618")
+        if key == "reason_code" and len(item) > 128:
+            raise ProtocolFault("DF618")
+        if key == "input" and len(item.encode("utf-8")) > 65536:
+            raise ProtocolFault("DF618")
+        if (
+            method == "studio.colab.configure"
+            and key == "allow_gpu_fallback"
+            and item not in {"true", "false"}
+        ):
+            raise ProtocolFault("DF618")
+        if key == "query" and len(item) > 512:
+            raise ProtocolFault("DF618")
+        if key == "kind" and item not in {"run", "artifact"}:
+            raise ProtocolFault("DF618")
+        if key == "identifier" and len(item) > 256:
+            raise ProtocolFault("DF618")
+        if key == "install_id" and _CANONICAL_UUID.fullmatch(item) is None:
+            raise ProtocolFault("DF618")
+        if key == "capability" and item not in {"documents", "asr"}:
+            raise ProtocolFault("DF618")
+        if key == "key" and item not in {"docling_artifacts", "asr_model"}:
+            raise ProtocolFault("DF618")
+        if key == "confirmation" and item != _CONFIRMATIONS.get(method):
+            raise ProtocolFault("DF618")
+        if key == "expected_count" and (not item.isdecimal() or len(item) > 2 or not 1 <= int(item) <= 10):
+            raise ProtocolFault("DF618")
+        if key == "manifest_artifact_id" and len(item) > 256:
+            raise ProtocolFault("DF618")
+        if key == "display_name" and len(item) > 120:
+            raise ProtocolFault("DF618")
+        if key == "manifest_content_hash" and len(item) > 128:
+            raise ProtocolFault("DF618")
+        if key == "repository_url" and (len(item) > 2048 or not item.startswith("https://")):
+            raise ProtocolFault("DF618")
+        if key == "plugin_id" and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", item):
+            raise ProtocolFault("DF618")
+        if key == "revision" and not re.fullmatch(r"[0-9a-f]{40,64}", item):
+            raise ProtocolFault("DF618")
+        if key in {"manifest_sha256", "tree_sha256"} and not re.fullmatch(r"[0-9a-f]{64}", item):
+            raise ProtocolFault("DF618")
+        if key == "enabled" and item not in {"true", "false"}:
+            raise ProtocolFault("DF618")
+        if key == "network_consent" and item not in {"true", "false"}:
+            raise ProtocolFault("DF618")
+        if key == "confirmation" and method == "plugin.developer_mode.set" and item != "OWNER_CONFIRMED_DEVELOPER_MODE":
+            raise ProtocolFault("DF618")
+        if key == "confirmation" and method == "plugin.repository.install" and item != "INSTALL_PINNED_PLUGIN_REVISION":
+            raise ProtocolFault("DF618")
+        if key == "confirmation" and method == "plugin.trust_revision" and item != "TRUST_EXACT_PLUGIN_REVISION":
+            raise ProtocolFault("DF618")
+        if key == "confirmation" and method == "plugin.remove" and item != "REMOVE_PLUGIN_RUNTIME_ONLY":
+            raise ProtocolFault("DF618")
+        if method.startswith("studio."):
+            if key == "execution_mode" and item and item not in {"colab_api", "notebook_fallback"}:
+                raise ProtocolFault("DF618")
+            if key == "bake_mode" and item not in {"none", "orthogonalize", "bias_shift"}:
+                raise ProtocolFault("DF618")
+            if key == "epochs" and (not item.isdecimal() or not 1 <= int(item) <= 20):
+                raise ProtocolFault("DF618")
+            if key == "lora_r" and (not item.isdecimal() or int(item) not in {4, 8, 16, 32, 64, 128}):
+                raise ProtocolFault("DF618")
+            if key in {"learning_rate", "layer_fraction", "alpha", "global_scale", "scale"}:
+                try:
+                    float(item)
+                except ValueError:
+                    raise ProtocolFault("DF618") from None
+            if key == "normalize" and item not in {"true", "false"}:
+                raise ProtocolFault("DF618")
+            if key == "clamp_abs" and item:
+                try:
+                    if float(item) <= 0:
+                        raise ProtocolFault("DF618")
+                except ValueError:
+                    raise ProtocolFault("DF618") from None
+            if key == "keep_top_k" and item and (not item.isdecimal() or int(item) < 1):
+                raise ProtocolFault("DF618")
+    return DesktopRequest(request_id, method, request_payload)
+
+
+def request_id_hint(payload: bytes) -> str | None:
+    try:
+        request_id = decode_payload(payload).get("id")
+        if not isinstance(request_id, str) or _CANONICAL_UUID.fullmatch(request_id) is None:
+            return None
+        return request_id if str(UUID(request_id)) == request_id else None
+    except (ProtocolFault, ValueError):
+        return None

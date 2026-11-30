@@ -1,0 +1,1284 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  DesktopIpcError,
+  desktopIpc,
+  type StudioRun,
+  type VectorInspectionResult,
+  type WeightHistogramBin,
+  type WeightInspectionResult,
+  type WeightTensorSummary,
+} from "./desktopIpc";
+import { type TranslationKey, useI18n } from "./i18n";
+
+export function formatLayerRanges(selected: string[], orderedAll: string[]): string {
+  if (!selected.length || !orderedAll.length) return "";
+  const indexMap = new Map(orderedAll.map((key, idx) => [key, idx]));
+  const indices = selected
+    .map((key) => indexMap.get(key))
+    .filter((idx): idx is number => idx !== undefined)
+    .sort((a, b) => a - b);
+  if (!indices.length) return "";
+
+  const out: string[] = [];
+  let start = indices[0];
+  let prev = indices[0];
+  for (let i = 1; i < indices.length; i += 1) {
+    const cur = indices[i];
+    if (cur === prev + 1) {
+      prev = cur;
+      continue;
+    }
+    out.push(start === prev ? orderedAll[start] : `${orderedAll[start]}-${orderedAll[prev]}`);
+    start = cur;
+    prev = cur;
+  }
+  out.push(start === prev ? orderedAll[start] : `${orderedAll[start]}-${orderedAll[prev]}`);
+  return out.join(", ");
+}
+
+export function formatCompactCount(n: number): string {
+  if (!Number.isFinite(n)) return "0";
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+export function formatInspectorError(err: unknown, t: (key: TranslationKey) => string): string {
+  if (!(err instanceof DesktopIpcError)) return t("common.error.action");
+  return `${t("common.error.action")} (${err.diagnostic.code})`;
+}
+
+type LayerPickerProps = {
+  all: string[];
+  value: string[];
+  onChange: (next: string[]) => void;
+  layerScales?: Record<string, number>;
+  disabled?: boolean;
+};
+
+export function LayerPicker({ all, value, onChange, layerScales, disabled = false }: LayerPickerProps) {
+  const { t } = useI18n();
+  const [anchor, setAnchor] = useState<string | null>(null);
+  const selectedSet = useMemo(() => new Set(value), [value]);
+  const indexMap = useMemo(() => new Map(all.map((key, idx) => [key, idx])), [all]);
+  const dragRef = useRef<{ turnOn: boolean; sel: Set<string> } | null>(null);
+
+  useEffect(() => {
+    const clearDrag = () => {
+      dragRef.current = null;
+    };
+    window.addEventListener("mouseup", clearDrag);
+    return () => window.removeEventListener("mouseup", clearDrag);
+  }, []);
+
+  if (!all.length) return null;
+
+  const sortSelected = (sel: Set<string>) => all.filter((key) => sel.has(key));
+  const hasEncoderDecoder = all.some((k) => k.startsWith("E")) && all.some((k) => k.startsWith("D"));
+
+  function onCellMouseDown(layerKey: string, ev: React.MouseEvent<HTMLButtonElement>) {
+    if (disabled) return;
+    ev.preventDefault();
+    if (ev.shiftKey && anchor !== null) {
+      const aIdx = indexMap.get(anchor);
+      const bIdx = indexMap.get(layerKey);
+      if (aIdx !== undefined && bIdx !== undefined) {
+        const [lo, hi] = aIdx <= bIdx ? [aIdx, bIdx] : [bIdx, aIdx];
+        const turnOn = !selectedSet.has(layerKey);
+        const next = new Set(selectedSet);
+        for (let i = lo; i <= hi; i += 1) {
+          if (turnOn) next.add(all[i]);
+          else next.delete(all[i]);
+        }
+        setAnchor(layerKey);
+        onChange(sortSelected(next));
+        return;
+      }
+    }
+    const turnOn = !selectedSet.has(layerKey);
+    const sel = new Set(selectedSet);
+    if (turnOn) sel.add(layerKey);
+    else sel.delete(layerKey);
+    dragRef.current = { turnOn, sel };
+    setAnchor(layerKey);
+    onChange(sortSelected(sel));
+  }
+
+  function onCellMouseEnter(layerKey: string) {
+    if (disabled) return;
+    const drag = dragRef.current;
+    if (!drag) return;
+    if (drag.turnOn === drag.sel.has(layerKey)) return;
+    if (drag.turnOn) drag.sel.add(layerKey);
+    else drag.sel.delete(layerKey);
+    onChange(sortSelected(drag.sel));
+  }
+
+  function onCellKeyDown(layerKey: string, ev: React.KeyboardEvent<HTMLButtonElement>) {
+    if (disabled) return;
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    ev.preventDefault();
+    const next = new Set(selectedSet);
+    if (next.has(layerKey)) next.delete(layerKey);
+    else next.add(layerKey);
+    setAnchor(layerKey);
+    onChange(sortSelected(next));
+  }
+
+  return (
+    <div className="wvi-layerpicker">
+      <div className="wvi-lp-cells" role="group" aria-label={t("weights.layerPickerLabel")}>
+        {all.map((layerKey) => {
+          const isSelected = selectedSet.has(layerKey);
+          const customScale = layerScales?.[layerKey];
+          const isScaled = customScale !== undefined && Math.abs(customScale - 1) > 1e-6;
+          return (
+            <button
+              key={layerKey}
+              type="button"
+              disabled={disabled}
+              aria-pressed={isSelected}
+              className={`wvi-lp-cell${isSelected ? " on" : ""}${isScaled ? " scaled" : ""}`}
+              title={
+                isScaled
+                  ? `${layerKey} (${customScale.toFixed(2)}×)`
+                  : layerKey
+              }
+              onMouseDown={(e) => onCellMouseDown(layerKey, e)}
+              onMouseEnter={() => onCellMouseEnter(layerKey)}
+              onKeyDown={(e) => onCellKeyDown(layerKey, e)}
+            >
+              <span>{layerKey}</span>
+              {isScaled && <span className="wvi-lp-scale">{customScale.toFixed(1)}×</span>}
+            </button>
+          );
+        })}
+      </div>
+      <div className="wvi-lp-quick">
+        <button type="button" className="secondary-action" disabled={disabled} onClick={() => onChange([...all])}>
+          {t("weights.layerSelectAll")}
+        </button>
+        <button type="button" className="secondary-action" disabled={disabled} onClick={() => onChange([])}>
+          {t("weights.layerSelectNone")}
+        </button>
+        {hasEncoderDecoder && (
+          <>
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={disabled}
+              onClick={() => onChange(all.filter((k) => k.startsWith("E")))}
+            >
+              {t("weights.layerSelectEncoder")}
+            </button>
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={disabled}
+              onClick={() => onChange(all.filter((k) => k.startsWith("D")))}
+            >
+              {t("weights.layerSelectDecoder")}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function WeightTileSvg({ tile, label }: { tile: number[][]; label: string }) {
+  const rows = tile.length;
+  const cols = tile[0]?.length ?? 0;
+  if (!rows || !cols) return null;
+  const maxAbs = Math.max(
+    1e-9,
+    ...tile.flatMap((row) => row.map((v) => Math.abs(v))),
+  );
+  const cellSize = 18;
+  const gap = 2;
+  const w = cols * (cellSize + gap) - gap;
+  const h = rows * (cellSize + gap) - gap;
+
+  return (
+    <svg
+      className="wvi-tile-svg"
+      viewBox={`0 0 ${w} ${h}`}
+      role="img"
+      aria-label={label}
+    >
+      {tile.map((row, r) =>
+        row.map((val, c) => {
+          const ratio = Math.min(1, Math.abs(val) / maxAbs);
+          const opacity = 0.15 + 0.85 * ratio;
+          const fill = val >= 0 ? "#33866f" : "#c75146";
+          return (
+            <rect
+              key={`${r}-${c}`}
+              x={c * (cellSize + gap)}
+              y={r * (cellSize + gap)}
+              width={cellSize}
+              height={cellSize}
+              rx={2}
+              fill={fill}
+              fillOpacity={Number(opacity.toFixed(3))}
+            >
+              <title>{`[${r},${c}] = ${val.toFixed(5)}`}</title>
+            </rect>
+          );
+        }),
+      )}
+    </svg>
+  );
+}
+
+function HistogramSvg({ bins, label }: { bins: WeightHistogramBin[]; label: string }) {
+  if (!bins.length) return null;
+  const useCount = bins.some((b) => b.count > 0);
+  const maxVal = Math.max(
+    1e-9,
+    ...bins.map((b) => (useCount ? b.count : b.norm)),
+  );
+  const viewW = 240;
+  const viewH = 72;
+  const step = viewW / bins.length;
+  const barW = Math.max(2, step - 3);
+  const minEdge = bins[0].start;
+  const maxEdge = bins[bins.length - 1].end;
+
+  return (
+    <div className="wvi-svg-box">
+      <svg className="wvi-hist-svg" viewBox={`0 0 ${viewW} ${viewH}`} role="img" aria-label={label}>
+        {bins.map((bin, idx) => {
+          const raw = useCount ? bin.count : bin.norm;
+          const barH = Math.max(2, (raw / maxVal) * (viewH - 8));
+          const x = idx * step + 1.5;
+          const y = viewH - barH - 2;
+          const mid = (bin.start + bin.end) / 2;
+          const fill = mid >= 0 ? "var(--accent)" : "#c75146";
+          return (
+            <rect key={`${idx}-${bin.start}`} x={x} y={y} width={barW} height={barH} rx={2} fill={fill} fillOpacity={0.85}>
+              <title>{`[${bin.start.toFixed(4)}, ${bin.end.toFixed(4)}): ${useCount ? `${bin.count}` : bin.norm.toFixed(4)}`}</title>
+            </rect>
+          );
+        })}
+      </svg>
+      <div className="wvi-axis-labels">
+        <span>{minEdge.toFixed(3)}</span>
+        <span>{((minEdge + maxEdge) / 2).toFixed(3)}</span>
+        <span>{maxEdge.toFixed(3)}</span>
+      </div>
+    </div>
+  );
+}
+
+function MagnitudeWaveformSvg({ profile, label }: { profile: number[]; label: string }) {
+  if (!profile.length) return null;
+  const maxMag = Math.max(1e-9, ...profile.map((v) => Math.abs(v)));
+  const viewW = 320;
+  const viewH = 76;
+  const step = viewW / profile.length;
+  const barW = Math.max(1.5, step - 1.5);
+
+  return (
+    <div className="wvi-svg-box">
+      <svg className="wvi-hist-svg" viewBox={`0 0 ${viewW} ${viewH}`} role="img" aria-label={label}>
+        {profile.map((mag, idx) => {
+          const barH = Math.max(2, (Math.abs(mag) / maxMag) * (viewH - 8));
+          const fill = mag >= 0 ? "var(--accent)" : "#c75146";
+          const formatted = mag >= 0 ? `+${mag.toFixed(4)}` : mag.toFixed(4);
+          return (
+            <rect
+              key={idx}
+              x={idx * step + 0.75}
+              y={viewH - barH - 2}
+              width={barW}
+              height={barH}
+              rx={1}
+              fill={fill}
+              fillOpacity={0.85}
+            >
+              <title>{`#${idx}: ${formatted}`}</title>
+            </rect>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function computeTotalEffectiveNorm(res: WeightInspectionResult): number {
+  return Math.sqrt(
+    res.layers.reduce((acc, layer) => acc + layer.effective_norm * layer.effective_norm, 0),
+  );
+}
+
+type WeightInspectorProps = {
+  runs: StudioRun[];
+  selectedAdapterRunId: string;
+  onOverviewChanged: () => Promise<void> | void;
+  onAdapterEdited?: (newRunId: string) => void;
+  busy?: boolean;
+};
+
+export function WeightInspectorSection({
+  runs,
+  selectedAdapterRunId,
+  onOverviewChanged,
+  onAdapterEdited,
+  busy = false,
+}: WeightInspectorProps) {
+  const { t } = useI18n();
+  const selectableRuns = useMemo(
+    () => runs.filter((run) => Boolean(run.artifacts.adapter_zip_path)),
+    [runs],
+  );
+
+  const [inspectRunId, setInspectRunId] = useState(selectedAdapterRunId);
+  const lastPropRunIdRef = useRef(selectedAdapterRunId);
+  const [customPath, setCustomPath] = useState("");
+  const [inspection, setInspection] = useState<WeightInspectionResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [lastEditDelta, setLastEditDelta] = useState<{
+    beforeNorm: number;
+    afterNorm: number;
+    modifiedTensors: number;
+    zeroedTensors: number;
+  } | null>(null);
+  const [selectedCell, setSelectedCell] = useState<{ layerKey: string; submodule: string } | null>(null);
+
+  const [selectedLayers, setSelectedLayers] = useState<string[]>([]);
+  const [layerScales, setLayerScales] = useState<Record<string, number>>({});
+  const [activeLayerScale, setActiveLayerScale] = useState(1.0);
+  const [globalScale, setGlobalScale] = useState("1.0");
+  const [zeroModules, setZeroModules] = useState<string[]>([]);
+  const [outputName, setOutputName] = useState("");
+
+  useEffect(() => {
+    const propChanged = selectedAdapterRunId !== lastPropRunIdRef.current;
+    lastPropRunIdRef.current = selectedAdapterRunId;
+    if (
+      propChanged &&
+      selectedAdapterRunId &&
+      selectableRuns.some((r) => r.run_id === selectedAdapterRunId)
+    ) {
+      setInspectRunId(selectedAdapterRunId);
+    } else if (!inspectRunId && selectableRuns[0]) {
+      setInspectRunId(selectableRuns[0].run_id);
+    } else if (inspectRunId && !selectableRuns.some((r) => r.run_id === inspectRunId)) {
+      const fallback =
+        selectedAdapterRunId && selectableRuns.some((r) => r.run_id === selectedAdapterRunId)
+          ? selectedAdapterRunId
+          : (selectableRuns[0]?.run_id ?? "");
+      setInspectRunId(fallback);
+    }
+  }, [selectedAdapterRunId, selectableRuns, inspectRunId]);
+
+  const allLayerKeys = useMemo(
+    () => (inspection ? inspection.layers.map((l) => l.layer_key) : []),
+    [inspection],
+  );
+
+  const maxEffectiveNorm = useMemo(() => {
+    if (!inspection) return 1;
+    let peak = 1e-9;
+    for (const layer of inspection.layers) {
+      for (const sub of inspection.submodules) {
+        const stats = layer.submodules[sub];
+        if (stats && stats.effective_norm > peak) peak = stats.effective_norm;
+      }
+    }
+    return peak;
+  }, [inspection]);
+
+  const cellTensors = useMemo<WeightTensorSummary[]>(() => {
+    if (!inspection || !selectedCell) return [];
+    return inspection.tensors.filter(
+      (tensor) =>
+        tensor.layer_key === selectedCell.layerKey && tensor.submodule === selectedCell.submodule,
+    );
+  }, [inspection, selectedCell]);
+
+  function findFirstPopulatedCell(res: WeightInspectionResult): { layerKey: string; submodule: string } | null {
+    for (const layer of res.layers) {
+      for (const sub of res.submodules) {
+        if (layer.submodules[sub]) return { layerKey: layer.layer_key, submodule: sub };
+      }
+    }
+    return null;
+  }
+
+  async function handleInspect() {
+    const trimmedPath = customPath.trim();
+    const targetRunId = inspectRunId || selectableRuns[0]?.run_id || "";
+    if ((!trimmedPath && !targetRunId) || loading || saving || busy) return;
+    setLoading(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setLastEditDelta(null);
+    try {
+      const res = await desktopIpc.studioWeightsInspect(
+        trimmedPath ? { path: trimmedPath } : { runId: targetRunId },
+      );
+      setInspection(res);
+      setSelectedCell(findFirstPopulatedCell(res));
+      setSelectedLayers([]);
+      setLayerScales({});
+      setActiveLayerScale(1.0);
+      setGlobalScale("1.0");
+      setZeroModules([]);
+      setOutputName(`${res.run_id ?? "adapter"}-edited`);
+    } catch (err) {
+      setErrorMsg(formatInspectorError(err, t));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function handleSelectedLayersChange(next: string[]) {
+    setSelectedLayers(next);
+    if (!next.length) return;
+    const scales = next.map((k) => layerScales[k] ?? 1.0);
+    setActiveLayerScale(scales[0]);
+  }
+
+  function handleResetEdits() {
+    setLayerScales({});
+    setActiveLayerScale(1.0);
+    setGlobalScale("1.0");
+    setZeroModules([]);
+    setSelectedLayers([]);
+  }
+
+  function applyScaleToSelectedLayers(nextScale: number, targetLayers = selectedLayers) {
+    setActiveLayerScale(nextScale);
+    if (!targetLayers.length) return;
+    setLayerScales((prev) => {
+      const next = { ...prev };
+      for (const layerKey of targetLayers) {
+        if (Math.abs(nextScale - 1.0) < 1e-6) {
+          delete next[layerKey];
+        } else {
+          next[layerKey] = Number(nextScale.toFixed(2));
+        }
+      }
+      return next;
+    });
+  }
+
+  function toggleZeroModule(sub: string) {
+    setZeroModules((prev) => (prev.includes(sub) ? prev.filter((item) => item !== sub) : [...prev, sub]));
+  }
+
+  async function handleSaveEdit() {
+    if (!inspection || !outputName.trim() || loading || saving || busy) return;
+    const trimmedGlobal = globalScale.trim();
+    const parsedGlobal = Number(trimmedGlobal);
+    if (!trimmedGlobal || !Number.isFinite(parsedGlobal) || parsedGlobal < -3 || parsedGlobal > 3) {
+      setErrorMsg(t("weights.invalidGlobalScale"));
+      return;
+    }
+    const targetPayload = inspection.run_id
+      ? { runId: inspection.run_id }
+      : inspection.source_path
+        ? { path: inspection.source_path }
+        : null;
+    if (!targetPayload) return;
+    const beforeNorm = computeTotalEffectiveNorm(inspection);
+    setSaving(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await desktopIpc.studioWeightsEdit({
+        ...targetPayload,
+        outputName: outputName.trim(),
+        globalScale: trimmedGlobal,
+        ...(Object.keys(layerScales).length > 0 ? { layerScales: JSON.stringify(layerScales) } : {}),
+        ...(zeroModules.length > 0 ? { zeroModules: JSON.stringify(zeroModules) } : {}),
+      });
+      const afterNorm = computeTotalEffectiveNorm(res.inspection);
+      setInspection(res.inspection);
+      setSelectedCell(findFirstPopulatedCell(res.inspection));
+      setLayerScales({});
+      setActiveLayerScale(1.0);
+      setGlobalScale("1.0");
+      setZeroModules([]);
+      setSelectedLayers([]);
+      setOutputName(`${res.run.run_id}-edited`);
+      setLastEditDelta({
+        beforeNorm,
+        afterNorm,
+        modifiedTensors: res.edit_summary.modified_tensors,
+        zeroedTensors: res.edit_summary.zeroed_tensors,
+      });
+      setStatusMsg(
+        t("weights.editSaved", {
+          count: res.edit_summary.modified_tensors,
+          path: res.edit_summary.output_path,
+        }),
+      );
+      if (res.run.artifacts.adapter_zip_path) {
+        setCustomPath("");
+        lastPropRunIdRef.current = res.run.run_id;
+        setInspectRunId(res.run.run_id);
+        await onOverviewChanged();
+        onAdapterEdited?.(res.run.run_id);
+      } else {
+        setCustomPath(res.edit_summary.output_path);
+        await onOverviewChanged();
+      }
+    } catch (err) {
+      setErrorMsg(formatInspectorError(err, t));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const canInspect = Boolean(customPath.trim() || inspectRunId || selectableRuns[0]?.run_id);
+  const loraR = inspection?.adapter_config?.r;
+  const loraAlpha = inspection?.adapter_config?.lora_alpha;
+  const activeScaleEntries = Object.entries(layerScales);
+  const selectedRangeSummary = formatLayerRanges(selectedLayers, allLayerKeys);
+
+  return (
+    <section className="d5-panel" aria-labelledby="weights-inspector-title">
+      <div className="d5-toolbar">
+        <div>
+          <h2 id="weights-inspector-title">{t("weights.title")}</h2>
+          <p className="d5-subcopy">{t("weights.subtitle")}</p>
+        </div>
+        <button
+          type="button"
+          className="primary-action"
+          disabled={busy || loading || saving || !canInspect}
+          onClick={() => void handleInspect()}
+        >
+          {loading ? t("weights.inspecting") : t("weights.inspectAction")}
+        </button>
+      </div>
+
+      {errorMsg && <div className="action-error" role="alert">{errorMsg}</div>}
+      {statusMsg && <div className="wvi-success" role="status">{statusMsg}</div>}
+      {lastEditDelta && (
+        <div className="wvi-delta-banner">
+          {t("weights.beforeAfterDelta", {
+            before: lastEditDelta.beforeNorm.toFixed(4),
+            after: lastEditDelta.afterNorm.toFixed(4),
+            modified: lastEditDelta.modifiedTensors,
+            zeroed: lastEditDelta.zeroedTensors,
+          })}
+        </div>
+      )}
+
+      <div className="studio-form-grid">
+        <label className="studio-field">
+          <span>{t("weights.sourceRunLabel")}</span>
+          <select
+            value={inspectRunId}
+            onChange={(e) => setInspectRunId(e.currentTarget.value)}
+            disabled={busy || loading || saving}
+          >
+            {selectableRuns.length === 0 ? (
+              <option value="">{t("weights.noAdaptersOption")}</option>
+            ) : (
+              selectableRuns.map((run) => (
+                <option key={run.run_id} value={run.run_id}>
+                  {run.run_id} · {run.base_model}
+                </option>
+              ))
+            )}
+          </select>
+        </label>
+        <label className="studio-field">
+          <span>{t("weights.customPathLabel")}</span>
+          <input
+            type="text"
+            value={customPath}
+            placeholder={t("weights.customPathPlaceholder")}
+            onChange={(e) => setCustomPath(e.currentTarget.value)}
+            disabled={busy || loading || saving}
+          />
+        </label>
+      </div>
+
+      {inspection && (
+        <div className="studio-stack">
+          <div className="wvi-kpi-row">
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiArchitecture")}</span>
+              <strong>{inspection.architecture_summary}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiTensors")}</span>
+              <strong>{inspection.total_tensors}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiParams")}</span>
+              <strong>{formatCompactCount(inspection.total_params)}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("weights.kpiSize")}</span>
+              <strong>{formatBytes(inspection.file_bytes)}</strong>
+            </div>
+            {(loraR !== undefined || loraAlpha !== undefined) && (
+              <div className="wvi-kpi-card">
+                <span>{t("weights.kpiLora")}</span>
+                <strong>{`r=${String(loraR ?? "?")} · α=${String(loraAlpha ?? "?")}`}</strong>
+              </div>
+            )}
+          </div>
+
+          {inspection.layers.length > 0 && inspection.submodules.length > 0 && (
+            <div className="wvi-heatmap-block">
+              <div className="d5-toolbar">
+                <h3>{t("weights.heatmapTitle")}</h3>
+                <span className="d5-subcopy">{t("weights.heatmapHint")}</span>
+              </div>
+              <div className="wvi-heatmap-wrap">
+                <table className="wvi-heatmap-table">
+                  <thead>
+                    <tr>
+                      <th>{t("weights.heatmapLayerCol")}</th>
+                      {inspection.submodules.map((sub) => (
+                        <th key={sub} className={zeroModules.includes(sub) ? "wvi-heat-muted" : undefined}>
+                          {sub}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {inspection.layers.map((layer) => {
+                      const layerOverride = layerScales[layer.layer_key];
+                      const parsedGlobalScale = Number.isFinite(Number(globalScale)) ? Number(globalScale) : 1.0;
+                      const layerScaled = layerOverride !== undefined && Math.abs(layerOverride - 1) > 1e-6;
+                      return (
+                        <tr key={layer.layer_key}>
+                          <th>
+                            <span className="wvi-layer-tag">{layer.layer_key}</span>
+                            {layerScaled && <span className="wvi-lp-scale">{` ${layerOverride.toFixed(2)}×`}</span>}
+                          </th>
+                          {inspection.submodules.map((sub) => {
+                            const stats = layer.submodules[sub];
+                            if (!stats) {
+                              return <td key={sub} className="wvi-heat-empty">·</td>;
+                            }
+                            const ratio = Math.min(1, stats.effective_norm / maxEffectiveNorm);
+                            const mixPct = Math.round(8 + 42 * ratio);
+                            const isSelected =
+                              selectedCell?.layerKey === layer.layer_key &&
+                              selectedCell?.submodule === sub;
+                            const isMuted = zeroModules.includes(sub);
+                            const effectiveFactor = isMuted ? 0 : parsedGlobalScale * (layerOverride ?? 1.0);
+                            const isZeroPending = Math.abs(effectiveFactor) < 1e-6;
+                            const isChangedPending = Math.abs(effectiveFactor - 1.0) > 1e-6;
+                            const projectedNorm = stats.effective_norm * Math.abs(effectiveFactor);
+                            return (
+                              <td key={sub}>
+                                <button
+                                  type="button"
+                                  className={`wvi-heat-cell${isSelected ? " selected" : ""}${isZeroPending ? " wvi-heat-muted" : ""}${!isZeroPending && isChangedPending ? " pending" : ""}`}
+                                  style={{
+                                    backgroundColor: `color-mix(in srgb, var(--accent) ${mixPct}%, var(--surface-subtle))`,
+                                  }}
+                                  aria-label={`${layer.layer_key} ${sub} ${stats.effective_norm.toFixed(2)}`}
+                                  title={
+                                    isChangedPending
+                                      ? `${layer.layer_key} · ${sub}: eff=${stats.effective_norm.toFixed(4)} → ${projectedNorm.toFixed(4)} (${effectiveFactor.toFixed(2)}×), L2=${stats.l2_norm.toFixed(4)}`
+                                      : `${layer.layer_key} · ${sub}: eff=${stats.effective_norm.toFixed(4)}, L2=${stats.l2_norm.toFixed(4)}, rms=${stats.rms.toFixed(4)}`
+                                  }
+                                  onClick={() => setSelectedCell({ layerKey: layer.layer_key, submodule: sub })}
+                                >
+                                  {stats.effective_norm.toFixed(2)}
+                                </button>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {selectedCell && cellTensors.length > 0 && (
+            <div className="wvi-drawer" aria-label={t("weights.drawerTitle")}>
+              <div className="d5-toolbar">
+                <h3>
+                  {t("weights.drawerTitle")}: <code>{selectedCell.layerKey}</code> · <code>{selectedCell.submodule}</code>
+                </h3>
+                <span className="d5-badge">{`${cellTensors.length}`}</span>
+              </div>
+              <div className="wvi-tensor-grid">
+                {cellTensors.map((tensor) => (
+                  <article key={tensor.name} className="wvi-tensor-card">
+                    <div className="wvi-tensor-head">
+                      <code className="wvi-tensor-name">{tensor.name}</code>
+                      <span className="d5-badge">{`${tensor.dtype} · [${tensor.shape.join("×")}]`}</span>
+                    </div>
+                    <div className="wvi-stats-line">
+                      <span>{`side=${tensor.lora_side}`}</span>
+                      <span>{`L2=${tensor.l2_norm.toFixed(4)}`}</span>
+                      <span>{`RMS=${tensor.rms.toFixed(4)}`}</span>
+                      <span>{`mean=${tensor.mean.toFixed(4)}`}</span>
+                      <span>{`std=${tensor.std.toFixed(4)}`}</span>
+                      <span>{`zero=${(tensor.zero_fraction * 100).toFixed(1)}%`}</span>
+                    </div>
+                    <div className="wvi-tensor-visuals">
+                      {tensor.tile.length > 0 && (
+                        <div>
+                          <div className="wvi-visual-label">{t("weights.tileLabel")}</div>
+                          <WeightTileSvg tile={tensor.tile} label={`${tensor.name} tile`} />
+                        </div>
+                      )}
+                      {tensor.histogram.length > 0 && (
+                        <div className="wvi-visual-grow">
+                          <div className="wvi-visual-label">{t("weights.histogramLabel")}</div>
+                          <HistogramSvg bins={tensor.histogram} label={`${tensor.name} histogram`} />
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="wvi-editor">
+            <div className="d5-toolbar">
+              <h3>{t("weights.editorTitle")}</h3>
+              {selectedRangeSummary && (
+                <span className="d5-badge">
+                  {t("weights.selectedRanges", { ranges: selectedRangeSummary })}
+                </span>
+              )}
+            </div>
+
+            <LayerPicker
+              all={allLayerKeys}
+              value={selectedLayers}
+              onChange={handleSelectedLayersChange}
+              layerScales={layerScales}
+              disabled={busy || loading || saving}
+            />
+
+            <div className="studio-form-grid">
+              <div className="studio-field">
+                <span>
+                  {t("weights.layerScaleSlider", { scale: activeLayerScale.toFixed(2) })}
+                </span>
+                <input
+                  type="range"
+                  min="-3.0"
+                  max="3.0"
+                  step="0.05"
+                  value={activeLayerScale}
+                  disabled={busy || loading || saving || selectedLayers.length === 0}
+                  onChange={(e) => applyScaleToSelectedLayers(Number(e.currentTarget.value))}
+                />
+                <div className="wvi-preset-row">
+                  {[
+                    { label: t("weights.presetAblate"), val: 0 },
+                    { label: "0.5×", val: 0.5 },
+                    { label: "1.0×", val: 1.0 },
+                    { label: "1.5×", val: 1.5 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      className="secondary-action"
+                      disabled={busy || loading || saving || selectedLayers.length === 0}
+                      onClick={() => applyScaleToSelectedLayers(preset.val)}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="studio-field">
+                <span>{t("weights.globalScaleSlider", { scale: globalScale })}</span>
+                <input
+                  type="range"
+                  min="-3.0"
+                  max="3.0"
+                  step="0.05"
+                  value={globalScale}
+                  disabled={busy || loading || saving}
+                  onChange={(e) => setGlobalScale(e.currentTarget.value)}
+                />
+              </label>
+
+              <label className="studio-field">
+                <span>{t("weights.outputNameLabel")}</span>
+                <input
+                  type="text"
+                  value={outputName}
+                  placeholder={t("weights.outputNamePlaceholder")}
+                  disabled={busy || loading || saving}
+                  onChange={(e) => setOutputName(e.currentTarget.value)}
+                />
+              </label>
+            </div>
+
+            {activeScaleEntries.length > 0 && (
+              <div className="wvi-overrides-row">
+                <span className="wvi-visual-label">{t("weights.activeOverrides")}</span>
+                <div className="eval-neuron-chips">
+                  {activeScaleEntries.map(([key, sc]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className="d5-badge wvi-chip-btn"
+                      disabled={busy || loading || saving}
+                      onClick={() =>
+                        setLayerScales((prev) => {
+                          const next = { ...prev };
+                          delete next[key];
+                          return next;
+                        })
+                      }
+                    >
+                      {`${key}: ${sc.toFixed(2)}× ×`}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="secondary-action"
+                    disabled={busy || loading || saving}
+                    onClick={() => setLayerScales({})}
+                  >
+                    {t("weights.clearOverrides")}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {inspection.submodules.length > 0 && (
+              <div className="wvi-submodules-block">
+                <span className="wvi-visual-label">{t("weights.zeroModulesLabel")}</span>
+                <div className="wvi-submodule-checks">
+                  {inspection.submodules.map((sub) => (
+                    <label key={sub} className="studio-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={zeroModules.includes(sub)}
+                        disabled={busy || loading || saving}
+                        onChange={() => toggleZeroModule(sub)}
+                      />
+                      <span>{sub}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="d5-actions">
+              {(activeScaleEntries.length > 0 || zeroModules.length > 0 || Math.abs(Number(globalScale) - 1) > 1e-6) && (
+                <button
+                  type="button"
+                  className="secondary-action"
+                  disabled={busy || loading || saving}
+                  onClick={handleResetEdits}
+                >
+                  {t("weights.resetEdits")}
+                </button>
+              )}
+              <button
+                type="button"
+                className="primary-action"
+                disabled={busy || loading || saving || !outputName.trim()}
+                onClick={() => void handleSaveEdit()}
+              >
+                {saving ? t("weights.saving") : t("weights.saveEditAction")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+type VectorInspectorProps = {
+  selectedVectorId: string;
+  onOverviewChanged: () => Promise<void> | void;
+  onVectorCreated: (vectorId: string) => void;
+  busy?: boolean;
+};
+
+export function VectorInspectorSection({
+  selectedVectorId,
+  onOverviewChanged,
+  onVectorCreated,
+  busy = false,
+}: VectorInspectorProps) {
+  const { t } = useI18n();
+  const [inspection, setInspection] = useState<VectorInspectionResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [lastEditDelta, setLastEditDelta] = useState<{
+    beforeNorm: number;
+    afterNorm: number;
+    topLabel: string;
+  } | null>(null);
+  const lastSavedVectorIdRef = useRef<string | null>(null);
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const [mutedNeurons, setMutedNeurons] = useState<number[]>([]);
+  const [newTraitName, setNewTraitName] = useState("");
+  const [scale, setScale] = useState("1.0");
+  const [clampAbs, setClampAbs] = useState("");
+  const [keepTopK, setKeepTopK] = useState("");
+  const [normalize, setNormalize] = useState(false);
+
+  useEffect(() => {
+    if (!selectedVectorId) {
+      setInspection(null);
+      setErrorMsg(null);
+      setStatusMsg(null);
+      setLastEditDelta(null);
+      return;
+    }
+    if (lastSavedVectorIdRef.current === selectedVectorId) {
+      lastSavedVectorIdRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setLastEditDelta(null);
+    void desktopIpc
+      .studioVectorInspect(selectedVectorId)
+      .then((res) => {
+        if (cancelled) return;
+        if (!res || typeof res.vector_id !== "string" || !Array.isArray(res.top_neurons)) {
+          setInspection(null);
+          return;
+        }
+        setInspection(res);
+        setMutedNeurons([]);
+        setNewTraitName(`${res.trait}_edited`);
+        setScale("1.0");
+        setClampAbs("");
+        setKeepTopK("");
+        setNormalize(false);
+      })
+      .catch((err) => {
+        if (!cancelled) setErrorMsg(formatInspectorError(err, tRef.current));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedVectorId]);
+
+  function toggleMuteNeuron(neuronIndex: number) {
+    setMutedNeurons((prev) =>
+      prev.includes(neuronIndex)
+        ? prev.filter((item) => item !== neuronIndex)
+        : [...prev, neuronIndex],
+    );
+  }
+
+  async function handleSaveVector() {
+    if (!inspection || !inspection.has_dense_vector || saving || loading || busy) return;
+    const parsedScale = Number(scale);
+    if (!Number.isFinite(parsedScale) || Math.abs(parsedScale) < 1e-9) {
+      setErrorMsg(t("vector.invalidScaleZero"));
+      return;
+    }
+    const trimmedTopK = keepTopK.trim();
+    if (trimmedTopK) {
+      const k = Number(trimmedTopK);
+      if (!Number.isInteger(k) || k < 1) {
+        setErrorMsg(t("vector.invalidKeepTopK"));
+        return;
+      }
+    }
+    const trimmedClamp = clampAbs.trim();
+    if (trimmedClamp) {
+      const c = Number(trimmedClamp);
+      if (!Number.isFinite(c) || c <= 0) {
+        setErrorMsg(t("vector.invalidClampAbs"));
+        return;
+      }
+    }
+    const beforeNorm = inspection.l2_norm;
+    setSaving(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await desktopIpc.studioVectorEdit({
+        vectorId: selectedVectorId,
+        ...(newTraitName.trim() ? { newTraitName: newTraitName.trim() } : {}),
+        scale,
+        ...(trimmedClamp ? { clampAbs: trimmedClamp } : {}),
+        ...(mutedNeurons.length > 0 ? { zeroNeuronIndices: JSON.stringify(mutedNeurons) } : {}),
+        ...(trimmedTopK ? { keepTopK: trimmedTopK } : {}),
+        normalize,
+      });
+      const top = res.inspection.top_neurons?.[0];
+      const topLabel = top
+        ? `#${top.neuron_index} (${top.weight >= 0 ? "+" : ""}${top.weight.toFixed(4)})`
+        : "—";
+      lastSavedVectorIdRef.current = res.vector.vector_id;
+      setInspection(res.inspection);
+      setMutedNeurons([]);
+      setScale("1.0");
+      setClampAbs("");
+      setKeepTopK("");
+      setNormalize(false);
+      setNewTraitName(`${res.vector.trait}_edited`);
+      setLastEditDelta({
+        beforeNorm,
+        afterNorm: res.inspection.l2_norm,
+        topLabel,
+      });
+      setStatusMsg(t("vector.editSaved", { id: res.vector.vector_id, trait: res.vector.trait }));
+      await onOverviewChanged();
+      onVectorCreated(res.vector.vector_id);
+    } catch (err) {
+      setErrorMsg(formatInspectorError(err, t));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const maxNeuronAbs = useMemo(() => {
+    if (!inspection?.top_neurons.length) return 1;
+    return Math.max(1e-9, ...inspection.top_neurons.map((n) => Math.abs(n.weight)));
+  }, [inspection]);
+
+  return (
+    <section className="d5-panel" aria-labelledby="vector-inspector-title">
+      <div className="d5-toolbar">
+        <div>
+          <h2 id="vector-inspector-title">{t("vector.title")}</h2>
+          <p className="d5-subcopy">{t("vector.subtitle")}</p>
+        </div>
+        {inspection && (
+          <span className="d5-badge">{`${inspection.status} · dim=${inspection.vector_dim}`}</span>
+        )}
+      </div>
+
+      {errorMsg && <div className="action-error" role="alert">{errorMsg}</div>}
+      {statusMsg && <div className="wvi-success" role="status">{statusMsg}</div>}
+      {lastEditDelta && (
+        <div className="wvi-delta-banner">
+          {t("vector.beforeAfterDelta", {
+            before: lastEditDelta.beforeNorm.toFixed(4),
+            after: lastEditDelta.afterNorm.toFixed(4),
+            top: lastEditDelta.topLabel,
+          })}
+        </div>
+      )}
+
+      {!selectedVectorId && <p className="d5-subcopy">{t("vector.selectHint")}</p>}
+      {selectedVectorId && loading && <p className="d5-subcopy">{t("vector.loading")}</p>}
+
+      {inspection && (
+        <div className="studio-stack">
+          <div className="wvi-kpi-row">
+            <div className="wvi-kpi-card">
+              <span>{t("vector.kpiDim")}</span>
+              <strong>{inspection.vector_dim}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("vector.kpiNorm")}</span>
+              <strong>{inspection.l2_norm.toFixed(4)}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("vector.kpiMean")}</span>
+              <strong>{inspection.mean.toFixed(4)}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("vector.kpiStd")}</span>
+              <strong>{inspection.std.toFixed(4)}</strong>
+            </div>
+            <div className="wvi-kpi-card">
+              <span>{t("vector.kpiRange")}</span>
+              <strong>{`${inspection.min_val.toFixed(3)} .. ${inspection.max_val.toFixed(3)}`}</strong>
+            </div>
+            {typeof inspection.raw_diff_norm === "number" && (
+              <div className="wvi-kpi-card">
+                <span>{t("vector.kpiRawDiffNorm")}</span>
+                <strong>{inspection.raw_diff_norm.toFixed(4)}</strong>
+              </div>
+            )}
+            {typeof inspection.mean_hidden_norm === "number" && (
+              <div className="wvi-kpi-card">
+                <span>{t("vector.kpiHiddenNorm")}</span>
+                <strong>{inspection.mean_hidden_norm.toFixed(4)}</strong>
+              </div>
+            )}
+          </div>
+
+          {!inspection.has_dense_vector && (
+            <div className="wvi-notice">{t("vector.pendingDenseNotice")}</div>
+          )}
+
+          {(inspection.magnitude_profile.length > 0 || inspection.histogram.length > 0) && (
+            <div className="wvi-charts-grid">
+              {inspection.magnitude_profile.length > 0 && (
+                <div>
+                  <div className="wvi-visual-label">{t("vector.waveformLabel")}</div>
+                  <MagnitudeWaveformSvg
+                    profile={inspection.magnitude_profile}
+                    label={t("vector.waveformLabel")}
+                  />
+                </div>
+              )}
+              {inspection.histogram.length > 0 && (
+                <div>
+                  <div className="wvi-visual-label">{t("vector.histogramLabel")}</div>
+                  <HistogramSvg bins={inspection.histogram} label={t("vector.histogramLabel")} />
+                </div>
+              )}
+            </div>
+          )}
+
+          {inspection.top_neurons.length > 0 && (
+            <div>
+              <div className="d5-toolbar">
+                <h3>{t("vector.topNeuronsTitle")}</h3>
+                <span className="d5-subcopy">{t("vector.topNeuronsHint")}</span>
+              </div>
+              <div className="wvi-neuron-list">
+                {inspection.top_neurons.map((neuron) => {
+                  const isMuted = mutedNeurons.includes(neuron.neuron_index);
+                  const pct = Math.max(4, Math.round((Math.abs(neuron.weight) / maxNeuronAbs) * 100));
+                  const signClass = neuron.weight >= 0 ? "pos" : "neg";
+                  return (
+                    <button
+                      key={neuron.neuron_index}
+                      type="button"
+                      aria-pressed={isMuted}
+                      disabled={busy || saving}
+                      className={`wvi-neuron-row${isMuted ? " muted" : ""}`}
+                      onClick={() => toggleMuteNeuron(neuron.neuron_index)}
+                    >
+                      <span className="wvi-neuron-idx">{`#${neuron.neuron_index}`}</span>
+                      <span className="wvi-neuron-track">
+                        <span
+                          className={`wvi-neuron-bar ${signClass}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </span>
+                      <span className="wvi-neuron-val">
+                        {neuron.weight >= 0 ? `+${neuron.weight.toFixed(4)}` : neuron.weight.toFixed(4)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="studio-form-grid">
+            <label className="studio-field">
+              <span>{t("vector.newTraitLabel")}</span>
+              <input
+                type="text"
+                value={newTraitName}
+                onChange={(e) => setNewTraitName(e.currentTarget.value)}
+                disabled={busy || saving || !inspection.has_dense_vector}
+              />
+            </label>
+            <label className="studio-field">
+              <span>{t("vector.scaleSlider", { scale })}</span>
+              <input
+                type="range"
+                min="-3.0"
+                max="3.0"
+                step="0.05"
+                value={scale}
+                onChange={(e) => setScale(e.currentTarget.value)}
+                disabled={busy || saving || !inspection.has_dense_vector}
+              />
+            </label>
+            <label className="studio-field">
+              <span>{t("vector.keepTopKLabel")}</span>
+              <input
+                type="number"
+                min="1"
+                value={keepTopK}
+                placeholder={t("vector.optionalPlaceholder")}
+                onChange={(e) => setKeepTopK(e.currentTarget.value)}
+                disabled={busy || saving || !inspection.has_dense_vector}
+              />
+            </label>
+            <label className="studio-field">
+              <span>{t("vector.clampAbsLabel")}</span>
+              <input
+                type="number"
+                step="0.05"
+                min="0.01"
+                value={clampAbs}
+                placeholder={t("vector.clampAbsPlaceholder")}
+                onChange={(e) => setClampAbs(e.currentTarget.value)}
+                disabled={busy || saving || !inspection.has_dense_vector}
+              />
+            </label>
+          </div>
+
+          <div className="d5-toolbar">
+            <label className="studio-checkbox">
+              <input
+                type="checkbox"
+                checked={normalize}
+                onChange={(e) => setNormalize(e.currentTarget.checked)}
+                disabled={busy || saving || !inspection.has_dense_vector}
+              />
+              <span>{t("vector.normalizeLabel")}</span>
+            </label>
+            {mutedNeurons.length > 0 && (
+              <div className="eval-neuron-chips">
+                <span className="d5-badge">
+                  {t("vector.mutedCount", { count: mutedNeurons.length })}
+                </span>
+                <button
+                  type="button"
+                  className="secondary-action"
+                  disabled={busy || saving}
+                  onClick={() => setMutedNeurons([])}
+                >
+                  {t("vector.clearMuted")}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="d5-actions">
+            <button
+              type="button"
+              className="primary-action"
+              disabled={busy || saving || !inspection.has_dense_vector}
+              onClick={() => void handleSaveVector()}
+            >
+              {saving ? t("vector.saving") : t("vector.saveEditAction")}
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

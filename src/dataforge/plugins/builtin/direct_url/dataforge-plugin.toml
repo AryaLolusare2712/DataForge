@@ -1,0 +1,17 @@
+[plugin]
+id = "dataforge-plugin-direct-url"
+name = "Direct URL Import"
+version = "1.0.0"
+plugin_api = 1
+description = "Acquires supported public text files from a URL."
+author = "DataForge"
+license = "UNLICENSED"
+entrypoint = "builtin.direct_url"
+capabilities = ["source.url.inspect", "source.url.direct-file", "extract.text"]
+permissions = ["network", "plugin_storage"]
+platforms = ["macos-arm64"]
+dataforge_compatibility = ">=0.1.0,<0.2.0"
+source = "builtin"
+revision = "builtin:1.0.0"
+dependencies = []
+health_check = "health"

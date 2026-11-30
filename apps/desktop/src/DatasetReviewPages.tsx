@@ -1,0 +1,436 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { FormEvent, MouseEvent } from "react";
+import { DesktopIpcError, desktopIpc } from "./desktopIpc";
+import type {
+  DatasetDetail,
+  DatasetListResult,
+  DatasetPage as DatasetPageResult,
+  DatasetSummary,
+  ReviewDetail,
+  ReviewSummary,
+} from "./desktopIpc";
+import { useI18n } from "./i18n";
+import type { TranslationKey } from "./i18n";
+
+const splitKeys = { train: "datasets.split.train", validation: "datasets.split.validation", test: "datasets.split.test" } as const;
+
+function safeError(error: unknown, t: (key: TranslationKey) => string): string {
+  return error instanceof DesktopIpcError
+    ? `${t("common.error.read")} (${error.diagnostic.code})`
+    : t("common.error.read");
+}
+
+export function HomeDataSummary({ ready }: { ready: boolean }) {
+  const { t } = useI18n();
+  const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
+  const [reviews, setReviews] = useState<ReviewSummary[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!ready) {
+      setDatasets([]);
+      setReviews([]);
+      return;
+    }
+    void Promise.all([desktopIpc.listDatasets("5"), desktopIpc.listReviews("OPEN", "5")])
+      .then(([datasetResult, reviewResult]) => {
+        if (!active) return;
+        setDatasets(datasetResult.datasets);
+        setReviews(reviewResult.items);
+        setError(null);
+      })
+      .catch((reason: unknown) => { if (active) setError(safeError(reason, t)); });
+    return () => { active = false; };
+  }, [ready, t]);
+
+  return (
+    <section className="recent-jobs" aria-label={t("home.dataAndReview")}>
+      <div className="section-title-row">
+        <div><div className="eyebrow">{t("home.dataWorkspace")}</div><h2>{t("home.dataAndReview")}</h2></div>
+        <a className="banner-link" href="#/datasets">{t("home.openDatasets")}</a>
+      </div>
+      {!ready ? <p className="muted-copy">{t("home.workspaceSummary")}</p>
+        : error ? <p className="data-error" role="alert">{error}</p>
+          : <div className="summary-grid">
+            <a className="summary-tile" href="#/datasets"><strong>{datasets.filter((item) => item.verificationState === "VALID").length}</strong><span>{t("home.validManifests")}</span></a>
+            <a className="summary-tile" href="#/review"><strong>{reviews.length}</strong><span>{t("home.openReviews")}</span></a>
+          </div>}
+    </section>
+  );
+}
+
+export function DatasetsPage({ ready }: { ready: boolean }) {
+  const { t } = useI18n();
+  const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [detail, setDetail] = useState<DatasetDetail | null>(null);
+  const [split, setSplit] = useState<DatasetPageResult["split"]>("train");
+  const splitName = t(splitKeys[split]);
+  const [page, setPage] = useState<DatasetPageResult | null>(null);
+  const [cursor, setCursor] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [nameQuery, setNameQuery] = useState("");
+  const [nameMatches, setNameMatches] = useState<DatasetListResult | null>(null);
+  const [nameCursor, setNameCursor] = useState("");
+  const [nameHistory, setNameHistory] = useState<string[]>([]);
+  const [nameSearching, setNameSearching] = useState(false);
+  const [nameSearchRevision, setNameSearchRevision] = useState(0);
+  const nameSearchSequence = useRef(0);
+  const lastNameQuery = useRef("");
+  const [renaming, setRenaming] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [savingName, setSavingName] = useState(false);
+
+  const refresh = useCallback(async () => {
+    if (!ready) return;
+    setLoading(true);
+    try {
+      const result = await desktopIpc.listDatasets("20");
+      setDatasets(result.datasets);
+      setError(null);
+    } catch (reason) { setError(safeError(reason, t)); }
+    finally { setLoading(false); }
+  }, [ready, t]);
+
+  useEffect(() => { void refresh(); }, [refresh]);
+
+  useEffect(() => {
+    const query = nameQuery.trim();
+    const requestId = ++nameSearchSequence.current;
+    let active = true;
+    if (!ready || !query) {
+      lastNameQuery.current = "";
+      setNameMatches(null);
+      setNameCursor("");
+      setNameHistory([]);
+      setNameSearching(false);
+      return () => { active = false; };
+    }
+    if (lastNameQuery.current !== query) {
+      lastNameQuery.current = query;
+      setNameMatches(null);
+      setNameHistory([]);
+      if (nameCursor) {
+        setNameCursor("");
+        return () => { active = false; };
+      }
+    }
+    setNameSearching(true);
+    const timer = window.setTimeout(() => {
+      void desktopIpc.searchDatasetNames(query, "20", nameCursor)
+        .then((page) => {
+          if (active && requestId === nameSearchSequence.current) {
+            setNameMatches(page);
+            setError(null);
+          }
+        })
+        .catch((reason: unknown) => {
+          if (active && requestId === nameSearchSequence.current) setError(safeError(reason, t));
+        })
+        .finally(() => {
+          if (active && requestId === nameSearchSequence.current) setNameSearching(false);
+        });
+    }, 220);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [ready, nameQuery, nameCursor, nameSearchRevision, t]);
+
+  useEffect(() => {
+    let active = true;
+    if (!ready || !selected) { setDetail(null); setPage(null); return; }
+    setDetail(null);
+    setPage(null);
+    setError(null);
+    setLoading(true);
+    void Promise.all([
+      desktopIpc.getDataset(selected),
+      desktopIpc.datasetPage(selected, split, cursor),
+    ]).then(([manifest, rows]) => {
+      if (!active) return;
+      setDetail(manifest);
+      setPage(rows);
+      setError(null);
+    }).catch((reason: unknown) => { if (active) setError(safeError(reason, t)); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [ready, selected, split, cursor, t]);
+
+  const visibleDatasets = nameQuery.trim() ? nameMatches?.datasets ?? [] : datasets;
+  const selectedName = datasets.find((item) => item.manifestArtifactId === selected)?.displayName
+    ?? detail?.displayName
+    ?? t("datasets.dataset");
+
+  const saveName = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!detail) return;
+    setSavingName(true);
+    setError(null);
+    try {
+      const renamed = await desktopIpc.renameDataset(detail.manifestArtifactId, draftName);
+      setDetail(renamed);
+      setDatasets((current) => current.map((item) => item.manifestArtifactId === renamed.manifestArtifactId
+        ? { ...item, displayName: renamed.displayName }
+        : item));
+      setNameSearchRevision((revision) => revision + 1);
+      setRenaming(false);
+    } catch (reason) {
+      setError(safeError(reason, t));
+    } finally {
+      setSavingName(false);
+    }
+  };
+
+  if (!ready) return <Empty message={t("datasets.chooseWorkspace")} />;
+  return (
+    <section className="data-page" aria-label={t("datasets.aria")} aria-busy={loading || nameSearching}>
+      <p className="visually-hidden" role="status" aria-live="polite">{loading || nameSearching ? t("datasets.loading") : ""}</p>
+      <div className="data-toolbar">
+        <p>{t("datasets.onlyVerified")}</p>
+        <button className="secondary-action" onClick={() => void refresh()} disabled={loading}>{t("datasets.refresh")}</button>
+      </div>
+      {error && <p className="data-error" role="alert">{error}</p>}
+      <label htmlFor="dataset-name-search">{t("datasets.searchNames")}</label>
+      <input id="dataset-name-search" value={nameQuery} maxLength={120} onChange={(event) => setNameQuery(event.target.value)} />
+      <div className="data-layout">
+        <div className="data-list" aria-label={t("datasets.aria")}>
+          {!nameQuery.trim() && datasets.length === 0 ? <Empty message={t("datasets.noManifest")} /> : nameQuery.trim() && !nameSearching && nameMatches && visibleDatasets.length === 0 ? <Empty message={t("datasets.noNameMatch")} /> : visibleDatasets.map((item) => (
+            <button key={item.manifestArtifactId} className={`data-list-item${selected === item.manifestArtifactId ? " selected" : ""}`} onClick={() => { setSelected(item.manifestArtifactId); setCursor(""); }}>
+              <strong title={item.displayName ?? undefined}>{item.displayName ?? t("datasets.dataset")}</strong>
+              <span>{verificationStateLabel(item.verificationState, t)}</span>
+              <small>{item.counts ? t("datasets.acceptedRecords", { count: item.counts.accepted ?? 0 }) : t("datasets.noRecordCount")}</small>
+            </button>
+          ))}
+          {nameQuery.trim() && nameMatches && <div className="page-controls">
+            <button className="secondary-action" disabled={!nameHistory.length || nameSearching} onClick={() => {
+              const previous = nameHistory[nameHistory.length - 1];
+              if (previous === undefined) return;
+              setNameHistory((items) => items.slice(0, -1));
+              setNameCursor(previous);
+            }}>{t("datasets.previous")}</button>
+            <button className="secondary-action" disabled={!nameMatches.nextCursor || nameSearching} onClick={() => {
+              if (!nameMatches.nextCursor) return;
+              setNameHistory((items) => [...items, nameCursor]);
+              setNameCursor(nameMatches.nextCursor);
+            }}>{t("datasets.next")}</button>
+          </div>}
+        </div>
+        <div className="data-detail">
+          {!detail || !page ? <Empty message={t("datasets.selectForDetails")} /> : <>
+          <div className="data-detail-heading"><div><span className="eyebrow">{t("datasets.verifiedSilver")}</span><h2>{selectedName}</h2><p>{t("datasets.recordCount", { count: detail.counts?.accepted ?? 0 })}</p>{!renaming ? <div className="dataset-heading-actions"><button type="button" className="secondary-action" onClick={() => { setDraftName(selectedName); setRenaming(true); }}>{t("datasets.rename")}</button><a className="primary-action" href={`#/studio?dataset=${encodeURIComponent(detail.manifestArtifactId)}`}>{t("datasets.finetuneThis")}</a></div> : <form onSubmit={(event) => void saveName(event)}><label htmlFor="dataset-rename">{t("datasets.renameLabel")}</label><input id="dataset-rename" value={draftName} maxLength={120} onChange={(event) => setDraftName(event.target.value)} autoFocus /><button type="submit" className="primary-action" disabled={savingName}>{savingName ? t("datasets.savingName") : t("datasets.saveName")}</button><button type="button" className="secondary-action" disabled={savingName} onClick={() => setRenaming(false)}>{t("datasets.cancelRename")}</button></form>}</div><details className="provenance-panel"><summary>{t("datasets.technicalDetails")}</summary><dl><dt>{t("datasets.datasetId")}</dt><dd><code>{detail.datasetId ?? t("datasets.notAvailable")}</code></dd><dt>{t("datasets.manifestId")}</dt><dd><code>{detail.manifestArtifactId}</code></dd><dt>{t("datasets.schema")}</dt><dd><code>{detail.manifestSchema}</code></dd><dt>{t("datasets.contentHash")}</dt><dd><code>{detail.manifestContentHash}</code></dd></dl></details></div>
+            <div className="split-tabs" role="group" aria-label={t("datasets.split")}>
+              {(["train", "validation", "test"] as const).map((name) => <button key={name} className={split === name ? "selected" : ""} onClick={() => { setSplit(name); setCursor(""); }}>{t(splitKeys[name])} <span>{detail.splitCounts?.[name] ?? 0}</span></button>)}
+            </div>
+            <div className="record-table-scroll" role="region" aria-label={t("datasets.records", { name: splitName })} tabIndex={0}>
+              <table className="record-table" aria-label={t("datasets.records", { name: splitName })}>
+                <thead><tr><th scope="col">{t("datasets.sourceText")}</th><th scope="col">{t("datasets.output")}</th><th scope="col">{t("datasets.qualityStatus")}</th></tr></thead>
+                <tbody>{page.rows.map((row) => <tr key={row.recordId}>
+                  <td title={row.inputPreview ?? ""}>{row.inputPreview || "—"}</td><td title={row.outputPreview ?? ""}>{row.outputPreview || "—"}</td><td><span>{qaStatusLabel(row.qaStatus, t)}</span><details className="row-source-details"><summary>{t("datasets.sourceReference")}</summary><code>{row.sourceRecordId ?? row.sourceGroupId ?? "source"}</code></details></td>
+                </tr>)}{page.rows.length === 0 && <tr><td colSpan={3}>{t("datasets.noRecordInSplit", { name: splitName })}</td></tr>}</tbody>
+              </table>
+            </div>
+            <div className="page-controls"><span>{page.totalCount === 0 ? 0 : page.startOrdinal + 1}–{page.startOrdinal + page.rows.length} / {page.totalCount}</span><button className="secondary-action" disabled={!page.previousCursor || loading} onClick={() => setCursor(page.previousCursor)}>{t("datasets.previous")}</button><button className="secondary-action" disabled={!page.nextCursor || loading} onClick={() => setCursor(page.nextCursor)}>{t("datasets.next")}</button></div>
+            <details className="provenance-panel"><summary>{t("datasets.provenance")}</summary>{detail.provenance.map((item) => <div key={`${item.role}:${item.artifactId}`}><span>{item.role}</span><code>{item.artifactId}</code></div>)}</details>
+          </>}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export function ReviewPage({ ready }: { ready: boolean }) {
+  const { t, language } = useI18n();
+  const [items, setItems] = useState<ReviewSummary[]>([]);
+  const [filter, setFilter] = useState("OPEN");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ReviewDetail | null>(null);
+  const [pending, setPending] = useState<"ACCEPT" | "REJECT" | "EDIT" | null>(null);
+  const [editInput, setEditInput] = useState("");
+  const [reasonCode, setReasonCode] = useState("NOT_USABLE");
+  const [watchReplacement, setWatchReplacement] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const confirmRef = useRef<HTMLDivElement>(null);
+  const focusReturnRef = useRef<HTMLElement | null>(null);
+  const detailHeadingRef = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    if (pending) {
+      const target = pending === "EDIT"
+        ? document.getElementById("review-edit-input")
+        : pending === "REJECT"
+          ? document.getElementById("review-reason")
+          : confirmRef.current?.querySelector<HTMLElement>("button:not(:disabled)");
+      target?.focus();
+      return;
+    }
+    if (focusReturnRef.current?.isConnected) focusReturnRef.current.focus();
+    else if (focusReturnRef.current) detailHeadingRef.current?.focus();
+    focusReturnRef.current = null;
+  }, [pending]);
+
+  useEffect(() => {
+    if (!pending || loading) return;
+    const cancelOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setPending(null);
+      }
+    };
+    document.addEventListener("keydown", cancelOnEscape);
+    return () => document.removeEventListener("keydown", cancelOnEscape);
+  }, [pending, loading]);
+
+  const refresh = useCallback(async () => {
+    if (!ready) return;
+    setLoading(true);
+    try {
+      const result = await desktopIpc.listReviews(filter, "20");
+      setItems(result.items);
+      setSelected((current) => current && result.items.some((item) => item.reviewId === current) ? current : result.items[0]?.reviewId ?? null);
+      setError(null);
+    } catch (reason) { setError(safeError(reason, t)); }
+    finally { setLoading(false); }
+  }, [ready, filter, t]);
+
+  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    let active = true;
+    if (!ready || !selected) { setDetail(null); return; }
+    setDetail(null);
+    setError(null);
+    void desktopIpc.getReview(selected).then((result) => {
+      if (!active) return;
+      setDetail(result);
+      setEditInput(result.candidate.editableInput ?? "");
+      setError(null);
+    }).catch((reason: unknown) => { if (active) setError(safeError(reason, t)); });
+    return () => { active = false; };
+  }, [ready, selected, t]);
+
+  useEffect(() => {
+    if (!ready || !selected || !watchReplacement) return;
+    let active = true;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const result = await desktopIpc.getReview(selected);
+        if (!active) return;
+        setDetail(result);
+        if (result.replacement?.reqa) {
+          setWatchReplacement(false);
+          return;
+        }
+        timer = window.setTimeout(poll, 1500);
+      } catch (reason) {
+        if (active) {
+          setError(safeError(reason, t));
+          setWatchReplacement(false);
+        }
+      }
+    };
+    timer = window.setTimeout(poll, 750);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [ready, selected, watchReplacement, t]);
+
+  async function commitAction() {
+    if (!detail || !pending) return;
+    setLoading(true);
+    try {
+      const updated = pending === "ACCEPT"
+        ? await desktopIpc.acceptReview(detail.reviewId, detail.version)
+        : pending === "REJECT"
+          ? await desktopIpc.rejectReview(detail.reviewId, detail.version, reasonCode)
+          : await desktopIpc.editReview(detail.reviewId, detail.version, editInput);
+      setPending(null);
+      const list = await desktopIpc.listReviews(filter, "20");
+      setItems(list.items);
+      setDetail(updated);
+      setWatchReplacement(Boolean(updated.replacementJobId));
+      setError(null);
+    } catch (reason) {
+      if (reason instanceof DesktopIpcError && reason.diagnostic.code === "DF436") {
+        setPending(null);
+        try {
+          const latest = await desktopIpc.getReview(detail.reviewId);
+          setDetail(latest);
+          const queue = await desktopIpc.listReviews(filter, "20");
+          setItems(queue.items);
+          setError(t("review.changedElsewhere"));
+        } catch (refreshError) {
+          setError(safeError(refreshError, t));
+        }
+      } else {
+        setError(safeError(reason, t));
+      }
+    }
+    finally { setLoading(false); }
+  }
+
+  function requestAction(action: "ACCEPT" | "REJECT" | "EDIT", event: MouseEvent<HTMLButtonElement>) {
+    focusReturnRef.current = event.currentTarget;
+    setPending(action);
+  }
+
+  if (!ready) return <Empty message={t("review.openWorkspace")} />;
+  return (
+    <section className="data-page" aria-label={t("review.workspace")} aria-busy={loading}>
+      <p className="visually-hidden" role="status" aria-live="polite">{loading ? t("review.updating") : ""}</p>
+      <div className="data-toolbar">
+        <p>{t("review.readBeforeDecision")}</p>
+        <div className="welcome-actions-row">
+          <a className="secondary-action" href="#/studio">{t("review.openModelStudio")}</a>
+          <button className="secondary-action" onClick={() => void refresh()} disabled={loading}>{t("datasets.refresh")}</button>
+        </div>
+      </div>
+      {error && <p className="data-error" role="alert">{error} · {t("review.refreshBeforeRetry")}</p>}
+      <div className="review-filters" role="group" aria-label={t("review.status")}>
+        {(["OPEN", "CLAIMED", "DECIDED", "CANCELLED", "INVALID"] as const).map((state) => <button key={state} className={filter === state ? "selected" : ""} aria-pressed={filter === state} onClick={() => { setFilter(state); setPending(null); setWatchReplacement(false); }}>{reviewStateLabel(state, t)}</button>)}
+      </div>
+      <div className="data-layout review-layout">
+        <div className="data-list" aria-label={t("review.items")}>{items.length === 0 ? <Empty message={t("review.noItems")} /> : items.map((item) => <button key={item.reviewId} className={`data-list-item${selected === item.reviewId ? " selected" : ""}`} aria-pressed={selected === item.reviewId} onClick={() => { setSelected(item.reviewId); setPending(null); setWatchReplacement(false); }}><strong>{qaStatusLabel(item.qaStatus, t)} · {t(item.mode === "source_only" ? "review.sourceAndOutput" : "review.expectedOutput")}</strong><span>{item.sourcePreview ?? t("common.emptyValue")}</span><small>{new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US").format(new Date(item.updatedAt))}</small></button>)}</div>
+        <div className="data-detail">{!detail ? <Empty message={t("review.chooseToView")} /> : <>
+          <div className="data-detail-heading"><div><span className="eyebrow">{qaStatusLabel(detail.qa.status, t)} · {reviewStateLabel(detail.state, t)}</span><h2 ref={detailHeadingRef} tabIndex={-1}>{t("review.item")}</h2></div></div>
+          <div className="review-content"><h3>{t("review.data")}</h3><label>{t("review.source")}<pre>{detail.candidate.inputPreview ?? t("common.emptyValue")}</pre></label>{detail.candidate.targetIsNull ? <p className="null-target">{t("review.noExpectedOutput")}</p> : <label>{t("review.expectedOutput")}<pre>{detail.candidate.targetPreview ?? t("common.emptyValue")}</pre></label>}<h3>{t("review.qualityChecks")}</h3><p>{qaStatusExplanation(detail.qa.status, t)}</p><details className="review-findings"><summary>{detail.qa.findings.length ? t("review.findingDetails", { count: detail.qa.findings.length }) : t("review.noFindingDetails")}</summary>{detail.qa.findings.length ? <ul>{detail.qa.findings.map((finding, index) => <li key={`${finding.validatorId}:${finding.detailCode}:${index}`}>{finding.severity} · {finding.validatorId} · {finding.detailCode}</li>)}</ul> : <p>{t("review.noFindings")}</p>}</details></div>
+          {detail.decision && <p className="canonical-decision">{t("review.decisionRecorded", { decision: decisionLabel(detail.decision.action, t), date: new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US").format(new Date(detail.decision.acceptedAt)) })}</p>}
+          {detail.replacement && <div className="replacement-panel"><h3>{t("review.replacement")}</h3><p>{detail.replacement.inputPreview}</p><p>{t("review.qualityCheck", { status: qaStatusLabel(detail.replacement.reqa?.status ?? "PENDING", t) })}</p><button className="secondary-action" onClick={() => void desktopIpc.getReview(detail.reviewId).then(setDetail).catch((reason) => setError(safeError(reason, t)))}>{t("review.refreshReplacement")}</button></div>}
+          {detail.state === "OPEN" || detail.state === "CLAIMED" ? <div className="review-actions"><h3>{t("review.chooseAction")}</h3><div className="action-buttons"><button className="primary-action" disabled={loading} onClick={(event) => requestAction("ACCEPT", event)}>{t("review.accept")}</button><button className="secondary-action danger-button" disabled={loading} onClick={(event) => requestAction("REJECT", event)}>{t("review.reject")}</button><button className="secondary-action" disabled={loading || !detail.candidate.editAvailable} onClick={(event) => requestAction("EDIT", event)}>{t("review.edit")}</button></div>
+            {pending === "REJECT" && <label>{t("review.reasonCode")}<input id="review-reason" value={reasonCode} maxLength={128} onChange={(event) => setReasonCode(event.target.value)} /></label>}
+            {pending === "EDIT" && <label>{t("review.editedSource")}<textarea id="review-edit-input" value={editInput} maxLength={65536} onChange={(event) => setEditInput(event.target.value)} /></label>}
+            {pending && <div className="confirm-panel" ref={confirmRef} role="group" aria-labelledby="review-confirm-title" aria-describedby="review-confirm-copy"><strong id="review-confirm-title">{pending === "ACCEPT" ? t("review.confirmAccept") : pending === "REJECT" ? t("review.confirmReject") : t("review.confirmEdit")}</strong><p id="review-confirm-copy">{pending === "ACCEPT" ? t("review.acceptExplain") : pending === "REJECT" ? t("review.rejectExplain") : t("review.editExplain")}</p><button className="primary-action" disabled={loading || (pending === "REJECT" && !reasonCode.trim()) || (pending === "EDIT" && !editInput.trim())} onClick={() => void commitAction()}>{loading ? t("review.saving") : t("review.confirm")}</button><button className="secondary-action" disabled={loading} onClick={() => setPending(null)}>{t("review.cancel")}</button></div>}
+          </div> : <p className="canonical-decision">{t("review.terminal")}</p>}
+          <details className="provenance-panel"><summary>{t("review.audit", { count: detail.events.length })}</summary><dl><dt>{t("review.version")}</dt><dd>{detail.version}</dd><dt>{t("review.candidateArtifact")}</dt><dd><code>{detail.provenance.candidateArtifactId}</code></dd></dl>{detail.events.map((event) => <div key={`${event.eventSeq}:${event.eventType}`}><span>#{event.eventSeq} {event.eventType}</span><small>{event.stateAfter} · v{event.itemVersion}</small></div>)}</details>
+        </>}</div>
+      </div>
+    </section>
+  );
+}
+
+function Empty({ message }: { message: string }) {
+  return <div className="empty-inline">{message}</div>;
+}
+
+function qaStatusLabel(status: string, t: (key: TranslationKey) => string): string {
+  const key = ({ ACCEPT: "review.qa.accept", SUSPICIOUS: "review.qa.suspicious", REJECT: "review.qa.reject", PENDING: "review.qa.pending" } as Record<string, TranslationKey>)[status] ?? "review.qa.unknown";
+  return t(key);
+}
+
+function verificationStateLabel(state: string, t: (key: TranslationKey) => string): string {
+  const key = ({ VALID: "verify.verified", INVALID: "verify.needsAttention", UNVERIFIED: "verify.notVerified" } as Record<string, TranslationKey>)[state] ?? "verify.unavailable";
+  return t(key);
+}
+
+function qaStatusExplanation(status: string, t: (key: TranslationKey) => string): string {
+  const key = ({ ACCEPT: "review.qa.acceptExplain", SUSPICIOUS: "review.qa.suspiciousExplain", REJECT: "review.qa.rejectExplain", PENDING: "review.qa.pendingExplain" } as Record<string, TranslationKey>)[status] ?? "review.qa.unknownExplain";
+  return t(key);
+}
+
+function reviewStateLabel(state: string, t: (key: TranslationKey) => string): string {
+  const key = ({ OPEN: "review.state.open", CLAIMED: "review.state.claimed", DECIDED: "review.state.decided", CANCELLED: "review.state.cancelled", INVALID: "review.state.invalid" } as Record<string, TranslationKey>)[state] ?? "review.state.unknown";
+  return t(key);
+}
+
+function decisionLabel(action: string, t: (key: TranslationKey) => string): string {
+  const key = ({ ACCEPT: "review.decision.accepted", EDIT: "review.decision.edited", REJECT: "review.decision.rejected" } as Record<string, TranslationKey>)[action] ?? "review.decision.recorded";
+  return t(key);
+}

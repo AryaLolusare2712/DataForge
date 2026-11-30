@@ -1,0 +1,1536 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import select
+import stat
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from dataforge.desktop.protocol import DesktopRequest
+
+DATAFORGE_VERSION = "0.1.0"
+_MAX_PATH_CHARS = 4096
+_TEXT_SUFFIXES = frozenset({".txt", ".md"})
+_SUBTITLE_SUFFIXES = frozenset({".srt", ".vtt", ".ass", ".ssa"})
+_DOCUMENT_SUFFIXES = frozenset({".pdf", ".docx", ".pptx"})
+_MEDIA_SUFFIXES = frozenset(
+    {".wav", ".mp3", ".m4a", ".flac", ".mp4", ".mov", ".mkv", ".webm"}
+)
+_SUPPORTED_SUFFIXES = _TEXT_SUFFIXES | _SUBTITLE_SUFFIXES | _DOCUMENT_SUFFIXES | _MEDIA_SUFFIXES
+_M8_TABLES = frozenset(
+    {"worker_jobs", "worker_tasks", "worker_task_attempts", "worker_task_events"}
+)
+_LOGGER = logging.getLogger(__name__)
+
+
+def _plugin_view(info) -> dict[str, object]:
+    manifest = info.manifest
+    return {
+        "id": manifest.plugin_id,
+        "name": manifest.name,
+        "version": manifest.version,
+        "source": manifest.source,
+        "revision": info.revision,
+        "repository_url": info.repository_url,
+        "runtime_type": manifest.runtime_type,
+        "trust_class": info.trust_class,
+        "trusted_revision": info.trusted_revision,
+        "state": info.state,
+        "enabled": info.enabled,
+        "health": info.health,
+        "capabilities": list(manifest.capabilities),
+        "permissions": list(manifest.permissions),
+        "permission_semantics": (
+            "DECLARED_NOT_OS_ENFORCED"
+            if info.trust_class != "DATAFORGE_VERIFIED"
+            else "DATAFORGE_HOST_MEDIATED"
+        ),
+        "execution_boundary": "OUT_OF_PROCESS_NOT_OS_SANDBOXED",
+        "manifest_sha256": info.manifest_sha256,
+        "tree_sha256": info.tree_sha256,
+        "dependency_lock_sha256": info.dependency_lock_sha256,
+        "installed_at": info.installed_at,
+    }
+
+
+def _url_capability(url_class: str) -> str:
+    from dataforge.plugins.models import PluginError
+
+    capability = {
+        "DIRECT_FILE": "source.url.direct-file",
+        "WEB_PAGE": "source.url.web",
+    }.get(url_class)
+    if capability is None:
+        raise PluginError("url_unsupported")
+    return capability
+
+
+def _checked_url_inspection(host, manifest, canonical_url: str, url_class: str) -> dict[str, Any]:
+    from dataforge.plugins.models import PluginError
+    from dataforge.plugins.url import canonicalize_url
+
+    result = host.invoke(
+        manifest.plugin_id,
+        "inspect_source",
+        {"url": canonical_url, "url_class": url_class},
+    )
+    if (
+        not isinstance(result, dict)
+        or result.get("url_class") != url_class
+        or result.get("selected_plugin") != manifest.plugin_id
+        or not isinstance(result.get("final_url"), str)
+        or canonicalize_url(result["final_url"]) != result["final_url"]
+        or isinstance(result.get("status"), bool)
+        or result.get("status") != 200
+        or result.get("logical_suffix") not in {".txt", ".md"}
+        or result.get("content_type") not in {
+            "text/plain", "text/markdown", "text/x-markdown", "text/html", "application/octet-stream"
+        }
+        or not isinstance(result.get("content_length"), str)
+    ):
+        raise PluginError("protocol_invalid")
+    raw_length = result["content_length"]
+    if raw_length and (not raw_length.isascii() or not raw_length.isdecimal()):
+        raise PluginError("operation_failed")
+    return result
+
+
+class DesktopAdapter:
+    """Typed D3 facade over the accepted local ingestion and M8 services."""
+
+    def __init__(self, *, start_workers: bool = True) -> None:
+        self._start_workers_enabled = start_workers
+        self._worker_lock = threading.Lock()
+        self._workers: dict[str, threading.Thread] = {}
+        self._worker_processes: dict[str, subprocess.Popen[bytes]] = {}
+        self._plugin_registry = None
+        self._plugin_host = None
+        self._plugin_install_lock = threading.Lock()
+        self._plugin_install_state_lock = threading.Lock()
+        self._plugin_install_operations: dict[str, dict[str, object]] = {}
+        self._last_plugin_invocation_failure: dict[str, str] | None = None
+
+    def close(self) -> None:
+        with self._worker_lock:
+            processes = tuple(self._worker_processes.values())
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+        for process in processes:
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+    def dispatch(self, request: DesktopRequest) -> dict[str, Any]:
+        if request.method == "health.ping":
+            return {"state": "healthy", "dataforge_version": DATAFORGE_VERSION}
+        if request.method == "workspace.check":
+            value = request.payload["workspace"]
+            if value is None:
+                return {"state": "not_selected"}
+            return self._workspace_check(self._path(value))
+        if request.method == "workspace.init":
+            return self._workspace_init(self._path(request.payload["workspace"]))
+        if request.method == "source.ingest_file":
+            return self._ingest_file(
+                self._path(request.payload["workspace"]),
+                self._path(request.payload["source"]),
+            )
+        if request.method == "source.url.inspect":
+            return self._inspect_url(
+                self._path(request.payload["workspace"]), request.payload["url"]
+            )
+        if request.method == "source.url.ingest":
+            return self._ingest_url(
+                self._path(request.payload["workspace"]), request.payload["url"]
+            )
+        if request.method == "profile.list":
+            return {"profiles": self._profile_capabilities(request.payload["suffix"])}
+        if request.method == "capability.path.set":
+            from dataforge.desktop.capabilities import CapabilityRegistry
+            from dataforge.desktop.errors import ProtocolFault
+
+            try:
+                CapabilityRegistry().set_path(str(request.payload["key"]), str(request.payload["path"]))
+            except (OSError, ValueError):
+                raise ProtocolFault("DF910") from None
+            return {"capabilities": CapabilityRegistry().snapshot()}
+        if request.method.startswith("plugin."):
+            return self._plugin_request(request.method, request.payload)
+        if request.method.startswith("studio."):
+            return self._studio_request(request.method, request.payload)
+        if request.method == "job.submit":
+            return self._submit_job(
+                self._path(request.payload["workspace"]),
+                request.payload["materialization_id"],
+                request.payload["profile"],
+            )
+        if request.method == "job.list_recent":
+            return {"jobs": self._recent_jobs(self._path(request.payload["workspace"]))}
+        if request.method == "job.status":
+            return self._job_status(
+                self._path(request.payload["workspace"]), request.payload["job_id"]
+            )
+        if request.method == "job.cancel":
+            return self._cancel_job(
+                self._path(request.payload["workspace"]), request.payload["job_id"]
+            )
+        if request.method == "job.resume":
+            return self._resume_job(
+                self._path(request.payload["workspace"]), request.payload["job_id"]
+            )
+        if request.method == "job.retry":
+            return self._retry_job(
+                self._path(request.payload["workspace"]), request.payload["job_id"]
+            )
+        if request.method.startswith("dataset.") or request.method.startswith("review."):
+            workspace = self._path(request.payload["workspace"])
+            self._require_workspace(workspace)
+            from dataforge.desktop.data_pages import (
+                DatasetReviewService,
+                DesktopDataError,
+            )
+            from dataforge.desktop.errors import ProtocolFault
+
+            state_path, artifact_path = self._workspace_paths(workspace)
+            service = DatasetReviewService(
+                state_path,
+                artifact_path,
+                start_worker=lambda job_id: self._start_worker(workspace, job_id),
+            )
+            try:
+                if request.method == "dataset.list":
+                    return service.dataset_list(limit=request.payload["limit"], cursor=request.payload["cursor"])
+                if request.method == "dataset.search_names":
+                    return service.dataset_search_names(
+                        query=request.payload["query"],
+                        limit=request.payload["limit"],
+                        cursor=request.payload["cursor"],
+                    )
+                if request.method == "dataset.get":
+                    return service.dataset_get(manifest_artifact_id=request.payload["manifest_artifact_id"])
+                if request.method == "dataset.rename":
+                    return service.dataset_rename(
+                        manifest_artifact_id=request.payload["manifest_artifact_id"],
+                        display_name=request.payload["display_name"],
+                    )
+                if request.method == "dataset.page":
+                    return service.dataset_page(
+                        manifest_artifact_id=request.payload["manifest_artifact_id"],
+                        split=request.payload["split"],
+                        limit=request.payload["limit"],
+                        cursor=request.payload["cursor"],
+                    )
+                if request.method == "review.list":
+                    return service.review_list(
+                        state_filter=request.payload["state"],
+                        limit=request.payload["limit"],
+                        cursor=request.payload["cursor"],
+                    )
+                if request.method == "review.get":
+                    return service.review_get(review_id=request.payload["review_id"])
+                if request.method == "review.accept":
+                    return service.review_action(
+                        review_id=request.payload["review_id"],
+                        expected_version=request.payload["expected_version"],
+                        action="ACCEPT",
+                    )
+                if request.method == "review.reject":
+                    return service.review_action(
+                        review_id=request.payload["review_id"],
+                        expected_version=request.payload["expected_version"],
+                        action="REJECT",
+                        reason_code=request.payload["reason_code"],
+                    )
+                if request.method == "review.edit":
+                    return service.review_action(
+                        review_id=request.payload["review_id"],
+                        expected_version=request.payload["expected_version"],
+                        action="EDIT",
+                        input_value=request.payload["input"],
+                    )
+            except DesktopDataError as exc:
+                raise ProtocolFault(exc.code) from None
+            raise ProtocolFault("DF619")
+        if request.method.startswith(("search.", "export.", "diagnostics.")):
+            from dataforge.desktop.errors import ProtocolFault
+            from dataforge.desktop.operations import DesktopOperationsService
+
+            workspace = self._path(request.payload["workspace"])
+            self._require_workspace(workspace)
+            service = DesktopOperationsService(workspace)
+            if request.method == "search.query":
+                return service.search(
+                    artifact_id=request.payload["manifest_artifact_id"],
+                    content_hash=request.payload["manifest_content_hash"],
+                    query=request.payload["query"],
+                    limit=request.payload["limit"],
+                    cursor=request.payload["cursor"],
+                )
+            if request.method == "export.prepare":
+                return service.prepare_export(
+                    artifact_id=request.payload["manifest_artifact_id"],
+                    content_hash=request.payload["manifest_content_hash"],
+                )
+            if request.method == "export.run":
+                return service.run_export(
+                    artifact_id=request.payload["manifest_artifact_id"],
+                    content_hash=request.payload["manifest_content_hash"],
+                    destination_root=self._path(request.payload["destination_root"]),
+                )
+            if request.method == "diagnostics.status":
+                return service.diagnostic_status()
+            if request.method == "diagnostics.doctor":
+                return service.diagnostic_doctor()
+            if request.method == "diagnostics.verify":
+                return service.diagnostic_verify(
+                    kind=request.payload["kind"], identifier=request.payload["identifier"]
+                )
+            if request.method == "diagnostics.fix_safe":
+                return service.diagnostic_fix_safe(
+                    confirmation=request.payload["confirmation"],
+                    expected_count=request.payload["expected_count"],
+                )
+            raise ProtocolFault("DF619")
+        if request.method == "shutdown":
+            return {"state": "stopping"}
+
+        from dataforge.desktop.errors import ProtocolFault
+
+        raise ProtocolFault("DF619")
+
+    @staticmethod
+    def _path(value: object) -> Path:
+        from dataforge.desktop.errors import ProtocolFault
+
+        if (
+            not isinstance(value, str)
+            or not value
+            or len(value) > _MAX_PATH_CHARS
+            or "\x00" in value
+        ):
+            raise ProtocolFault("DF618")
+        path = Path(value)
+        if not path.is_absolute() or ".." in path.parts:
+            raise ProtocolFault("DF618")
+        return path
+
+    @staticmethod
+    def _workspace_paths(workspace: Path) -> tuple[Path, Path]:
+        return workspace / "state" / "dataforge.sqlite", workspace / "artifacts"
+
+    def _workspace_check(self, workspace: Path) -> dict[str, Any]:
+        from dataforge.diagnostics.artifacts import ArtifactVerifier
+        from dataforge.diagnostics.engine import DiagnosticEngine
+        from dataforge.diagnostics.state import SQLiteStateInspector
+
+        try:
+            metadata = workspace.lstat()
+        except FileNotFoundError:
+            return {"state": "missing"}
+        except OSError:
+            return {"state": "invalid"}
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            return {"state": "invalid"}
+        state_path, artifact_path = self._workspace_paths(workspace)
+        state_exists = state_path.is_file()
+        artifact_exists = artifact_path.exists()
+        if not state_exists and not artifact_exists:
+            try:
+                next(workspace.iterdir())
+            except StopIteration:
+                return {"state": "missing"}
+            except OSError:
+                return {"state": "invalid"}
+            return {"state": "invalid"}
+        if not state_exists or not artifact_exists or artifact_path.is_symlink():
+            return {"state": "invalid"}
+        try:
+            with SQLiteStateInspector(state_path) as inspector:
+                engine = DiagnosticEngine(state_path, artifact_path)
+                if engine._migration_findings(inspector):
+                    return {"state": "invalid"}
+                tables = inspector.table_names()
+                if not _M8_TABLES.issubset(tables):
+                    return {"state": "version_mismatch"}
+            verifier = ArtifactVerifier(artifact_path)
+            if not verifier.physical_available():
+                return {"state": "invalid"}
+        except Exception:  # noqa: BLE001 - never expose file or SQLite details in UI.
+            return {"state": "invalid"}
+        return {"state": "valid"}
+
+    def _workspace_init(self, workspace: Path) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+
+        current = self._workspace_check(workspace)
+        if current["state"] == "valid":
+            return {"state": "valid", "created": False}
+        if current["state"] != "missing":
+            raise ProtocolFault("DF003")
+        try:
+            mode = workspace.lstat().st_mode
+            if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+                raise ProtocolFault("DF003")
+            if next(workspace.iterdir(), None) is not None:
+                raise ProtocolFault("DF003")
+            from dataforge.cli.single_node import init_workspace
+
+            init_workspace(
+                workspace,
+                state_db=self._workspace_paths(workspace)[0],
+                artifact_root=self._workspace_paths(workspace)[1],
+            )
+        except ProtocolFault:
+            raise
+        except Exception:  # noqa: BLE001 - keep raw filesystem details inside the sidecar.
+            raise ProtocolFault("DF002") from None
+        if self._workspace_check(workspace)["state"] != "valid":
+            raise ProtocolFault("DF003")
+        return {"state": "valid", "created": True}
+
+    def _require_workspace(self, workspace: Path) -> None:
+        from dataforge.desktop.errors import ProtocolFault
+
+        if self._workspace_check(workspace)["state"] != "valid":
+            raise ProtocolFault("DF003")
+
+    @staticmethod
+    def _validate_source_file(source: Path) -> str:
+        from dataforge.desktop.errors import ProtocolFault
+
+        try:
+            mode = source.lstat().st_mode
+        except OSError:
+            raise ProtocolFault("DF102") from None
+        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+            raise ProtocolFault("DF103")
+        suffix = source.suffix.lower()
+        if suffix not in _SUPPORTED_SUFFIXES:
+            raise ProtocolFault("DF103")
+        return suffix
+
+    def _ingest_file(self, workspace: Path, source: Path) -> dict[str, Any]:
+        from dataforge.artifacts.local import LocalArtifactStore
+        from dataforge.connectors import ConnectionConfig
+        from dataforge.connectors.errors import ConnectorError
+        from dataforge.desktop.errors import ProtocolFault
+        from dataforge.sources import SourceIngestionService
+        from dataforge.state import SQLiteSourceStateRepository
+
+        self._require_workspace(workspace)
+        suffix = self._validate_source_file(source)
+        state_path, artifact_path = self._workspace_paths(workspace)
+        try:
+            store = LocalArtifactStore(artifact_path, create=False)
+            with SQLiteSourceStateRepository(state_path) as state:
+                results = SourceIngestionService(state=state, store=store).ingest(
+                    ConnectionConfig(
+                        kind="local", endpoint=str(source), options={"recursive": False}
+                    )
+                )
+        except ConnectorError as exc:
+            code = exc.diagnostic_code if exc.diagnostic_code in {
+                "DF102", "DF103", "DF105", "DF106", "DF107", "DF108", "DF109", "DF110", "DF111", "DF199"
+            } else "DF199"
+            raise ProtocolFault(code) from None
+        except Exception:  # noqa: BLE001 - keep paths and traceback out of IPC responses.
+            raise ProtocolFault("DF109") from None
+        if len(results) != 1:
+            raise ProtocolFault("DF103")
+        result = results[0]
+        return {
+            "source_asset_id": result.materialized.asset.id,
+            "materialization_id": result.materialization_id,
+            "artifact_id": result.materialized.artifact.artifact_id,
+            "content_hash": result.materialized.artifact.content_hash,
+            "logical_suffix": suffix,
+            "reused": result.reused,
+        }
+
+    def _inspect_url(self, workspace: Path, url: str) -> dict[str, Any]:
+        from dataforge.artifacts.local import LocalArtifactStore
+        from dataforge.connectors.errors import ConnectorError
+        from dataforge.desktop.errors import ProtocolFault
+        from dataforge.plugins.models import PluginError
+        from dataforge.plugins.url import classify_url
+        from dataforge.sources import SourceIngestionService
+        from dataforge.state import SQLiteSourceStateRepository
+
+        self._require_workspace(workspace)
+        try:
+            url_class, canonical_url = classify_url(url)
+            capability = _url_capability(url_class)
+            registry, host = self._url_plugins()
+            manifest = registry.resolve(capability)
+            if "source.url.inspect" not in manifest.capabilities:
+                raise PluginError("permission_denied")
+            state_path, artifact_path = self._workspace_paths(workspace)
+            with SQLiteSourceStateRepository(state_path) as state:
+                inspected = SourceIngestionService(
+                    state=state,
+                    store=LocalArtifactStore(artifact_path, create=False),
+                ).inspect_plugin_source(
+                    source_locator=canonical_url,
+                    plugin_id=manifest.plugin_id,
+                    inspect=lambda locked_url: _checked_url_inspection(
+                        host, manifest, locked_url, url_class
+                    ),
+                )
+            content_length = int(inspected["content_length"]) if inspected["content_length"] else None
+            return {
+                "canonical_url": canonical_url,
+                "final_url": inspected["final_url"],
+                "url_class": url_class,
+                "plugin_id": manifest.plugin_id,
+                "plugin_version": manifest.version,
+                "permissions": list(manifest.permissions),
+                "logical_suffix": inspected["logical_suffix"],
+                "content_type": inspected["content_type"],
+                "content_length": content_length,
+            }
+        except ConnectorError as exc:
+            code = exc.diagnostic_code if exc.diagnostic_code in {
+                "DF103", "DF106", "DF107", "DF108", "DF109", "DF110", "DF111", "DF199"
+            } else "DF199"
+            raise ProtocolFault(code) from None
+        except PluginError as exc:
+            raise ProtocolFault(exc.code) from None
+        except ProtocolFault:
+            raise
+        except Exception:  # noqa: BLE001 - never expose URL, path, or provider details over IPC.
+            raise ProtocolFault("DF910") from None
+
+    def _ingest_url(self, workspace: Path, url: str) -> dict[str, Any]:
+        from urllib.parse import urlsplit
+
+        from dataforge.artifacts.local import LocalArtifactStore
+        from dataforge.connectors.errors import ConnectorError
+        from dataforge.desktop.errors import ProtocolFault
+        from dataforge.plugins.models import PluginError
+        from dataforge.plugins.registry import application_support_dir
+        from dataforge.plugins.url import classify_url
+        from dataforge.sources import SourceIngestionService
+        from dataforge.state import SQLiteSourceStateRepository
+
+        self._require_workspace(workspace)
+        try:
+            url_class, canonical_url = classify_url(url)
+            capability = _url_capability(url_class)
+            registry, host = self._url_plugins()
+            manifest = registry.resolve(capability)
+            if (
+                "source.url.inspect" not in manifest.capabilities
+                or "extract.text" not in manifest.capabilities
+                or not {"network", "plugin_storage"} <= set(manifest.permissions)
+            ):
+                raise PluginError("permission_denied")
+            source_suffix = Path(urlsplit(canonical_url).path).suffix.lower()
+            suffix = ".txt" if url_class == "DIRECT_FILE" and source_suffix == ".txt" else ".md"
+
+            def probe() -> dict[str, Any]:
+                result = _checked_url_inspection(host, manifest, canonical_url, url_class)
+                if result["logical_suffix"] != suffix:
+                    raise PluginError("protocol_invalid")
+                return result
+
+            def acquire(destination: Path) -> dict[str, object]:
+                result = host.invoke(
+                    manifest.plugin_id,
+                    "acquire",
+                    {
+                        "url": canonical_url,
+                        "url_class": url_class,
+                        "staging_path": str(destination),
+                    },
+                    timeout=900,
+                )
+                if result.get("url_class") != url_class or result.get("logical_suffix") != suffix:
+                    raise PluginError("operation_failed")
+                return result
+
+            def extract(
+                source: Path, destination: Path, acquired: dict[str, object]
+            ) -> dict[str, object]:
+                result = host.invoke(
+                    manifest.plugin_id,
+                    "extract",
+                    {
+                        "url": canonical_url,
+                        "source_path": str(source),
+                        "output_path": str(destination),
+                        "content_type": acquired.get("content_type"),
+                    },
+                )
+                expected_suffix = (
+                    ".md"
+                    if url_class == "WEB_PAGE" or acquired.get("content_type") == "text/html"
+                    else str(suffix)
+                )
+                if result.get("logical_suffix") != expected_suffix:
+                    raise PluginError("operation_failed")
+                return result
+
+            state_path, artifact_path = self._workspace_paths(workspace)
+            store = LocalArtifactStore(artifact_path, create=False)
+            with SQLiteSourceStateRepository(state_path) as state:
+                result = SourceIngestionService(state=state, store=store).ingest_plugin_source(
+                    source_locator=canonical_url,
+                    plugin_id=manifest.plugin_id,
+                    plugin_version=manifest.version,
+                    plugin_source=manifest.source,
+                    plugin_revision=registry.info(manifest.plugin_id).revision,
+                    logical_suffix=suffix,
+                    staging_root=application_support_dir() / "plugins" / "staging",
+                    probe=probe,
+                    acquire=acquire,
+                    extract=extract,
+                )
+            return {
+                "source_asset_id": result.materialized.asset.id,
+                "materialization_id": result.materialization_id,
+                "artifact_id": result.materialized.artifact.artifact_id,
+                "content_hash": result.materialized.artifact.content_hash,
+                "logical_suffix": result.materialized.asset.metadata["logical_suffix"],
+                "reused": result.reused,
+            }
+        except ProtocolFault:
+            raise
+        except ConnectorError as exc:
+            code = exc.diagnostic_code if exc.diagnostic_code in {
+                "DF103", "DF106", "DF107", "DF108", "DF109", "DF110", "DF111", "DF199"
+            } else "DF199"
+            raise ProtocolFault(code) from None
+        except PluginError as exc:
+            raise ProtocolFault(exc.code) from None
+        except Exception:  # noqa: BLE001 - preserve the sidecar and redact provider details.
+            raise ProtocolFault("DF910") from None
+
+    def _url_plugins(self):
+        if self._plugin_registry is None:
+            from dataforge.plugins.host import PluginHost
+            from dataforge.plugins.registry import PluginRegistry
+
+            self._plugin_registry = PluginRegistry()
+            self._plugin_host = PluginHost(self._plugin_registry)
+        return self._plugin_registry, self._plugin_host
+
+    def _studio_request(self, method: str, payload: dict[str, object]) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+        from dataforge.studio import StudioError, StudioService
+
+        workspace = self._path(payload["workspace"])
+        self._require_workspace(workspace)
+        service = StudioService(workspace)
+        try:
+            if method == "studio.overview":
+                return service.overview()
+            if method == "studio.colab.status":
+                return service.colab_status()
+            if method == "studio.colab.configure":
+                raw_fb = payload.get("allow_gpu_fallback")
+                return service.colab_configure(
+                    client_id=str(payload["client_id"]),
+                    default_spec=str(payload["default_spec"]),
+                    execution_mode=str(payload["execution_mode"]),  # type: ignore[arg-type]
+                    allow_gpu_fallback=(str(raw_fb) == "true") if raw_fb is not None else None,
+                )
+            if method == "studio.colab.login":
+                raw_file = str(payload["client_id_file"]).strip()
+                client_file: Path | None = None
+                if raw_file:
+                    client_file = self._path(raw_file)
+                    try:
+                        mode = client_file.lstat().st_mode
+                    except OSError:
+                        raise ProtocolFault("DF102") from None
+                    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode) or client_file.suffix.lower() != ".json":
+                        raise ProtocolFault("DF103")
+                return service.colab_login(
+                    client_id=str(payload["client_id"]).strip() or None,
+                    client_id_file=client_file,
+                    open_browser=True,
+                    timeout_s=180,
+                )
+            if method == "studio.colab.specs":
+                return service.colab_list_specs()
+            if method == "studio.dataset.import_pairs":
+                source_path = self._path(payload["source"])
+                return service.import_sft_file(
+                    source_path=source_path,
+                    display_name=str(payload["display_name"]).strip() or None,
+                )
+            if method == "studio.pairs.list":
+                trait = str(payload["trait"]) or None
+                return service.pairs_list(trait=trait)
+            if method == "studio.pairs.add":
+                return service.pairs_add(
+                    trait=str(payload["trait"]),
+                    prompt=str(payload["prompt"]),
+                    positive_response=str(payload["positive_response"]),
+                    negative_response=str(payload["negative_response"]),
+                )
+            if method == "studio.pairs.delete":
+                return service.pairs_delete(pair_id=str(payload["pair_id"]))
+            if method == "studio.pairs.from_dataset":
+                return service.pairs_from_dataset(
+                    manifest_artifact_id=str(payload["manifest_artifact_id"]),
+                    trait=str(payload["trait"]),
+                )
+            if method == "studio.finetune.launch":
+                return service.finetune_launch(
+                    base_model=str(payload["base_model"]),
+                    manifest_artifact_id=str(payload["manifest_artifact_id"]),
+                    epochs=int(str(payload["epochs"])),
+                    lora_r=int(str(payload["lora_r"])),
+                    learning_rate=float(str(payload["learning_rate"])),
+                    runtime_spec=str(payload["runtime_spec"]) or None,
+                    execution_mode=(str(payload["execution_mode"]) or None),  # type: ignore[arg-type]
+                    vaccine_vector_id=str(payload["vaccine_vector_id"]) or None,
+                    async_mode=True,
+                )
+            if method == "studio.steering.extract":
+                return service.steering_extract(
+                    base_model=str(payload["base_model"]),
+                    trait=str(payload["trait"]),
+                    layer_fraction=float(str(payload["layer_fraction"])),
+                    runtime_spec=str(payload["runtime_spec"]) or None,
+                    execution_mode=(str(payload["execution_mode"]) or None),  # type: ignore[arg-type]
+                )
+            if method == "studio.steering.compare":
+                raw_prompts = str(payload.get("prompts") or "").strip()
+                parsed_prompts: list[str] | None = None
+                if raw_prompts:
+                    try:
+                        loaded_prompts = json.loads(raw_prompts)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        raise ProtocolFault("DF618") from None
+                    if not isinstance(loaded_prompts, list) or not all(
+                        isinstance(p, str) for p in loaded_prompts
+                    ):
+                        raise ProtocolFault("DF618")
+                    parsed_prompts = loaded_prompts
+                return service.steering_compare(
+                    vector_id=str(payload["vector_id"]),
+                    prompt=str(payload["prompt"]),
+                    prompts=parsed_prompts,
+                    alpha=float(str(payload["alpha"])),
+                    bake_mode=str(payload["bake_mode"]),  # type: ignore[arg-type]
+                    execution_mode=(str(payload["execution_mode"]) or None),  # type: ignore[arg-type]
+                )
+            if method == "studio.adapter.compare":
+                raw_prompts = str(payload.get("prompts") or "").strip()
+                parsed_prompts: list[str] | None = None
+                if raw_prompts:
+                    try:
+                        loaded_prompts = json.loads(raw_prompts)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        raise ProtocolFault("DF618") from None
+                    if not isinstance(loaded_prompts, list) or not all(
+                        isinstance(p, str) for p in loaded_prompts
+                    ):
+                        raise ProtocolFault("DF618")
+                    parsed_prompts = loaded_prompts
+                return service.adapter_compare(
+                    run_id=str(payload["run_id"]),
+                    prompt=str(payload["prompt"]),
+                    prompts=parsed_prompts,
+                    runtime_spec=str(payload["runtime_spec"]) or None,
+                    execution_mode=(str(payload["execution_mode"]) or None),  # type: ignore[arg-type]
+                )
+            if method == "studio.model.export":
+                try:
+                    alpha = float(str(payload["alpha"]))
+                except (TypeError, ValueError):
+                    raise ProtocolFault("DF618") from None
+                return service.model_export(
+                    run_id=(str(payload.get("run_id") or "") or None),
+                    vector_id=(str(payload.get("vector_id") or "") or None),
+                    export_format=str(payload["export_format"]),  # type: ignore[arg-type]
+                    bake_mode=str(payload["bake_mode"]),  # type: ignore[arg-type]
+                    alpha=alpha,
+                    output_name=(str(payload.get("output_name") or "") or None),
+                    runtime_spec=(str(payload["runtime_spec"]) or None),
+                    execution_mode=(str(payload["execution_mode"]) or None),  # type: ignore[arg-type]
+                )
+            if method == "studio.weights.inspect":
+                return service.weights_inspect(
+                    run_id=(str(payload.get("run_id") or "") or None),
+                    artifact_path=(str(payload.get("path") or "") or None),
+                )
+            if method == "studio.weights.edit":
+                raw_layer_scales = str(payload.get("layer_scales") or "").strip()
+                raw_zero_mods = str(payload.get("zero_modules") or "").strip()
+                try:
+                    layer_scales = json.loads(raw_layer_scales) if raw_layer_scales else {}
+                    zero_modules = json.loads(raw_zero_mods) if raw_zero_mods else []
+                    global_scale = float(str(payload["global_scale"]))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    raise ProtocolFault("DF618") from None
+                if not isinstance(layer_scales, dict) or not isinstance(zero_modules, list):
+                    raise ProtocolFault("DF618")
+                try:
+                    parsed_layer_scales = {str(k): float(v) for k, v in layer_scales.items()}
+                except (TypeError, ValueError):
+                    raise ProtocolFault("DF618") from None
+                return service.weights_edit(
+                    run_id=(str(payload.get("run_id") or "") or None),
+                    artifact_path=(str(payload.get("path") or "") or None),
+                    output_name=str(payload["output_name"]),
+                    global_scale=global_scale,
+                    layer_scales=parsed_layer_scales,
+                    zero_modules=[str(m) for m in zero_modules],
+                )
+            if method == "studio.vector.inspect":
+                return service.vector_inspect(vector_id=str(payload["vector_id"]))
+            if method == "studio.vector.edit":
+                raw_zero_idx = str(payload.get("zero_neuron_indices") or "").strip()
+                raw_clamp = str(payload.get("clamp_abs") or "").strip()
+                raw_top_k = str(payload.get("keep_top_k") or "").strip()
+                try:
+                    zero_indices = json.loads(raw_zero_idx) if raw_zero_idx else []
+                    scale = float(str(payload["scale"]))
+                    clamp_abs = float(raw_clamp) if raw_clamp else None
+                    keep_top_k = int(raw_top_k) if raw_top_k else None
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    raise ProtocolFault("DF618") from None
+                if not isinstance(zero_indices, list) or any(
+                    isinstance(i, bool) or not isinstance(i, int) for i in zero_indices
+                ):
+                    raise ProtocolFault("DF618")
+                return service.vector_edit(
+                    vector_id=str(payload["vector_id"]),
+                    new_trait_name=(str(payload.get("new_trait_name") or "") or None),
+                    scale=scale,
+                    clamp_abs=clamp_abs,
+                    zero_neuron_indices=zero_indices,
+                    keep_top_k=keep_top_k,
+                    normalize=str(payload["normalize"]).lower() == "true",
+                )
+            if method == "studio.runs.list":
+                return service.runs_list()
+        except StudioError as exc:
+            raise ProtocolFault(exc.code) from None
+        raise ProtocolFault("DF619")
+
+    def _plugin_request(self, method: str, payload: dict[str, object]) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+        from dataforge.plugins.host import PluginHost
+        from dataforge.plugins.installer import AdapterRequired, PluginInstaller
+        from dataforge.plugins.models import PluginError
+        from dataforge.plugins.registry import PluginRegistry
+
+        if self._plugin_registry is None:
+            self._plugin_registry = PluginRegistry()
+            self._plugin_host = PluginHost(self._plugin_registry)
+        registry = self._plugin_registry
+        host = self._plugin_host
+        installer = PluginInstaller(registry)
+        try:
+            if method == "plugin.invoke":
+                plugin_id = str(payload["plugin_id"])
+                plugin_payload = payload["payload"]
+                if not isinstance(plugin_payload, dict):
+                    raise ProtocolFault("DF618")
+                self._last_plugin_invocation_failure = None
+                try:
+                    return host.invoke(plugin_id, "process", plugin_payload)
+                except PluginError as exc:
+                    if exc.code in {"DF904", "DF905", "DF906", "DF907", "DF908", "DF910"}:
+                        self._remember_plugin_invocation_failure(
+                            plugin_id, host, operation="process", diagnostic_code=exc.code,
+                        )
+                    if exc.code == "DF910":
+                        raise ProtocolFault("DF910", plugin_details=host.invocation_diagnostic) from None
+                    raise
+                except Exception:  # noqa: BLE001 - plugin internals stay outside the IPC boundary.
+                    self._remember_plugin_invocation_failure(
+                        plugin_id, host, operation="process", diagnostic_code="DF910",
+                    )
+                    raise ProtocolFault("DF910", plugin_details=host.invocation_diagnostic) from None
+            if method == "plugin.list":
+                from dataforge.desktop.capabilities import CapabilityRegistry
+
+                with self._plugin_install_state_lock:
+                    latest_failure = next(
+                        (
+                            operation
+                            for operation in reversed(self._plugin_install_operations.values())
+                            if operation.get("state") == "FAILED"
+                            and operation.get("capability") in {"documents", "asr"}
+                        ),
+                        None,
+                    )
+                    recent_capability_failure = (
+                        {
+                            "capability": latest_failure["capability"],
+                            "error_code": latest_failure.get("error_code") or "DF910",
+                            "technical_detail": (
+                                latest_failure.get("technical_detail")[:4096]
+                                if isinstance(latest_failure.get("technical_detail"), str)
+                                else None
+                            ),
+                        }
+                        if latest_failure is not None
+                        else None
+                    )
+                return {
+                    "plugins": [_plugin_view(registry.info(plugin_id)) for plugin_id in (item.manifest.plugin_id for item in registry.list())],
+                    "developer_mode": registry.developer_mode,
+                    "capabilities": CapabilityRegistry(registry.storage_root).snapshot(),
+                    "recent_capability_failure": recent_capability_failure,
+                    "recent_plugin_failure": self._last_plugin_invocation_failure,
+                }
+            if method == "plugin.developer_mode.set":
+                enabled = payload["enabled"] == "true"
+                registry.set_developer_mode(enabled)
+                return {"developer_mode": registry.developer_mode}
+            if method == "plugin.repository.inspect":
+                try:
+                    inspection = installer.inspect(str(payload["repository_url"]))
+                except AdapterRequired:
+                    return {"status": "ADAPTER_REQUIRED"}
+                info = next(
+                    (item for item in registry.list() if item.manifest.plugin_id == inspection.manifest.plugin_id),
+                    None,
+                )
+                old_permissions = set(info.manifest.permissions) if info else set()
+                new_permissions = set(inspection.manifest.permissions)
+                return {
+                    "status": "READY_TO_REVIEW",
+                    **inspection.to_dict(),
+                    "permission_diff": {
+                        "added": sorted(new_permissions - old_permissions),
+                        "removed": sorted(old_permissions - new_permissions),
+                    },
+                    "existing_plugin": info is not None,
+                }
+            if method == "plugin.repository.install":
+                install_id = str(uuid4())
+                with self._plugin_install_state_lock:
+                    if any(
+                        operation.get("state") not in {"READY", "FAILED"}
+                        for operation in self._plugin_install_operations.values()
+                    ):
+                        raise PluginError("unavailable")
+                    if len(self._plugin_install_operations) >= 32:
+                        for old_id, operation in tuple(self._plugin_install_operations.items()):
+                            if operation.get("state") in {"READY", "FAILED"}:
+                                self._plugin_install_operations.pop(old_id, None)
+                                break
+                        if len(self._plugin_install_operations) >= 32:
+                            raise PluginError("unavailable")
+                    self._plugin_install_operations[install_id] = {
+                        "install_id": install_id,
+                        "state": "PREPARING",
+                        "plugin": None,
+                        "error_code": None,
+                    }
+
+                def progress(state: str) -> None:
+                    with self._plugin_install_state_lock:
+                        operation = self._plugin_install_operations.get(install_id)
+                        if operation is not None:
+                            operation["state"] = state
+
+                def install() -> None:
+                    try:
+                        with self._plugin_install_lock:
+                            plugin = installer.install(
+                                repository_url=str(payload["repository_url"]),
+                                revision=str(payload["revision"]),
+                                manifest_sha256=str(payload["manifest_sha256"]),
+                                tree_sha256=str(payload["tree_sha256"]),
+                                progress=progress,
+                            )
+                        with self._plugin_install_state_lock:
+                            operation = self._plugin_install_operations.get(install_id)
+                            if operation is not None:
+                                operation.update(state="READY", plugin=plugin)
+                    except PluginError as exc:
+                        error_code = exc.code
+                        with self._plugin_install_state_lock:
+                            operation = self._plugin_install_operations.get(install_id)
+                            if operation is not None:
+                                operation.update(state="FAILED", error_code=error_code)
+                    except Exception:  # noqa: BLE001 - installer details remain local and redacted.
+                        with self._plugin_install_state_lock:
+                            operation = self._plugin_install_operations.get(install_id)
+                            if operation is not None:
+                                operation.update(state="FAILED", error_code="DF910")
+
+                threading.Thread(target=install, name="dataforge-plugin-install", daemon=True).start()
+                return {"install_id": install_id, "state": "PREPARING"}
+            if method == "plugin.capability.install":
+                if payload["network_consent"] != "true":
+                    raise PluginError("permission_denied")
+                capability = str(payload["capability"])
+                install_id = str(uuid4())
+                with self._plugin_install_state_lock:
+                    if any(operation.get("state") not in {"READY", "FAILED"} for operation in self._plugin_install_operations.values()):
+                        raise PluginError("unavailable")
+                    self._plugin_install_operations[install_id] = {
+                        "install_id": install_id,
+                        "state": "PREPARING",
+                        "plugin": None,
+                        "capability": capability,
+                        "error_code": None,
+                        "technical_detail": None,
+                    }
+
+                def progress(state: str) -> None:
+                    with self._plugin_install_state_lock:
+                        operation = self._plugin_install_operations.get(install_id)
+                        if operation is not None:
+                            operation["state"] = state
+
+                def install_capability() -> None:
+                    try:
+                        with self._plugin_install_lock:
+                            result = installer.install_capability(capability, progress=progress)
+                        with self._plugin_install_state_lock:
+                            operation = self._plugin_install_operations.get(install_id)
+                            if operation is not None:
+                                operation.update(state="READY", capability_result=result)
+                    except PluginError as exc:
+                        with self._plugin_install_state_lock:
+                            operation = self._plugin_install_operations.get(install_id)
+                            if operation is not None:
+                                detail = exc.detail or (
+                                    f"capability={capability}; stage=CAPABILITY; "
+                                    f"operation=install_capability; diagnostic={exc.code}; "
+                                    "cleanup=not_started"
+                                )
+                                operation.update(
+                                    state="FAILED",
+                                    error_code=exc.code,
+                                    technical_detail=detail[:4096],
+                                )
+                    except Exception as exc:  # noqa: BLE001 - expose only the safe error class.
+                        with self._plugin_install_state_lock:
+                            operation = self._plugin_install_operations.get(install_id)
+                            if operation is not None:
+                                operation.update(
+                                    state="FAILED",
+                                    error_code="DF910",
+                                    technical_detail=(
+                                        f"capability={capability}; stage=CAPABILITY; "
+                                        "operation=install_capability; "
+                                        f"failure_category=internal; error_type={type(exc).__name__}; "
+                                        "cleanup=unknown"
+                                    ),
+                                )
+
+                threading.Thread(target=install_capability, name="dataforge-capability-install", daemon=True).start()
+                return {"install_id": install_id, "state": "PREPARING", "capability": capability}
+            if method == "plugin.install.status":
+                with self._plugin_install_state_lock:
+                    operation = self._plugin_install_operations.get(str(payload["install_id"]))
+                    if operation is None:
+                        raise PluginError("unavailable")
+                    return dict(operation)
+            if method == "plugin.trust_revision":
+                plugin_id = str(payload["plugin_id"])
+                registry.trust_revision(
+                    plugin_id, str(payload["repository_url"]), str(payload["revision"])
+                )
+                host.health(plugin_id)
+                return {"plugin": _plugin_view(registry.info(plugin_id))}
+            if method == "plugin.set_enabled":
+                plugin_id = str(payload["plugin_id"])
+                enabled = payload["enabled"] == "true"
+                if enabled:
+                    registry.validate_enable(plugin_id)
+                    try:
+                        host.health(plugin_id)
+                    except PluginError as exc:
+                        self._remember_plugin_invocation_failure(
+                            plugin_id, host, operation="enable.health", diagnostic_code=exc.code,
+                        )
+                        if exc.code == "DF910":
+                            raise ProtocolFault("DF910", plugin_details=host.invocation_diagnostic) from None
+                        raise
+                    except Exception:  # noqa: BLE001 - plugin internals stay outside the IPC boundary.
+                        self._remember_plugin_invocation_failure(
+                            plugin_id, host, operation="enable.health", diagnostic_code="DF910",
+                        )
+                        raise ProtocolFault("DF910", plugin_details=host.invocation_diagnostic) from None
+                registry.set_enabled(plugin_id, enabled)
+                return {"plugin": _plugin_view(registry.info(plugin_id))}
+            if method == "plugin.remove":
+                plugin_id = str(payload["plugin_id"])
+                registry.remove_plugin(plugin_id)
+                if (
+                    self._last_plugin_invocation_failure is not None
+                    and self._last_plugin_invocation_failure["plugin_id"] == plugin_id
+                ):
+                    self._last_plugin_invocation_failure = None
+                return {"plugins": [_plugin_view(info) for info in registry.list()]}
+        except PluginError as exc:
+            raise ProtocolFault(exc.code) from None
+        except ProtocolFault:
+            raise
+        except Exception:  # noqa: BLE001 - repository and plugin internals stay outside IPC.
+            raise ProtocolFault("DF910") from None
+        raise ProtocolFault("DF619")
+
+    def _remember_plugin_invocation_failure(
+        self,
+        plugin_id: str,
+        host,
+        *,
+        operation: str,
+        diagnostic_code: str,
+    ) -> None:
+        from dataforge.plugins.host import (
+            PLUGIN_FAILURE_CATEGORIES,
+            PLUGIN_FAILURE_CLASSES,
+            PLUGIN_INVOCATION_PHASES,
+            PLUGIN_PROTOCOL_STAGES,
+            PLUGIN_TIMEOUT_STAGES,
+        )
+        from dataforge.plugins.models import PluginError
+
+        phase = getattr(host, "invocation_phase", "UNKNOWN")
+        if phase not in PLUGIN_INVOCATION_PHASES:
+            phase = "UNKNOWN"
+        safe_plugin_id = (
+            plugin_id
+            if len(plugin_id) <= 64
+            and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", plugin_id)
+            else None
+        )
+        revision = None
+        try:
+            info = self._plugin_registry.info(plugin_id)
+            candidate_revision = info.revision
+            if isinstance(candidate_revision, str) and re.fullmatch(r"[0-9a-f]{40,64}", candidate_revision):
+                revision = candidate_revision
+            candidate_plugin_id = info.manifest.plugin_id
+            if (
+                isinstance(candidate_plugin_id, str)
+                and len(candidate_plugin_id) <= 64
+                and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", candidate_plugin_id)
+            ):
+                safe_plugin_id = candidate_plugin_id
+        except PluginError:
+            pass
+        invocation = getattr(host, "invocation_diagnostic", {})
+        if not isinstance(invocation, dict):
+            invocation = {}
+        child_exit_code = invocation.get("child_exit_code")
+        protocol_stage = invocation.get("protocol_stage")
+        error_category = invocation.get("error_category")
+        timeout_stage = invocation.get("timeout_stage")
+        failure_class = invocation.get("failure_class")
+        failure = {
+            "plugin_id": safe_plugin_id,
+            "revision": revision,
+            "operation": operation if operation in {"process", "enable.health"} else "unknown",
+            "diagnostic_code": (
+                diagnostic_code
+                if re.fullmatch(r"DF9[0-1][0-9]", diagnostic_code)
+                else "DF910"
+            ),
+            "phase": phase,
+            "child_spawn_attempted": invocation.get("child_spawn_attempted") is True,
+            "child_exit_code": (
+                child_exit_code
+                if type(child_exit_code) is int and -255 <= child_exit_code <= 65535
+                else None
+            ),
+            "protocol_stage": protocol_stage if protocol_stage in PLUGIN_PROTOCOL_STAGES else None,
+            "error_category": error_category if error_category in PLUGIN_FAILURE_CATEGORIES else "OTHER_INTERNAL",
+        }
+        if timeout_stage in PLUGIN_TIMEOUT_STAGES:
+            failure["timeout_stage"] = timeout_stage
+        if failure_class in PLUGIN_FAILURE_CLASSES:
+            failure["failure_class"] = failure_class
+        self._last_plugin_invocation_failure = failure
+
+    @staticmethod
+    def _profile_capabilities(suffix: str) -> list[dict[str, Any]]:
+        from dataforge.desktop.capabilities import CapabilityRegistry
+
+        return CapabilityRegistry().profiles(suffix)
+
+    def _submit_job(
+        self, workspace: Path, materialization_id: str, profile: str
+    ) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+        from dataforge.multiworker.repository import MultiworkerError
+        from dataforge.multiworker.service import MultiworkerService
+
+        self._require_workspace(workspace)
+        state_path, artifact_path = self._workspace_paths(workspace)
+        if profile in {"document", "media"}:
+            return self._submit_isolated_job(
+                workspace,
+                state_path,
+                artifact_path,
+                materialization_id,
+                profile,
+            )
+        try:
+            with MultiworkerService(
+                workspace, state_db=state_path, artifact_root=artifact_path
+            ) as service:
+                materialization = service.repository.get_source_materialization(
+                    materialization_id
+                )
+                suffix = str(materialization.metadata.get("logical_suffix", ""))
+                capability = next(
+                    (
+                        item
+                        for item in self._profile_capabilities(suffix)
+                        if item["id"] == profile
+                    ),
+                    None,
+                )
+                if capability is None or not capability["available"]:
+                    raise ProtocolFault("DF103")
+                from dataforge.desktop.capabilities import CapabilityRegistry
+
+                capability_registry = CapabilityRegistry()
+                submitted = service.submit_source_profiles(
+                    [materialization_id],
+                    profile=profile,
+                    runtime_options=capability_registry.runtime_options(profile),
+                )
+                status = service.status(submitted["job_id"])
+        except ProtocolFault:
+            raise
+        except MultiworkerError as exc:
+            raise ProtocolFault(exc.diagnostic_code) from None
+        except Exception:  # noqa: BLE001 - no raw state, paths, or traceback cross IPC.
+            raise ProtocolFault("DF027") from None
+        self._start_worker(workspace, submitted["job_id"])
+        return {
+            "job_id": submitted["job_id"],
+            "reused": submitted["reused"],
+            "state": status["state"],
+            "expected_task_count": status["expected_task_count"],
+        }
+
+    def _start_worker(self, workspace: Path, job_id: str) -> None:
+        if not self._start_workers_enabled:
+            return
+        try:
+            profile = self._persisted_profile(workspace, job_id)
+        except Exception:  # noqa: BLE001 - keep scheduler details out of the UI boundary.
+            _LOGGER.error("Desktop M8 worker profile could not be verified (DF027)")
+            return
+        if profile in {"document", "media"}:
+            state_path, artifact_path = self._workspace_paths(workspace)
+            self._start_isolated_worker(
+                workspace, state_path, artifact_path, job_id
+            )
+            return
+        with self._worker_lock:
+            current = self._workers.get(job_id)
+            if current is not None and current.is_alive():
+                return
+
+            def run() -> None:
+                try:
+                    from dataforge.multiworker.service import MultiworkerService
+
+                    state_path, artifact_path = self._workspace_paths(workspace)
+                    with MultiworkerService(
+                        workspace, state_db=state_path, artifact_root=artifact_path
+                    ) as service:
+                        service.run_available(job_id, max_tasks=1000)
+                except Exception:  # noqa: BLE001 - contain worker failures without leaking details.
+                    _LOGGER.error(
+                        "Desktop M8 worker stopped unexpectedly; canonical status remains authoritative (DF027)"
+                    )
+                finally:
+                    with self._worker_lock:
+                        if self._workers.get(job_id) is threading.current_thread():
+                            self._workers.pop(job_id, None)
+
+            thread = threading.Thread(
+                target=run, name="dataforge-m8-job", daemon=True
+            )
+            self._workers[job_id] = thread
+            thread.start()
+
+    def _persisted_profile(self, workspace: Path, job_id: str) -> str | None:
+        from dataforge.multiworker.work_spec import read_work_spec
+
+        with self._service(workspace) as service:
+            rows = service.repository.list_tasks_page(job_id, limit=1)
+            if not rows:
+                return None
+            task = service.repository.get_task(job_id, rows[0]["task_id"])
+            if task["task_kind"] != "SOURCE_PROFILE":
+                return None
+            artifact = service.repository.get_artifact(task["work_spec_artifact_id"])
+            spec = read_work_spec(
+                service.store,
+                artifact,
+                expected_artifact_id=task["work_spec_artifact_id"],
+            )
+            profile = spec["profile_projection"].get("profile_id")
+            return profile if isinstance(profile, str) else None
+
+    def _submit_isolated_job(
+        self,
+        workspace: Path,
+        state_path: Path,
+        artifact_path: Path,
+        materialization_id: str,
+        profile: str,
+    ) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+
+        request = {
+            "operation": "submit",
+            "workspace": str(workspace),
+            "state_db": str(state_path),
+            "artifact_root": str(artifact_path),
+            "materialization_id": materialization_id,
+            "profile": profile,
+        }
+        process = self._spawn_capability_process()
+        try:
+            process.stdin.write(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+            process.stdin.flush()
+            ready, _, _ = select.select([process.stdout], [], [], 8)
+            if not ready:
+                raise ProtocolFault("DF027")
+            line = process.stdout.readline(64 * 1024 + 1)
+            if len(line) > 64 * 1024 or not line.endswith(b"\n"):
+                raise ProtocolFault("DF027")
+            response = json.loads(line.decode("utf-8"))
+            if not isinstance(response, dict) or response.get("ok") is not True:
+                code = response.get("code") if isinstance(response, dict) else None
+                raise ProtocolFault(code if code in {"DF026", "DF027", "DF103"} else "DF027")
+            job_id = response.get("job_id")
+            if not isinstance(job_id, str) or len(job_id) > 256:
+                raise ProtocolFault("DF027")
+            self._finish_isolated_submission(process, job_id)
+            return response
+        except Exception:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+            raise
+
+    def _finish_isolated_submission(
+        self, process: subprocess.Popen[bytes], job_id: str
+    ) -> None:
+        if not self._start_workers_enabled:
+            process.stdin.write(b"NOOP\n")
+            process.stdin.close()
+            process.wait(timeout=5)
+            return
+        with self._worker_lock:
+            current = self._workers.get(job_id)
+            active = current is not None and current.is_alive()
+            if active:
+                process.stdin.write(b"NOOP\n")
+                process.stdin.close()
+                threading.Thread(
+                    target=process.wait,
+                    name="dataforge-capability-reaper",
+                    daemon=True,
+                ).start()
+                return
+
+            def wait_for_worker() -> None:
+                try:
+                    process.wait()
+                finally:
+                    with self._worker_lock:
+                        if self._worker_processes.get(job_id) is process:
+                            self._worker_processes.pop(job_id, None)
+                        if self._workers.get(job_id) is threading.current_thread():
+                            self._workers.pop(job_id, None)
+
+            worker = threading.Thread(
+                target=wait_for_worker,
+                name="dataforge-capability-worker",
+                daemon=True,
+            )
+            self._workers[job_id] = worker
+            self._worker_processes[job_id] = process
+            worker.start()
+            process.stdin.write(b"RUN\n")
+            process.stdin.close()
+
+    def _start_isolated_worker(
+        self,
+        workspace: Path,
+        state_path: Path,
+        artifact_path: Path,
+        job_id: str,
+    ) -> None:
+        from dataforge.desktop.errors import ProtocolFault
+
+        with self._worker_lock:
+            current = self._workers.get(job_id)
+            if current is not None and current.is_alive():
+                return
+
+            request = {
+                "operation": "run",
+                "workspace": str(workspace),
+                "state_db": str(state_path),
+                "artifact_root": str(artifact_path),
+                "job_id": job_id,
+            }
+
+            def run() -> None:
+                process = None
+                try:
+                    process = self._spawn_capability_process(capture_stdout=False)
+                    with self._worker_lock:
+                        self._worker_processes[job_id] = process
+                    process.communicate(
+                        json.dumps(request, separators=(",", ":")).encode() + b"\n",
+                        timeout=None,
+                    )
+                except (OSError, ProtocolFault, subprocess.SubprocessError):
+                    _LOGGER.error("Desktop isolated M8 worker stopped (DF027)")
+                    if process is not None and process.poll() is None:
+                        process.kill()
+                        process.wait()
+                finally:
+                    with self._worker_lock:
+                        if self._worker_processes.get(job_id) is process:
+                            self._worker_processes.pop(job_id, None)
+                        if self._workers.get(job_id) is threading.current_thread():
+                            self._workers.pop(job_id, None)
+
+            worker = threading.Thread(
+                target=run, name="dataforge-capability-worker", daemon=True
+            )
+            self._workers[job_id] = worker
+            worker.start()
+
+    @staticmethod
+    def _spawn_capability_process(
+        *, capture_stdout: bool = True
+    ) -> subprocess.Popen[bytes]:
+        if getattr(sys, "frozen", False):
+            command = [sys.executable, "--capability-worker"]
+        else:
+            command = [sys.executable, "-m", "dataforge.desktop", "--capability-worker"]
+        environment = {
+            key: os.environ[key]
+            for key in ("HOME", "PATH", "TMPDIR", "APPDATA", "XDG_DATA_HOME", "LANG")
+            if key in os.environ
+        }
+        environment.update(PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+        if not getattr(sys, "frozen", False):
+            environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=environment,
+            cwd=Path(__file__).resolve().parents[2],
+            close_fds=True,
+        )
+
+    def _service(self, workspace: Path):
+        from dataforge.multiworker.service import MultiworkerService
+
+        state_path, artifact_path = self._workspace_paths(workspace)
+        return MultiworkerService(
+            workspace, state_db=state_path, artifact_root=artifact_path
+        )
+
+    def _job_status(self, workspace: Path, job_id: str) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+
+        self._require_workspace(workspace)
+        try:
+            with self._service(workspace) as service:
+                result = service.desktop_job_detail(job_id)
+        except Exception as exc:  # noqa: BLE001 - expose only registered safe errors.
+            code = getattr(exc, "diagnostic_code", None)
+            raise ProtocolFault(code if isinstance(code, str) and code in {"DF021", "DF026", "DF027"} else "DF021") from None
+        active = self._worker_is_active(job_id)
+        state = result["state"]
+        result["can_cancel"] = state in {"QUEUED", "RUNNING"}
+        result["can_resume"] = state in {"QUEUED", "RUNNING"} and not active
+        result["can_retry"] = result["metrics"].get("task_retryable", 0) > 0 and not active
+        return result
+
+    def _recent_jobs(self, workspace: Path) -> list[dict[str, Any]]:
+        from dataforge.desktop.errors import ProtocolFault
+
+        self._require_workspace(workspace)
+        try:
+            with self._service(workspace) as service:
+                jobs = service.desktop_recent_jobs(limit=20)
+        except Exception:  # noqa: BLE001 - redact internal state and filesystem details at IPC.
+            raise ProtocolFault("DF027") from None
+        for job in jobs:
+            active = self._worker_is_active(job["job_id"])
+            job["can_cancel"] = job["state"] in {"QUEUED", "RUNNING"}
+            job["can_resume"] = job["state"] in {"QUEUED", "RUNNING"} and not active
+            job["can_retry"] = job["metrics"].get("task_retryable", 0) > 0 and not active
+        return jobs
+
+    def _worker_is_active(self, job_id: str) -> bool:
+        with self._worker_lock:
+            worker = self._workers.get(job_id)
+            return worker is not None and worker.is_alive()
+
+    def _cancel_job(self, workspace: Path, job_id: str) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+        from dataforge.multiworker.repository import MultiworkerError
+
+        self._require_workspace(workspace)
+        try:
+            with self._service(workspace) as service:
+                service.status(job_id)
+                service.cancel(job_id)
+            return self._job_status(workspace, job_id)
+        except MultiworkerError as exc:
+            raise ProtocolFault(exc.diagnostic_code) from None
+        except ProtocolFault:
+            raise
+        except Exception:  # noqa: BLE001 - redact internal state and filesystem details at IPC.
+            raise ProtocolFault("DF021") from None
+
+    def _resume_job(self, workspace: Path, job_id: str) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+
+        current = self._job_status(workspace, job_id)
+        if self._worker_is_active(job_id):
+            return current
+        if current["state"] not in {"QUEUED", "RUNNING"}:
+            raise ProtocolFault("DF021")
+        try:
+            with self._service(workspace) as service:
+                service.recover_interrupted(job_id)
+            self._start_worker(workspace, job_id)
+            return self._job_status(workspace, job_id)
+        except ProtocolFault:
+            raise
+        except Exception:  # noqa: BLE001 - redact internal recovery details at IPC.
+            raise ProtocolFault("DF027") from None
+
+    def _retry_job(self, workspace: Path, job_id: str) -> dict[str, Any]:
+        from dataforge.desktop.errors import ProtocolFault
+
+        current = self._job_status(workspace, job_id)
+        if current["metrics"].get("task_retryable", 0) <= 0:
+            raise ProtocolFault("DF021")
+        self._start_worker(workspace, job_id)
+        return self._job_status(workspace, job_id)

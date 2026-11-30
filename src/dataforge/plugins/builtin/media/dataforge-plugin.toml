@@ -1,0 +1,17 @@
+[plugin]
+id = "dataforge-plugin-media"
+name = "Media Support"
+version = "1.0.0"
+plugin_api = 1
+description = "Probes media and normalizes audio through DataForge media stages."
+author = "DataForge"
+license = "UNLICENSED"
+entrypoint = "builtin.media"
+capabilities = ["extract.media"]
+permissions = ["plugin_storage", "ffmpeg"]
+platforms = ["macos-arm64"]
+dataforge_compatibility = ">=0.1.0,<0.2.0"
+source = "builtin"
+revision = "builtin:1.0.0"
+dependencies = []
+health_check = "health"

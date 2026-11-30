@@ -1,0 +1,17 @@
+[plugin]
+id = "dataforge-plugin-documents"
+name = "Document Support"
+version = "1.0.0"
+plugin_api = 1
+description = "Processes PDF, DOCX, and PPTX through DataForge document stages."
+author = "DataForge"
+license = "UNLICENSED"
+entrypoint = "builtin.documents"
+capabilities = ["extract.document"]
+permissions = ["plugin_storage"]
+platforms = ["macos-arm64"]
+dataforge_compatibility = ">=0.1.0,<0.2.0"
+source = "builtin"
+revision = "builtin:1.0.0"
+dependencies = ["docling==2.129.0"]
+health_check = "health"

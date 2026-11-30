@@ -1,0 +1,44 @@
+{
+  "protocol": "dataforge.desktop.v1",
+  "hello": {
+    "protocol": "dataforge.desktop.v1",
+    "type": "hello"
+  },
+  "ready": {
+    "protocol": "dataforge.desktop.v1",
+    "type": "ready",
+    "dataforge_version": "0.1.0"
+  },
+  "request": {
+    "protocol": "dataforge.desktop.v1",
+    "type": "request",
+    "id": "a6e5b9b6-4df6-47c5-92ec-0ab1e18b795d",
+    "method": "health.ping",
+    "payload": {}
+  },
+  "response": {
+    "protocol": "dataforge.desktop.v1",
+    "type": "response",
+    "id": "a6e5b9b6-4df6-47c5-92ec-0ab1e18b795d",
+    "ok": true,
+    "result": {
+      "state": "healthy",
+      "dataforge_version": "0.1.0"
+    },
+    "diagnostics": []
+  },
+  "error_response": {
+    "protocol": "dataforge.desktop.v1",
+    "type": "response",
+    "id": null,
+    "ok": false,
+    "result": null,
+    "diagnostics": [
+      {
+        "code": "DF617",
+        "severity": "ERROR",
+        "summary": "DESKTOP_JSON_INVALID"
+      }
+    ]
+  }
+}

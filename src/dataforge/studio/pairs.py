@@ -1,0 +1,682 @@
+"""Contrastive pair store and Unsloth SFT JSONL exporter for Studio Workbench."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import re
+import stat
+import unicodedata
+import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from dataforge.desktop.data_pages import DatasetReviewService, DesktopDataError
+from dataforge.domain.artifact import ArtifactRef
+
+from .models import (
+    ContrastivePair,
+    SftExportBundle,
+    StudioError,
+    atomic_write_text,
+    filter_tags,
+    require_text,
+    stable_digest,
+)
+
+
+class StudioPairStore:
+    """Append/dedupe JSONL store for behavioral contrastive pairs."""
+
+    def __init__(self, workspace: str | Path) -> None:
+        self.workspace = Path(workspace)
+        self.path = self.workspace / "studio" / "contrastive_pairs.jsonl"
+
+    def list_pairs(self, *, trait: str | None = None) -> list[ContrastivePair]:
+        if not self.path.is_file():
+            return []
+        target_trait = trait.strip() if isinstance(trait, str) and trait.strip() else None
+        pairs: list[ContrastivePair] = []
+        for raw_line in self.path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            pair = ContrastivePair.from_dict(json.loads(line))
+            if target_trait is not None and pair.trait != target_trait:
+                continue
+            pairs.append(pair)
+        return pairs
+
+    def _save_all(self, pairs: Sequence[ContrastivePair]) -> None:
+        payload = "\n".join(
+            json.dumps(item.to_dict(), ensure_ascii=False, sort_keys=True) for item in pairs
+        )
+        atomic_write_text(self.path, f"{payload}\n" if payload else "")
+
+    def add_pair(
+        self,
+        *,
+        trait: str,
+        prompt: str,
+        positive_response: str,
+        negative_response: str,
+        source_dataset_id: str | None = None,
+        source_record_id: str | None = None,
+        tags: Sequence[str] | None = None,
+    ) -> tuple[ContrastivePair, bool]:
+        clean_trait = require_text(trait, "trait", max_chars=128)
+        clean_prompt = require_text(prompt, "prompt", max_chars=16384)
+        clean_pos = require_text(positive_response, "positive_response", max_chars=16384)
+        clean_neg = require_text(negative_response, "negative_response", max_chars=16384)
+        if clean_pos == clean_neg:
+            raise StudioError(
+                "DF618",
+                "positive_response and negative_response must differ for contrastive steering",
+            )
+        pair_id = stable_digest(
+            "pair",
+            {
+                "trait": clean_trait,
+                "prompt": clean_prompt,
+                "positive_response": clean_pos,
+                "negative_response": clean_neg,
+            },
+        )
+        existing = self.list_pairs()
+        for item in existing:
+            if item.pair_id == pair_id:
+                return item, False
+        created = ContrastivePair(
+            pair_id=pair_id,
+            trait=clean_trait,
+            prompt=clean_prompt,
+            positive_response=clean_pos,
+            negative_response=clean_neg,
+            source_dataset_id=source_dataset_id,
+            source_record_id=source_record_id,
+            tags=filter_tags(tags),
+        )
+        existing.append(created)
+        self._save_all(existing)
+        return created, True
+
+    def delete_pair(self, pair_id: str) -> bool:
+        clean_id = require_text(pair_id, "pair_id", max_chars=128)
+        existing = self.list_pairs()
+        remaining = [item for item in existing if item.pair_id != clean_id]
+        if len(remaining) == len(existing):
+            return False
+        self._save_all(remaining)
+        return True
+
+    def export_contrastive_jsonl(
+        self,
+        *,
+        trait: str | None = None,
+        output_path: str | Path | None = None,
+    ) -> Path:
+        selected = self.list_pairs(trait=trait)
+        if not selected:
+            raise StudioError("DF618", "No contrastive pairs available to export")
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", (trait or "all").strip()).strip("._-") or "all"
+        destination = (
+            Path(output_path)
+            if output_path is not None
+            else self.workspace / "studio" / "exports" / f"contrastive_{slug}.jsonl"
+        )
+        lines = [
+            json.dumps(
+                {
+                    "pair_id": item.pair_id,
+                    "trait": item.trait,
+                    "prompt": item.prompt,
+                    "positive": item.positive_response,
+                    "negative": item.negative_response,
+                },
+                ensure_ascii=False,
+            )
+            for item in selected
+        ]
+        atomic_write_text(destination, "\n".join(lines) + "\n")
+        return destination
+
+
+def _workspace_review_service(workspace: Path) -> DatasetReviewService:
+    return DatasetReviewService(
+        workspace / "state" / "dataforge.sqlite",
+        workspace / "artifacts",
+    )
+
+
+def read_dataset_export_rows(
+    workspace: str | Path,
+    manifest_artifact_id: str,
+    *,
+    splits: tuple[str, ...] = ("train", "validation", "test"),
+    max_rows: int = 2000,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Read full untruncated input/output training rows from a DataForge manifest."""
+    ws = Path(workspace)
+    service = _workspace_review_service(ws)
+    try:
+        state, store = service._open()
+    except DesktopDataError as exc:
+        raise StudioError(exc.code, f"Workspace state is unavailable ({exc.code})") from None
+    try:
+        _artifact, _ref, manifest = service._read_manifest(state, store, manifest_artifact_id)
+        dataset_id = str(manifest.get("dataset_id") or manifest_artifact_id)
+        exports = manifest.get("exports")
+        if not isinstance(exports, dict):
+            raise StudioError("DF475", "Dataset manifest contains no exports section")
+        rows: list[dict[str, Any]] = []
+        for split in splits:
+            split_entry = exports.get(split)
+            if not isinstance(split_entry, dict) or not split_entry.get("artifact_id"):
+                continue
+            ref = ArtifactRef(
+                str(split_entry["artifact_id"]),
+                str(split_entry["content_hash"]),
+            )
+            if not store.exists(ref):
+                raise StudioError("DF476", f"Missing split export artifact for {split}")
+            with store.open(ref) as stream:
+                for raw_line in stream:
+                    text = raw_line.decode("utf-8", errors="strict").strip()
+                    if not text:
+                        continue
+                    row = json.loads(text)
+                    if not isinstance(row, dict):
+                        continue
+                    rows.append(
+                        {
+                            "record_id": str(row.get("id") or row.get("training_record_id") or ""),
+                            "split": split,
+                            "input": row.get("input"),
+                            "output": row.get("output"),
+                            "source_record_id": row.get("source_record_id"),
+                            "source_group_id": row.get("source_group_id"),
+                        }
+                    )
+                    if len(rows) >= max_rows:
+                        return dataset_id, rows
+        return dataset_id, rows
+    except DesktopDataError as exc:
+        raise StudioError(exc.code, f"Failed to read dataset manifest ({exc.code})") from None
+    finally:
+        state.close()
+
+
+def import_pairs_from_dataset(
+    workspace: str | Path,
+    manifest_artifact_id: str,
+    *,
+    trait: str,
+    negative_prefix: str = "[Generic unsteered draft]",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Seed contrastive pairs from a curated DataForge dataset manifest."""
+    clean_trait = require_text(trait, "trait", max_chars=128)
+    clean_manifest = require_text(manifest_artifact_id, "manifest_artifact_id", max_chars=256)
+    dataset_id, rows = read_dataset_export_rows(workspace, clean_manifest, max_rows=max(limit * 2, 100))
+    store = StudioPairStore(workspace)
+    added: list[ContrastivePair] = []
+    skipped_missing_target = 0
+    duplicates = 0
+    for row in rows:
+        if len(added) >= limit:
+            break
+        prompt_val = row.get("input")
+        target_val = row.get("output")
+        if not isinstance(prompt_val, str) or not prompt_val.strip():
+            continue
+        if not isinstance(target_val, str) or not target_val.strip():
+            skipped_missing_target += 1
+            continue
+        negative = f"{negative_prefix} {prompt_val.strip()[:240]}"
+        if negative == target_val.strip():
+            negative = f"{negative_prefix} [baseline]"
+        pair, created = store.add_pair(
+            trait=clean_trait,
+            prompt=prompt_val.strip(),
+            positive_response=target_val.strip(),
+            negative_response=negative,
+            source_dataset_id=dataset_id,
+            source_record_id=str(row.get("record_id") or ""),
+            tags=("imported_dataset", str(row.get("split") or "train")),
+        )
+        if created:
+            added.append(pair)
+        else:
+            duplicates += 1
+    if not added and duplicates == 0:
+        raise StudioError(
+            "DF618",
+            "No usable (input, output) rows found in manifest; add pairs manually or export teacher/source pairs",
+        )
+    return {
+        "dataset_id": dataset_id,
+        "manifest_artifact_id": clean_manifest,
+        "trait": clean_trait,
+        "imported_count": len(added),
+        "duplicate_count": duplicates,
+        "skipped_missing_target": skipped_missing_target,
+        "pairs": [item.to_dict() for item in added],
+    }
+
+
+def export_unsloth_sft_jsonl(
+    workspace: str | Path,
+    *,
+    manifest_artifact_id: str | None = None,
+    records: Sequence[Mapping[str, Any]] | None = None,
+    dataset_name: str | None = None,
+    system_prompt: str = "",
+    output_dir: str | Path | None = None,
+) -> SftExportBundle:
+    """Export Unsloth SFTTrainer-compatible JSONL from a DataForge manifest or explicit rows."""
+    ws = Path(workspace)
+    resolved_name = dataset_name or manifest_artifact_id or "custom_studio_sft"
+    if records is not None:
+        source_rows = list(records)
+    elif manifest_artifact_id:
+        resolved_dataset_id, source_rows = read_dataset_export_rows(ws, manifest_artifact_id)
+        resolved_name = dataset_name or resolved_dataset_id
+    else:
+        raise StudioError("DF618", "Either manifest_artifact_id or records must be provided")
+
+    formatted_lines: list[str] = []
+    for row in source_rows:
+        prompt_val = row.get("input") or row.get("prompt") or row.get("instruction")
+        output_val = row.get("output") or row.get("target") or row.get("response")
+        if not isinstance(prompt_val, str) or not prompt_val.strip():
+            continue
+        if not isinstance(output_val, str) or not output_val.strip():
+            continue
+        messages: list[dict[str, str]] = []
+        if system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt.strip()})
+        messages.append({"role": "user", "content": prompt_val.strip()})
+        messages.append({"role": "assistant", "content": output_val.strip()})
+        formatted_lines.append(
+            json.dumps(
+                {
+                    "instruction": prompt_val.strip(),
+                    "output": output_val.strip(),
+                    "messages": messages,
+                    "source_record_id": row.get("record_id") or row.get("source_record_id"),
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    if not formatted_lines:
+        raise StudioError(
+            "DF812",
+            "No records with both non-empty input and output were found for Unsloth SFT export. Import an SFT pairs file (.jsonl/.csv/.tsv) or paired dataset.",
+        )
+
+    target_dir = Path(output_dir) if output_dir is not None else ws / "studio" / "exports"
+    safe_slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in resolved_name)[:64]
+    out_path = target_dir / f"sft_{safe_slug}.jsonl"
+    body = "\n".join(formatted_lines) + "\n"
+    atomic_write_text(out_path, body)
+    sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    bundle_id = stable_digest(
+        "sft",
+        {"dataset": resolved_name, "sha256": sha256, "count": len(formatted_lines)},
+    )
+    return SftExportBundle(
+        bundle_id=bundle_id,
+        dataset_name=resolved_name,
+        format_version="dataforge.unsloth-sft.v1",
+        record_count=len(formatted_lines),
+        sft_jsonl_path=str(out_path),
+        source_manifest_id=manifest_artifact_id,
+        sha256=sha256,
+    )
+
+
+_MAX_SFT_IMPORT_BYTES = 64 * 1024 * 1024
+_MAX_SFT_IMPORT_ROWS = 200_000
+_INPUT_PAIR_KEYS = ("input", "instruction", "prompt", "source", "ja", "jp", "question", "src")
+_OUTPUT_PAIR_KEYS = ("output", "response", "target", "completion", "vi", "vn", "answer", "tgt")
+
+
+def _extract_sft_pair(row: Mapping[str, Any]) -> tuple[str, str] | None:
+    messages = row.get("messages")
+    if isinstance(messages, list) and messages:
+        system_parts: list[str] = []
+        user_parts: list[str] = []
+        assistant_parts: list[str] = []
+        for msg in messages:
+            if not isinstance(msg, Mapping):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            content = msg.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            if role == "system":
+                system_parts.append(content.strip())
+            elif role == "user":
+                user_parts.append(content.strip())
+            elif role == "assistant":
+                assistant_parts.append(content.strip())
+        if user_parts and assistant_parts:
+            prompt_text = "\n\n".join([*system_parts, "\n\n".join(user_parts)])
+            return prompt_text, assistant_parts[-1]
+
+    lower_map = {
+        str(k).strip().lower(): v
+        for k, v in row.items()
+        if isinstance(k, str)
+    }
+    inp_val = next((lower_map[k] for k in _INPUT_PAIR_KEYS if isinstance(lower_map.get(k), str) and lower_map[k].strip()), None)
+    out_val = next((lower_map[k] for k in _OUTPUT_PAIR_KEYS if isinstance(lower_map.get(k), str) and lower_map[k].strip()), None)
+    if inp_val is None or out_val is None:
+        return None
+    context_val = lower_map.get("context")
+    if isinstance(context_val, str) and context_val.strip():
+        inp_text = f"{inp_val.strip()}\n\n{context_val.strip()}"
+    else:
+        inp_text = inp_val.strip()
+    return inp_text, out_val.strip()
+
+
+def _sanitize_dataset_display_name(raw_name: str) -> str:
+    cleaned = "".join(
+        ch for ch in raw_name
+        if unicodedata.category(ch) not in {"Cc", "Cf", "Cs"}
+    )
+    cleaned = re.sub(r"[\\/:~]+", "_", cleaned).strip(" .")
+    if not cleaned:
+        return "Imported_SFT_Dataset"
+    while len(cleaned.encode("utf-8")) > 400 or len(cleaned) > 120:
+        cleaned = cleaned[:-1]
+    return cleaned.strip() or "Imported_SFT_Dataset"
+
+
+_VI_DIACRITIC_RE = re.compile(
+    r"[ăâđêôơưàáạảãằắặẳẵầấậẩẫèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]",
+    re.IGNORECASE,
+)
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z]+")
+_UNACCENTED_VI_WORDS: frozenset[str] = frozenset(
+    {
+        "toi", "khong", "duoc", "nguoi", "ngay", "nhung", "cua", "mot", "se", "ho",
+        "ban", "lam", "cho", "voi", "nay", "khi", "da", "dang", "rat", "nhieu",
+        "mai", "goi", "biet", "muon", "noi", "den", "di", "ve", "nha", "qua",
+        "nua", "gi", "sao", "roi", "chua", "phai", "cung", "the", "nhu", "de",
+        "tu", "trong", "ngoai", "tren", "duoi",
+    }
+)
+
+
+def _compute_sft_qa_warnings(
+    pairs: Sequence[tuple[str, str]],
+    *,
+    skipped_count: int,
+) -> list[dict[str, Any]]:
+    """Run deterministic pre-flight QA checks on imported (input, output) pairs."""
+    warnings: list[dict[str, Any]] = []
+    if skipped_count > 0:
+        warnings.append(
+            {
+                "code": "SKIPPED_ROWS",
+                "severity": "warning",
+                "count": skipped_count,
+                "message": f"Skipped {skipped_count} invalid or duplicate rows during import.",
+            }
+        )
+
+    length_outliers: list[int] = []
+    for idx, (inp, out) in enumerate(pairs, start=1):
+        in_len = len(inp.strip())
+        out_len = len(out.strip())
+        short_len = max(1, min(in_len, out_len))
+        long_len = max(in_len, out_len)
+        if long_len / short_len >= 5.0 and abs(in_len - out_len) >= 20:
+            length_outliers.append(idx)
+    if length_outliers:
+        warnings.append(
+            {
+                "code": "LENGTH_RATIO_OUTLIER",
+                "severity": "warning",
+                "count": len(length_outliers),
+                "sample_rows": length_outliers[:3],
+                "message": (
+                    f"{len(length_outliers)} pair(s) have >=5x input/output length imbalance "
+                    f"(e.g. rows {length_outliers[:3]})."
+                ),
+            }
+        )
+
+    total = len(pairs)
+    if total > 0:
+        vi_diacritic_count = sum(1 for _, out in pairs if _VI_DIACRITIC_RE.search(out))
+        if vi_diacritic_count / total >= 0.25:
+            unaccented_rows: list[int] = []
+            for idx, (_, out) in enumerate(pairs, start=1):
+                if not out.isascii():
+                    continue
+                tokens = _WORD_TOKEN_RE.findall(out.lower())
+                if len(tokens) >= 3 and sum(1 for tok in tokens if tok in _UNACCENTED_VI_WORDS) >= 2:
+                    unaccented_rows.append(idx)
+            if unaccented_rows:
+                warnings.append(
+                    {
+                        "code": "SUSPECTED_MISSING_VI_DIACRITICS",
+                        "severity": "warning",
+                        "count": len(unaccented_rows),
+                        "sample_rows": unaccented_rows[:3],
+                        "message": (
+                            f"{len(unaccented_rows)} target output(s) look like unaccented Vietnamese "
+                            f"without tone diacritics (e.g. rows {unaccented_rows[:3]})."
+                        ),
+                    }
+                )
+
+    if total < 200:
+        warnings.append(
+            {
+                "code": "SMALL_DATASET",
+                "severity": "info",
+                "count": total,
+                "message": (
+                    f"Dataset has {total} pairs; 500–2,000+ clean pairs are recommended "
+                    "for natural translation generalization."
+                ),
+            }
+        )
+    return warnings
+
+
+def import_sft_pairs_file(
+    workspace: str | Path,
+    source_path: str | Path,
+    *,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    """Import a .jsonl, .csv, or .tsv SFT pairs file directly into a verified M11 dataset."""
+    ws = Path(workspace)
+    target = Path(source_path)
+    try:
+        st = target.lstat()
+    except OSError:
+        raise StudioError("DF102", f"Source file not found: {source_path}") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise StudioError("DF103", "Source must be a regular non-symlink file")
+    suffix = target.suffix.lower()
+    if suffix not in {".jsonl", ".csv", ".tsv"}:
+        raise StudioError("DF103", "Supported SFT pair files are .jsonl, .csv, and .tsv")
+    if st.st_size > _MAX_SFT_IMPORT_BYTES:
+        raise StudioError("DF616", "SFT source file exceeds 64 MiB limit")
+
+    pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    skipped_count = 0
+    try:
+        with target.open("r", encoding="utf-8", errors="strict", newline="") as handle:
+            if suffix == ".jsonl":
+                for raw_line in handle:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if len(pairs) + skipped_count >= _MAX_SFT_IMPORT_ROWS:
+                        raise StudioError("DF616", "SFT source file exceeds maximum row limit")
+                    row = json.loads(line)
+                    if not isinstance(row, Mapping):
+                        skipped_count += 1
+                        continue
+                    pair = _extract_sft_pair(row)
+                    if pair is None or "\x00" in pair[0] or "\x00" in pair[1]:
+                        skipped_count += 1
+                        continue
+                    if pair in seen_pairs:
+                        skipped_count += 1
+                        continue
+                    seen_pairs.add(pair)
+                    pairs.append(pair)
+            else:
+                reader = csv.DictReader(handle, delimiter="\t" if suffix == ".tsv" else ",")
+                for row in reader:
+                    if len(pairs) + skipped_count >= _MAX_SFT_IMPORT_ROWS:
+                        raise StudioError("DF616", "SFT source file exceeds maximum row limit")
+                    pair = _extract_sft_pair(row)
+                    if pair is None or "\x00" in pair[0] or "\x00" in pair[1]:
+                        skipped_count += 1
+                        continue
+                    if pair in seen_pairs:
+                        skipped_count += 1
+                        continue
+                    seen_pairs.add(pair)
+                    pairs.append(pair)
+    except (UnicodeDecodeError, json.JSONDecodeError, csv.Error) as exc:
+        raise StudioError("DF617", f"Malformed SFT input file: {exc}") from None
+
+    if not pairs:
+        raise StudioError(
+            "DF812",
+            "No valid (input, output) pairs found in source file",
+        )
+
+    from dataforge.artifacts.local import LocalArtifactStore
+    from dataforge.artifacts.record_ndjson import RecordNDJSONWriter
+    from dataforge.cli.single_node import init_workspace
+    from dataforge.datasets import DatasetSplitConfig
+    from dataforge.datasets.m11 import (
+        InstructionDatasetStage,
+        M11CandidateInput,
+        M11DatasetExportStage,
+        M11DatasetSplitStage,
+        M11DeterministicQAStage,
+        M11ExportInput,
+        M11SplitInput,
+    )
+    from dataforge.domain.artifact import Artifact
+    from dataforge.domain.record import Record
+    from dataforge.media.models import RecordArtifact
+    from dataforge.state import SQLiteStateRepository
+
+    state_db = ws / "state" / "dataforge.sqlite"
+    artifacts_dir = ws / "artifacts"
+    if not state_db.is_file() or not artifacts_dir.is_dir():
+        init_workspace(ws, state_db=state_db, artifact_root=artifacts_dir)
+
+    store = LocalArtifactStore(artifacts_dir, create=False)
+    suffix_hex = uuid.uuid4().hex[:12]
+    asset_id = f"studio-sft-asset-{suffix_hex}"
+    source_artifact_id = f"studio-sft-source-{suffix_hex}"
+
+    temp = store.put_temp()
+    try:
+        writer = RecordNDJSONWriter(temp)
+        for idx, (inp, out) in enumerate(pairs):
+            writer.write(
+                Record(
+                    f"sft-{idx:06d}",
+                    asset_id,
+                    json.dumps({"instruction": inp, "output": out}, ensure_ascii=False),
+                    (),
+                    {},
+                    {},
+                    {},
+                )
+            )
+    finally:
+        temp.close()
+
+    ref = store.publish_atomic(temp, artifact_id=source_artifact_id)
+    source_artifact = Artifact(
+        artifact_id=ref.artifact_id,
+        content_hash=ref.content_hash,
+        size_bytes=store.stat(ref).size_bytes,
+        media_type="application/x-ndjson",
+        schema_id="dataforge.record.ndjson",
+        schema_version="1",
+        source_asset_id=asset_id,
+        metadata={"record_count": len(pairs), "source_format": suffix.lstrip(".")},
+    )
+    source = RecordArtifact(asset_id, source_artifact, ref, len(pairs))
+
+    candidates, evidence = list(InstructionDatasetStage(store).process([source], None))
+    qa, training = list(
+        M11DeterministicQAStage(store).process([M11CandidateInput(candidates, evidence)], None)
+    )
+    if int(training.artifact.metadata.get("record_count") or 0) == 0:
+        raise StudioError("DF812", "No accepted training pairs remained after QA filtering")
+    split_cfg = DatasetSplitConfig(
+        seed=f"studio-sft-{suffix_hex}",
+        train_basis_points=9000 if len(pairs) >= 20 else 10000,
+        validation_basis_points=500 if len(pairs) >= 20 else 0,
+        test_basis_points=500 if len(pairs) >= 20 else 0,
+    )
+    split = next(
+        M11DatasetSplitStage(store, split_cfg).process(
+            [M11SplitInput(training, qa, candidates, evidence)],
+            None,
+        )
+    )
+    exported = list(
+        M11DatasetExportStage(store).process(
+            [M11ExportInput(training, split, qa, candidates, evidence, source.artifact)],
+            None,
+        )
+    )
+    with SQLiteStateRepository(state_db) as state:
+        for artifact in (
+            source.artifact,
+            candidates.artifact,
+            evidence.artifact,
+            qa.artifact,
+            training.artifact,
+            split.artifact,
+            *(item.artifact for item in exported),
+        ):
+            state.register_artifact(artifact)
+
+    manifest_artifact_id = exported[-1].artifact.artifact_id
+    clean_name = _sanitize_dataset_display_name(display_name or target.stem)
+    review_service = DatasetReviewService(state_db, artifacts_dir)
+    try:
+        detail = review_service.dataset_rename(
+            manifest_artifact_id=manifest_artifact_id,
+            display_name=clean_name,
+        )
+    except DesktopDataError:
+        detail = review_service.dataset_get(manifest_artifact_id=manifest_artifact_id)
+
+    qa_warnings = _compute_sft_qa_warnings(pairs, skipped_count=skipped_count)
+
+    return {
+        "manifest_artifact_id": manifest_artifact_id,
+        "dataset_id": detail.get("dataset_id"),
+        "display_name": detail.get("display_name") or clean_name,
+        "record_count": len(pairs),
+        "accepted_count": int((detail.get("counts") or {}).get("accepted") or training.artifact.metadata.get("record_count") or len(pairs)),
+        "skipped_count": skipped_count,
+        "split_counts": detail.get("split_counts") or {},
+        "source_format": suffix.lstrip("."),
+        "qa_warnings": qa_warnings,
+    }

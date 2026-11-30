@@ -1,0 +1,462 @@
+"""Domain models and 5-pillar consolidation map for Data-Forge v2 Studio."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+ExecutionMode = Literal["colab_api", "notebook_fallback"]
+RunKind = Literal[
+    "finetune",
+    "steering_extract",
+    "steering_eval",
+    "steering_bake",
+    "adapter_eval",
+    "model_export",
+]
+BakeMode = Literal["none", "orthogonalize", "bias_shift"]
+ExportFormat = Literal["hf_merged", "gguf_q4_k_m", "gguf_q8_0", "gguf_f16"]
+
+STUDIO_PILLARS: dict[str, tuple[str, ...]] = {
+    "ingest": (
+        "sources",
+        "connectors",
+        "documents",
+        "subtitles",
+        "media",
+        "segmenters",
+        "video",
+    ),
+    "workbench": (
+        "domain",
+        "pipeline",
+        "executors",
+        "artifacts",
+        "cache",
+        "state",
+        "datasets",
+        "reviews",
+        "studio.pairs",
+    ),
+    "model_studio": (
+        "studio.colab",
+        "studio.finetune",
+        "studio.steering",
+        "studio.service",
+        "students",
+    ),
+    "eval_lab": (
+        "studio.steering",
+        "studio.service",
+    ),
+    "app_shell": (
+        "cli",
+        "desktop",
+    ),
+}
+
+FROZEN_TRACK_B_MODULES: tuple[str, ...] = (
+    "re",
+    "plugins",
+    "parsers",
+    "multiworker",
+    "youtube_inbox",
+)
+
+DEFAULT_BASE_MODELS: tuple[str, ...] = (
+    "unsloth/Qwen3-0.6B-unsloth-bnb-4bit",
+    "unsloth/Qwen2.5-0.5B-Instruct-bnb-4bit",
+    "unsloth/Llama-3.2-1B-Instruct-bnb-4bit",
+    "unsloth/Qwen2.5-3B-Instruct-bnb-4bit",
+    "unsloth/Qwen2.5-7B-Instruct-bnb-4bit",
+    "unsloth/Llama-3.2-3B-Instruct-bnb-4bit",
+    "unsloth/gemma-2-2b-it-bnb-4bit",
+    "facebook/nllb-200-distilled-600M",
+)
+
+
+class StudioError(RuntimeError):
+    """Structured error raised by Data-Forge v2 Studio operations."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def stable_digest(prefix: str, payload: Any) -> str:
+    """Return a deterministic content-addressed identifier."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    digest = hashlib.sha256(encoded).hexdigest()[:16]
+    return f"{prefix}-{digest}"
+
+
+def require_text(value: object, field_name: str, *, max_chars: int = 8192) -> str:
+    """Validate and normalize a required non-empty string."""
+    if not isinstance(value, str):
+        raise StudioError("DF618", f"{field_name} must be a string")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > max_chars or "\x00" in cleaned:
+        raise StudioError("DF618", f"{field_name} is empty or out of bounds")
+    return cleaned
+
+
+_MAX_BATCH_EVAL_PROMPTS = 16
+
+
+def normalize_prompt_batch(prompt: str, prompts: Sequence[str] | None = None) -> list[str]:
+    """Validate and normalize single or multi-prompt eval inputs (max 16)."""
+    clean_primary = require_text(prompt, "prompt", max_chars=8192)
+    if prompts is None:
+        return [clean_primary]
+    if isinstance(prompts, str):
+        raise StudioError("DF618", "prompts must be a sequence of strings")
+    cleaned: list[str] = []
+    for raw_item in prompts:
+        if not isinstance(raw_item, str):
+            raise StudioError("DF618", "Each batch prompt must be a string")
+        stripped = raw_item.strip()
+        if not stripped:
+            continue
+        if len(stripped) > 4096 or "\x00" in stripped:
+            raise StudioError("DF618", "Batch prompt exceeds max length (4096 chars)")
+        cleaned.append(stripped)
+    if len(cleaned) > _MAX_BATCH_EVAL_PROMPTS:
+        raise StudioError(
+            "DF618",
+            f"Batch evaluation supports at most {_MAX_BATCH_EVAL_PROMPTS} prompts per run",
+        )
+    return cleaned or [clean_primary]
+
+
+@dataclass(frozen=True)
+class ContrastivePair:
+    """Positive vs negative behavioral example used to extract steering vectors."""
+
+    pair_id: str
+    trait: str
+    prompt: str
+    positive_response: str
+    negative_response: str
+    source_dataset_id: str | None = None
+    source_record_id: str | None = None
+    tags: tuple[str, ...] = ()
+    created_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pair_id": self.pair_id,
+            "trait": self.trait,
+            "prompt": self.prompt,
+            "positive_response": self.positive_response,
+            "negative_response": self.negative_response,
+            "source_dataset_id": self.source_dataset_id,
+            "source_record_id": self.source_record_id,
+            "tags": list(self.tags),
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> ContrastivePair:
+        return cls(
+            pair_id=require_text(raw.get("pair_id"), "pair_id", max_chars=128),
+            trait=require_text(raw.get("trait"), "trait", max_chars=128),
+            prompt=require_text(raw.get("prompt"), "prompt", max_chars=16384),
+            positive_response=require_text(
+                raw.get("positive_response"), "positive_response", max_chars=16384
+            ),
+            negative_response=require_text(
+                raw.get("negative_response"), "negative_response", max_chars=16384
+            ),
+            source_dataset_id=(
+                str(raw["source_dataset_id"]) if raw.get("source_dataset_id") is not None else None
+            ),
+            source_record_id=(
+                str(raw["source_record_id"]) if raw.get("source_record_id") is not None else None
+            ),
+            tags=tuple(str(item) for item in raw.get("tags", ())),
+            created_at=str(raw.get("created_at") or utc_now_iso()),
+        )
+
+
+@dataclass(frozen=True)
+class SftExportBundle:
+    """Metadata describing an exported Unsloth-ready SFT JSONL file."""
+
+    bundle_id: str
+    dataset_name: str
+    format_version: str
+    record_count: int
+    sft_jsonl_path: str
+    source_manifest_id: str | None
+    sha256: str
+    created_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bundle_id": self.bundle_id,
+            "dataset_name": self.dataset_name,
+            "format_version": self.format_version,
+            "record_count": self.record_count,
+            "sft_jsonl_path": self.sft_jsonl_path,
+            "source_manifest_id": self.source_manifest_id,
+            "sha256": self.sha256,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class ColabConfig:
+    """BYO-account Google Colab execution configuration."""
+
+    client_id: str = ""
+    default_spec: str = "gpu_t4"
+    execution_mode: ExecutionMode = "notebook_fallback"
+    byo_account_only: bool = True
+    keep_alive: bool = False
+    allow_gpu_fallback: bool = False
+
+    def __post_init__(self) -> None:
+        if self.execution_mode not in {"colab_api", "notebook_fallback"}:
+            raise StudioError("DF618", "execution_mode must be colab_api or notebook_fallback")
+        if not self.byo_account_only:
+            raise StudioError("DF618", "byo_account_only must remain true under Google Colab ToS")
+        if not isinstance(self.default_spec, str) or not self.default_spec.strip():
+            raise StudioError("DF618", "default_spec must be a non-empty string")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "client_id": self.client_id,
+            "default_spec": self.default_spec,
+            "execution_mode": self.execution_mode,
+            "byo_account_only": self.byo_account_only,
+            "keep_alive": self.keep_alive,
+            "allow_gpu_fallback": self.allow_gpu_fallback,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> ColabConfig:
+        mode = str(raw.get("execution_mode") or "notebook_fallback")
+        return cls(
+            client_id=str(raw.get("client_id") or "").strip(),
+            default_spec=str(raw.get("default_spec") or "gpu_t4").strip(),
+            execution_mode=mode,  # type: ignore[arg-type]
+            byo_account_only=bool(raw.get("byo_account_only", True)),
+            keep_alive=bool(raw.get("keep_alive", False)),
+            allow_gpu_fallback=bool(raw.get("allow_gpu_fallback", False)),
+        )
+
+
+@dataclass(frozen=True)
+class SteeringVectorArtifact:
+    """Extracted activation/persona/neuron steering vector metadata."""
+
+    vector_id: str
+    trait: str
+    base_model: str
+    target_layers: tuple[int, ...]
+    layer_fraction: float
+    pair_count: int
+    vector_dim: int
+    top_neurons: tuple[dict[str, Any], ...]
+    vector_path: str
+    notebook_path: str | None = None
+    source: str = "colab_or_local"
+    created_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vector_id": self.vector_id,
+            "trait": self.trait,
+            "base_model": self.base_model,
+            "target_layers": list(self.target_layers),
+            "layer_fraction": self.layer_fraction,
+            "pair_count": self.pair_count,
+            "vector_dim": self.vector_dim,
+            "top_neurons": list(self.top_neurons),
+            "vector_path": self.vector_path,
+            "notebook_path": self.notebook_path,
+            "source": self.source,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> SteeringVectorArtifact:
+        return cls(
+            vector_id=require_text(raw.get("vector_id"), "vector_id", max_chars=128),
+            trait=require_text(raw.get("trait"), "trait", max_chars=128),
+            base_model=require_text(raw.get("base_model"), "base_model", max_chars=256),
+            target_layers=tuple(int(x) for x in raw.get("target_layers", ())),
+            layer_fraction=float(raw.get("layer_fraction", 0.6)),
+            pair_count=int(raw.get("pair_count", 0)),
+            vector_dim=int(raw.get("vector_dim", 0)),
+            top_neurons=tuple(dict(item) for item in raw.get("top_neurons", ())),
+            vector_path=str(raw.get("vector_path") or ""),
+            notebook_path=(
+                str(raw["notebook_path"]) if raw.get("notebook_path") is not None else None
+            ),
+            source=str(raw.get("source") or "colab_or_local"),
+            created_at=str(raw.get("created_at") or utc_now_iso()),
+        )
+
+
+@dataclass(frozen=True)
+class SteeringComparisonResult:
+    """Side-by-side Base vs Steered vs Fine-tuned evaluation outcome."""
+
+    vector_id: str
+    prompt: str
+    alpha: float
+    bake_mode: BakeMode
+    base_output: str
+    steered_output: str
+    finetuned_output: str | None
+    trait_score_base: float
+    trait_score_steered: float
+    top_neurons: tuple[dict[str, Any], ...]
+    execution_mode: ExecutionMode
+    mode: str
+    notebook_path: str | None = None
+    script_path: str | None = None
+    batch_results: tuple[dict[str, Any], ...] = ()
+    batch_summary: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vector_id": self.vector_id,
+            "prompt": self.prompt,
+            "alpha": self.alpha,
+            "bake_mode": self.bake_mode,
+            "base_output": self.base_output,
+            "steered_output": self.steered_output,
+            "finetuned_output": self.finetuned_output,
+            "trait_score_base": self.trait_score_base,
+            "trait_score_steered": self.trait_score_steered,
+            "trait_score_delta": round(self.trait_score_steered - self.trait_score_base, 4),
+            "top_neurons": list(self.top_neurons),
+            "execution_mode": self.execution_mode,
+            "mode": self.mode,
+            "notebook_path": self.notebook_path,
+            "script_path": self.script_path,
+            "batch_results": list(self.batch_results),
+            "batch_summary": dict(self.batch_summary) if self.batch_summary is not None else None,
+        }
+
+
+@dataclass(frozen=True)
+class AdapterComparisonResult:
+    """Side-by-side Base vs Fine-tuned LoRA adapter evaluation outcome."""
+
+    run_id: str
+    base_model: str
+    adapter_zip_path: str
+    prompt: str
+    base_output: str
+    finetuned_output: str
+    execution_mode: ExecutionMode
+    mode: str
+    notebook_path: str | None = None
+    script_path: str | None = None
+    train_loss: float | None = None
+    batch_results: tuple[dict[str, Any], ...] = ()
+    batch_summary: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "base_model": self.base_model,
+            "adapter_zip_path": self.adapter_zip_path,
+            "prompt": self.prompt,
+            "base_output": self.base_output,
+            "finetuned_output": self.finetuned_output,
+            "execution_mode": self.execution_mode,
+            "mode": self.mode,
+            "notebook_path": self.notebook_path,
+            "script_path": self.script_path,
+            "train_loss": self.train_loss,
+            "batch_results": list(self.batch_results),
+            "batch_summary": dict(self.batch_summary) if self.batch_summary is not None else None,
+        }
+
+
+@dataclass(frozen=True)
+class StudioRunRecord:
+    """Persisted record of a Fine-tune or Steering run."""
+
+    run_id: str
+    kind: RunKind
+    status: str
+    execution_mode: ExecutionMode
+    base_model: str
+    runtime_spec: str
+    created_at: str
+    updated_at: str
+    config_summary: dict[str, Any] = field(default_factory=dict)
+    artifacts: dict[str, str] = field(default_factory=dict)
+    events: tuple[dict[str, Any], ...] = ()
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "kind": self.kind,
+            "status": self.status,
+            "execution_mode": self.execution_mode,
+            "base_model": self.base_model,
+            "runtime_spec": self.runtime_spec,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "config_summary": dict(self.config_summary),
+            "artifacts": dict(self.artifacts),
+            "events": list(self.events),
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> StudioRunRecord:
+        return cls(
+            run_id=require_text(raw.get("run_id"), "run_id", max_chars=128),
+            kind=str(raw.get("kind") or "finetune"),  # type: ignore[arg-type]
+            status=str(raw.get("status") or "unknown"),
+            execution_mode=str(raw.get("execution_mode") or "notebook_fallback"),  # type: ignore[arg-type]
+            base_model=str(raw.get("base_model") or ""),
+            runtime_spec=str(raw.get("runtime_spec") or "gpu_t4"),
+            created_at=str(raw.get("created_at") or utc_now_iso()),
+            updated_at=str(raw.get("updated_at") or utc_now_iso()),
+            config_summary=dict(raw.get("config_summary") or {}),
+            artifacts={str(k): str(v) for k, v in dict(raw.get("artifacts") or {}).items()},
+            events=tuple(dict(item) for item in raw.get("events", ())),
+            error=str(raw["error"]) if raw.get("error") is not None else None,
+        )
+
+
+def atomic_write_text(path: Any, text: str) -> None:
+    """Atomically write UTF-8 text to disk using a unique temp file."""
+    import os
+    import threading
+    from pathlib import Path
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(target)
+
+
+def filter_tags(tags: Sequence[str] | None) -> tuple[str, ...]:
+    """Normalize optional tag tuples."""
+    if not tags:
+        return ()
+    cleaned = [item.strip() for item in tags if isinstance(item, str) and item.strip()]
+    return tuple(dict.fromkeys(cleaned))

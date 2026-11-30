@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dataforge"
+version = "0.1.0"
+description = "Local-first training data workbench, Google Colab GPU LoRA & Steering Studio, and standalone GGUF/HF model exporter"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+
+[project.scripts]
+dataforge = "dataforge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+dataforge = ["state/migrations/*.sql", "plugins/builtin/*/*.toml"]
+
+[project.optional-dependencies]
+docling = ["docling"]
+unstructured = ["unstructured[docx]"]
+asr = ["faster-whisper==1.2.1", "ctranslate2==4.8.2", "av==18.1.0"]
+nllb = ["torch", "transformers", "sentencepiece", "safetensors"]
