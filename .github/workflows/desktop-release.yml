@@ -226,8 +226,12 @@ jobs:
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.event.inputs.release_tag }}
         run: |
           cd release-assets
+          mkdir -p /tmp/flat-assets
+          find . -type f ! -name 'SHA256SUMS.txt' -exec mv -t /tmp/flat-assets {} +
+          find . -mindepth 1 -delete
+          mv /tmp/flat-assets/* .
+          rmdir /tmp/flat-assets
           ls -lh
-          rm -f SHA256SUMS.txt
           sha256sum * > /tmp/SHA256SUMS.txt
           mv /tmp/SHA256SUMS.txt ./SHA256SUMS.txt
           cat SHA256SUMS.txt
