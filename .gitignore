@@ -7,8 +7,8 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 *.egg-info/
-dist/
-build/
+/dist/
+/build/
 
 # Secrets & local OAuth credentials
 .secrets/
@@ -19,14 +19,14 @@ colab_token.json
 .env
 .env.*
 
-# Local workspaces, artifacts & media
-runtime/
-data/
-cache/
-artifacts/
-jobs/
-handoff/
-models/
+# Local workspaces, artifacts & media (repo-root anchored)
+/runtime/
+/data/
+/cache/
+/artifacts/
+/jobs/
+/handoff/
+/models/
 *.sqlite*
 *.db
 *.mp4

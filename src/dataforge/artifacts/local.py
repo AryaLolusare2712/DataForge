@@ -1,0 +1,144 @@
+import hashlib
+import os
+import tempfile
+import uuid
+from pathlib import Path
+from typing import BinaryIO
+
+from dataforge.domain.artifact import ArtifactRef, ArtifactStat
+
+
+def _sha256(stream: BinaryIO) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+        size += len(chunk)
+    return f"sha256:{digest.hexdigest()}", size
+
+
+class ArtifactCollisionError(RuntimeError):
+    """A published logical artifact ID already contains different bytes."""
+
+
+class _LocalTempArtifactWriter:
+    def __init__(self, path: Path, temp_id: str):
+        self._path = path
+        self._temp_id = temp_id
+        self._file = path.open("w+b")
+        self._closed = False
+
+    @property
+    def temp_id(self) -> str:
+        return self._temp_id
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def write(self, data: bytes) -> int:
+        if self._closed:
+            raise ValueError("temporary Artifact writer is closed")
+        return self._file.write(data)
+
+    def close(self) -> None:
+        if not self._closed:
+            self._file.flush()
+            os.fsync(self._file.fileno())
+            self._file.close()
+            self._closed = True
+
+    def open_for_read(self) -> BinaryIO:
+        if not self._closed:
+            raise ValueError("temporary Artifact writer must be closed first")
+        return self._path.open("rb")
+
+
+class LocalArtifactStore:
+    """Durable local ArtifactStore with immutable atomic publication."""
+
+    def __init__(self, root: Path, *, create: bool = True):
+        self.root = Path(root)
+        root = self.root
+        self.tmp_dir = root / "tmp"
+        self.objects_dir = root / "objects"
+        self.locks_dir = root / "locks"
+        if create:
+            self.tmp_dir.mkdir(parents=True, exist_ok=True)
+            self.objects_dir.mkdir(parents=True, exist_ok=True)
+            self.locks_dir.mkdir(parents=True, exist_ok=True)
+
+    def put_temp(self) -> _LocalTempArtifactWriter:
+        temp_id = uuid.uuid4().hex
+        fd, raw_path = tempfile.mkstemp(prefix=f"{temp_id}-", suffix=".tmp", dir=self.tmp_dir)
+        os.close(fd)
+        return _LocalTempArtifactWriter(Path(raw_path), temp_id)
+
+    def publish_atomic(
+        self,
+        temp: _LocalTempArtifactWriter,
+        *,
+        artifact_id: str,
+    ) -> ArtifactRef:
+        if not isinstance(temp, _LocalTempArtifactWriter):
+            raise TypeError("LocalArtifactStore requires its own temp writer")
+        if not temp.closed:
+            raise ValueError("temporary Artifact writer must be closed first")
+
+        with temp.open_for_read() as source:
+            content_hash, content_size = _sha256(source)
+
+        destination = self._path_for_id(artifact_id)
+        from dataforge.state.locks import artifact_lock
+
+        with artifact_lock(self.locks_dir, artifact_id):
+            if destination.exists():
+                with destination.open("rb") as existing:
+                    existing_hash, existing_size = _sha256(existing)
+                if existing_hash != content_hash or existing_size != content_size:
+                    temp.path.unlink(missing_ok=True)
+                    raise ArtifactCollisionError(
+                        f"published Artifact ID already contains different bytes: {artifact_id}"
+                    )
+                temp.path.unlink(missing_ok=True)
+                return ArtifactRef(artifact_id=artifact_id, content_hash=content_hash)
+
+            os.replace(temp.path, destination)
+            _fsync_directory(self.objects_dir)
+            return ArtifactRef(artifact_id=artifact_id, content_hash=content_hash)
+
+    def open(self, ref: ArtifactRef) -> BinaryIO:
+        return self._path_for_id(ref.artifact_id).open("rb")
+
+    def exists(self, ref: ArtifactRef) -> bool:
+        return self._path_for_id(ref.artifact_id).is_file()
+
+    def hash(self, ref: ArtifactRef) -> str:
+        with self.open(ref) as stream:
+            content_hash, _ = _sha256(stream)
+        return content_hash
+
+    def stat(self, ref: ArtifactRef) -> ArtifactStat:
+        return ArtifactStat(size_bytes=self._path_for_id(ref.artifact_id).stat().st_size)
+
+    def _path_for_id(self, artifact_id: str) -> Path:
+        identity_key = hashlib.sha256(artifact_id.encode("utf-8")).hexdigest()
+        return self.objects_dir / identity_key
+
+
+def _fsync_directory(path: Path) -> None:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
