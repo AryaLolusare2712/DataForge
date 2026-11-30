@@ -579,14 +579,110 @@ def _read_source(
             os.close(fd)
 
 
-def _open_source_fd(root: Path, parts: tuple[str, ...]) -> int:
-    nofollow = getattr(os, "O_NOFOLLOW", None)
-    if nofollow is None:
+def _reject_symlink_or_junction(path: Path, st: os.stat_result) -> None:
+    if stat.S_ISLNK(st.st_mode) or (
+        hasattr(os.path, "isjunction") and os.path.isjunction(path)
+    ):
         raise ConnectorError(
             ConnectorErrorKind.SOURCE_UNSUPPORTED,
-            "local source requires POSIX no-follow file opening",
+            "local source path contains a symbolic link",
             diagnostic_code="DF103",
         )
+
+
+def _open_source_fd_nonposix(root: Path, parts: tuple[str, ...]) -> int:
+    try:
+        current = root
+        current_stat = current.lstat()
+        _reject_symlink_or_junction(current, current_stat)
+        if parts and not stat.S_ISDIR(current_stat.st_mode):
+            raise ConnectorError(
+                ConnectorErrorKind.SOURCE_NOT_FOUND,
+                "local source file was not found",
+                diagnostic_code="DF102",
+            )
+        for index, part in enumerate(parts):
+            current = current / part
+            current_stat = current.lstat()
+            _reject_symlink_or_junction(current, current_stat)
+            if index < len(parts) - 1 and not stat.S_ISDIR(current_stat.st_mode):
+                raise ConnectorError(
+                    ConnectorErrorKind.SOURCE_NOT_FOUND,
+                    "local source file was not found",
+                    diagnostic_code="DF102",
+                )
+    except ConnectorError:
+        raise
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            raise ConnectorError(
+                ConnectorErrorKind.SOURCE_NOT_FOUND,
+                "local source file was not found",
+                diagnostic_code="DF102",
+            ) from None
+        raise ConnectorError(
+            ConnectorErrorKind.MATERIALIZATION_FAILED,
+            "local source file could not be opened safely",
+            diagnostic_code="DF111",
+        ) from None
+
+    if not stat.S_ISREG(current_stat.st_mode):
+        raise ConnectorError(
+            ConnectorErrorKind.SOURCE_UNSUPPORTED,
+            "local source target is not a regular file",
+            diagnostic_code="DF103",
+        )
+    try:
+        source_fd = os.open(current, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            raise ConnectorError(
+                ConnectorErrorKind.SOURCE_NOT_FOUND,
+                "local source file was not found",
+                diagnostic_code="DF102",
+            ) from None
+        raise ConnectorError(
+            ConnectorErrorKind.MATERIALIZATION_FAILED,
+            "local source file could not be opened safely",
+            diagnostic_code="DF111",
+        ) from None
+    try:
+        opened = os.fstat(source_fd)
+        rechecked = current.lstat()
+    except OSError:
+        os.close(source_fd)
+        raise ConnectorError(
+            ConnectorErrorKind.MATERIALIZATION_FAILED,
+            "local source file could not be inspected safely",
+            diagnostic_code="DF111",
+        ) from None
+    if not stat.S_ISREG(opened.st_mode):
+        os.close(source_fd)
+        raise ConnectorError(
+            ConnectorErrorKind.SOURCE_UNSUPPORTED,
+            "local source target is not a regular file",
+            diagnostic_code="DF103",
+        )
+    if (
+        stat.S_ISLNK(rechecked.st_mode)
+        or (hasattr(os.path, "isjunction") and os.path.isjunction(current))
+        or (rechecked.st_ino and opened.st_ino and rechecked.st_ino != opened.st_ino)
+        or (rechecked.st_dev and opened.st_dev and rechecked.st_dev != opened.st_dev)
+    ):
+        os.close(source_fd)
+        raise ConnectorError(
+            ConnectorErrorKind.SOURCE_UNSUPPORTED,
+            "local source path contains a symbolic link",
+            diagnostic_code="DF103",
+        )
+    return source_fd
+
+
+def _open_source_fd(root: Path, parts: tuple[str, ...]) -> int:
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    o_directory = getattr(os, "O_DIRECTORY", None)
+    if nofollow is None or o_directory is None or os.name != "posix":
+        return _open_source_fd_nonposix(root, parts)
     close_on_exec = getattr(os, "O_CLOEXEC", 0)
     nonblocking = getattr(os, "O_NONBLOCK", 0)
     parent_fd: int | None = None
