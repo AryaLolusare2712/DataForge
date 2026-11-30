@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -35,7 +36,7 @@ def _encoded_rustflags(
 def _path_patterns(paths: dict[str, Path]) -> list[tuple[str, bytes]]:
     priority = ("repository", "cargo_home", "build_venv", "temp", "home")
     return [
-        (name, str(paths[name]).rstrip("/").encode())
+        (name, str(paths[name]).rstrip("/\\").encode())
         for name in priority
         if name in paths
     ]
@@ -179,20 +180,62 @@ def _verify_adhoc_signature(app: Path) -> None:
         raise SystemExit("Generated DataForge.app does not have the expected ad-hoc signature")
 
 
+def _clean_bundle_glob(directory: Path, pattern: str, bundle_root: Path) -> None:
+    for item in directory.glob(pattern):
+        _remove_generated(item, bundle_root)
+
+
+def _scan_paths(targets: list[Path], paths: dict[str, Path], extra_findings: list[tuple[str, str]] = ()) -> None:
+    findings: list[tuple[str, str]] = []
+    for root in targets:
+        findings.extend(_scan_tree(root, paths))
+    findings.extend(extra_findings)
+    if findings:
+        summary = ", ".join(f"{name}:{kind}" for name, kind in findings[:20])
+        raise SystemExit("Owner/build path found in release contents: " + summary)
+    print("NO OWNER-SPECIFIC ABSOLUTE PATHS FOUND IN THE BOUNDED RELEASE ARTIFACT SCAN")
+
+
+def _bundles_for_system(system: str) -> str:
+    if system == "Darwin":
+        return "app,dmg"
+    if system == "Windows":
+        return "nsis,msi"
+    if system == "Linux":
+        return "deb,appimage"
+    raise SystemExit(f"Unsupported desktop release platform: {system}")
+
+
+def _resolve_build_python(build_venv: Path, system: str) -> Path:
+    if system == "Windows":
+        return build_venv / "Scripts" / "python.exe"
+    return build_venv / "bin" / "python"
+
+
+def _npm_command(system: str) -> str:
+    if system == "Windows":
+        return shutil.which("npm.cmd") or shutil.which("npm") or "npm.cmd"
+    return shutil.which("npm") or "npm"
+
+
 def main() -> int:
+    system = platform.system()
+    bundles = _bundles_for_system(system)
     desktop = Path(__file__).resolve().parents[1]
     repository = _absolute(desktop.parents[1])
     home = _absolute(Path.home())
     cargo_home = _absolute(os.environ.get("CARGO_HOME", home / ".cargo"))
-    temp = _absolute(os.environ.get("TMPDIR", "/tmp"))
+    temp = _absolute(
+        os.environ.get("TMPDIR") or os.environ.get("TEMP") or tempfile.gettempdir()
+    )
     build_venv = desktop / ".venv"
-    build_python = build_venv / "bin" / "python"
+    build_python = _resolve_build_python(build_venv, system)
     tauri_root = desktop / "src-tauri"
     bundle_root = tauri_root / "target" / "release" / "bundle"
     app = bundle_root / "macos" / "DataForge.app"
     dmg_root = bundle_root / "dmg"
 
-    if os.name != "posix" or not build_python.is_file():
+    if not build_python.is_file():
         raise SystemExit("Run the pinned D7 sidecar bootstrap before release packaging")
     conflicting = (
         "CARGO_ENCODED_RUSTFLAGS",
@@ -203,40 +246,44 @@ def main() -> int:
         raise SystemExit("Clear custom Rust flag environment variables before the canonical build")
 
     bundle_root.mkdir(parents=True, exist_ok=True)
-    if app.exists() or app.is_symlink():
-        _remove_generated(app, bundle_root)
-    for old_dmg in dmg_root.glob("DataForge*.dmg"):
-        _remove_generated(old_dmg, bundle_root)
+    if system == "Darwin":
+        if app.exists() or app.is_symlink():
+            _remove_generated(app, bundle_root)
+        _clean_bundle_glob(dmg_root, "DataForge*.dmg", bundle_root)
+    elif system == "Windows":
+        _clean_bundle_glob(bundle_root / "nsis", "*.exe", bundle_root)
+        _clean_bundle_glob(bundle_root / "msi", "*.msi", bundle_root)
+    elif system == "Linux":
+        _clean_bundle_glob(bundle_root / "deb", "*.deb", bundle_root)
+        _clean_bundle_glob(bundle_root / "appimage", "*.AppImage", bundle_root)
 
     environment = os.environ.copy()
     environment["HOME"] = str(home)
     environment["CARGO_HOME"] = str(cargo_home)
     environment["TMPDIR"] = str(temp)
-    environment["CARGO_NET_OFFLINE"] = "true"
-    environment["npm_config_offline"] = "true"
+    if os.environ.get("DATAFORGE_DESKTOP_ALLOW_ONLINE") != "1":
+        environment["CARGO_NET_OFFLINE"] = "true"
+        environment["npm_config_offline"] = "true"
+    if system == "Linux":
+        environment.setdefault("APPIMAGE_EXTRACT_AND_RUN", "1")
     environment["DATAFORGE_DESKTOP_BUILD_PYTHON"] = str(build_python)
     environment["CARGO_ENCODED_RUSTFLAGS"] = _encoded_rustflags(
         home=home, temp=temp, cargo_home=cargo_home, repository=repository
     )
     command = [
-        "npm",
+        _npm_command(system),
         "run",
         "tauri",
         "--",
         "build",
         "--ci",
         "--bundles",
-        "app,dmg",
+        bundles,
     ]
     completed = subprocess.run(command, cwd=desktop, env=environment, check=False)
     if completed.returncode:
         return completed.returncode
 
-    dmgs = sorted(dmg_root.glob("DataForge*.dmg"))
-    if not app.is_dir() or len(dmgs) != 1:
-        raise SystemExit("Canonical build did not produce exactly one app and one DataForge DMG")
-    _verify_adhoc_signature(app)
-    print("Generated DataForge.app: strict ad-hoc signature PASS")
     paths = {
         "home": home,
         "repository": repository,
@@ -244,17 +291,41 @@ def main() -> int:
         "build_venv": _absolute(build_venv),
         "temp": temp,
     }
-    findings = _scan_tree(app, paths)
-    findings.extend(
-        (f"DMG/{name}", kind) for name, kind in _scan_dmg(dmgs[0], paths, app)
-    )
-    if findings:
-        summary = ", ".join(f"{name}:{kind}" for name, kind in findings[:20])
-        raise SystemExit("Owner/build path found in release contents: " + summary)
 
-    print("NO OWNER-SPECIFIC ABSOLUTE PATHS FOUND IN THE BOUNDED RELEASE ARTIFACT SCAN")
-    print(f"App: {app}")
-    print(f"DMG: {dmgs[0]}")
+    if system == "Darwin":
+        dmgs = sorted(dmg_root.glob("DataForge*.dmg"))
+        if not app.is_dir() or len(dmgs) != 1:
+            raise SystemExit("Canonical build did not produce exactly one app and one DataForge DMG")
+        _verify_adhoc_signature(app)
+        print("Generated DataForge.app: strict ad-hoc signature PASS")
+        dmg_findings = [
+            (f"DMG/{name}", kind) for name, kind in _scan_dmg(dmgs[0], paths, app)
+        ]
+        _scan_paths([app], paths, dmg_findings)
+        print(f"App: {app}")
+        print(f"DMG: {dmgs[0]}")
+        return 0
+
+    sidecar_dir = tauri_root / "sidecar" / "dist" / "dataforge-sidecar"
+    if system == "Windows":
+        exes = sorted((bundle_root / "nsis").glob("*.exe"))
+        msis = sorted((bundle_root / "msi").glob("*.msi"))
+        if not exes or not msis:
+            raise SystemExit("Windows build did not produce NSIS .exe and MSI .msi installers")
+        desktop_bin = tauri_root / "target" / "release" / "dataforge-desktop.exe"
+        _scan_paths([desktop_bin, sidecar_dir], paths)
+        for artifact in (*exes, *msis):
+            print(f"Windows installer: {artifact}")
+        return 0
+
+    debs = sorted((bundle_root / "deb").glob("*.deb"))
+    appimages = sorted((bundle_root / "appimage").glob("*.AppImage"))
+    if not debs or not appimages:
+        raise SystemExit("Linux build did not produce DEB and AppImage installers")
+    desktop_bin = tauri_root / "target" / "release" / "dataforge-desktop"
+    _scan_paths([desktop_bin, sidecar_dir], paths)
+    for artifact in (*debs, *appimages):
+        print(f"Linux package: {artifact}")
     return 0
 
 

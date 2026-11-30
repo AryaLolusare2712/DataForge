@@ -5,11 +5,11 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/rikkurea-boop/DataForge?color=brightgreen)](https://github.com/rikkurea-boop/DataForge/releases)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![Desktop](https://img.shields.io/badge/macOS-Apple_Silicon-black.svg)](docs/DESKTOP_RELEASE.md)
+[![Desktop](https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows%20%7C%20Linux-black.svg)](docs/DESKTOP_RELEASE.md)
 
 **DataForge** is a desktop app and CLI for preparing training datasets, fine-tuning and steering open-weight models, and exporting standalone checkpoints — running on your own machine (**Apple Silicon, NVIDIA GPU, CPU**) or on **Google Colab**.
 
-[Releases](https://github.com/rikkurea-boop/DataForge/releases) · [Architecture](docs/ARCHITECTURE.md) · [Desktop Build Guide](docs/DESKTOP_RELEASE.md)
+[Releases](https://github.com/rikkurea-boop/DataForge/releases) · [Architecture](docs/ARCHITECTURE.md) · [Desktop Build Guide](docs/DESKTOP_RELEASE.md) · [AI Agent Guide](AGENTS.md)
 
 ---
 
@@ -26,18 +26,21 @@
 
 ## Installation
 
-### Desktop App (macOS Apple Silicon)
+### Desktop App (macOS, Windows & Linux)
 
-Download `DataForge_0.1.0_aarch64.dmg` from [GitHub Releases](https://github.com/rikkurea-boop/DataForge/releases).  
-*Note: The open-source build is ad-hoc signed — on first launch, right-click `DataForge.app` → **Open**.*
+Installers are built natively per OS via [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) and published on [GitHub Releases](https://github.com/rikkurea-boop/DataForge/releases) (or built locally from source):
+
+- **macOS (Apple Silicon `arm64`):** Download `DataForge_0.1.0_aarch64.dmg`. *The open-source build is ad-hoc signed — on first launch, right-click `DataForge.app` → **Open**.*
+- **Windows (`x64`):** Download the NSIS `.exe` setup or `.msi` installer (when attached to the release) or build natively on Windows from source; WebView2 Bootstrapper is included.
+- **Linux (`x64` / `arm64`):** Download `.deb` (`sudo apt install ./DataForge_*.deb`) or `.AppImage` (`chmod +x` and run) when attached to the release, or build natively on Linux from source.
 
 ### CLI & Python Package
 
-Requires **Python 3.11+**:
+Requires **Python 3.11+** (works natively on **macOS**, **Linux**, and **Windows**):
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install .
 ```
 
@@ -107,12 +110,12 @@ Exported `hf_merged` directories can be loaded directly with `mlx_lm` or convert
 
 ## Build from Source
 
-Requires Node.js, Rust, and Python 3.12 (see [`docs/DESKTOP_RELEASE.md`](docs/DESKTOP_RELEASE.md)):
+Requires Node.js, Rust, and Python 3.12.14 on the target OS (**macOS**, **Windows**, or **Linux**, see [`docs/DESKTOP_RELEASE.md`](docs/DESKTOP_RELEASE.md)):
 
 ```bash
 cd apps/desktop
 npm ci
-sh scripts/bootstrap_sidecar_build_env.sh
+python3 scripts/bootstrap_sidecar_build_env.py   # Windows: python scripts\bootstrap_sidecar_build_env.py
 npm run build:release
 ```
 
@@ -122,12 +125,13 @@ npm run build:release
 
 - **Local credentials:** OAuth secrets and tokens are stored only in `<workspace>/.secrets/` (`0600`) and redacted from logs and diagnostics.
 - **Direct BYO-account Colab:** Connects directly to your own Google account with automatic VM shutdown after jobs finish.
-- **Isolated runtime:** `DataForge.app` bundles only pure Python stdlib; uninstalling the app leaves your workspaces and exported models intact.
+- **Isolated runtime:** The packaged desktop app bundles only pure Python stdlib; uninstalling the app leaves your workspaces and exported models intact.
 
 ---
 
 ## Documentation & License
 
+- [AI Agent Operation Guide (`AGENTS.md`)](AGENTS.md) — Step-by-step Desktop tab manual, CLI `--json` flags, `StudioService` API, and error recovery
 - [Architecture & Technical Reference](docs/ARCHITECTURE.md)
-- [macOS Desktop Build & Release Guide](docs/DESKTOP_RELEASE.md)
+- [Cross-Platform Desktop Build & Release Guide](docs/DESKTOP_RELEASE.md)
 - Licensed under [Apache License 2.0](LICENSE)

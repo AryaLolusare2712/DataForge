@@ -587,6 +587,22 @@ def _open_browser_url(url: str) -> None:
             return
         except OSError:
             pass
+    elif sys.platform == "win32":
+        try:
+            os.startfile(url)  # type: ignore[attr-defined]
+            return
+        except (AttributeError, OSError):
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            subprocess.Popen(
+                ["/usr/bin/xdg-open", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return
+        except OSError:
+            pass
     webbrowser.open(url)
 
 

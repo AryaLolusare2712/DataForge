@@ -25,6 +25,9 @@ const URL_IMPORT_TIMEOUT: Duration = Duration::from_secs(900);
 const PLUGIN_INSTALL_TIMEOUT: Duration = Duration::from_secs(1800);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const SIDE_CAR_DIR: &str = "dataforge-sidecar";
+#[cfg(target_os = "windows")]
+const SIDE_CAR_EXECUTABLE: &str = "dataforge-sidecar.exe";
+#[cfg(not(target_os = "windows"))]
 const SIDE_CAR_EXECUTABLE: &str = "dataforge-sidecar";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -783,10 +786,51 @@ impl Sidecar {
         if !executable.is_file() {
             return Err(BridgeFault("DF620"));
         }
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .env_clear()
             .env("PYTHONNOUSERSITE", "1")
-            .env("PYTHONUTF8", "1")
+            .env("PYTHONUTF8", "1");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+
+            for key in [
+                "SYSTEMROOT",
+                "WINDIR",
+                "TEMP",
+                "TMP",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "USERPROFILE",
+                "COMSPEC",
+                "PATHEXT",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+            command.creation_flags(0x0800_0000);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            for key in [
+                "HOME",
+                "TMPDIR",
+                "XDG_DATA_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_RUNTIME_DIR",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "LANG",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1484,7 +1528,15 @@ fn save_workspace_preference(
     })
     .map_err(|_| DesktopDiagnostic::new("DF629"))?;
     let result = fs::write(&temporary, bytes)
-        .and_then(|()| fs::rename(&temporary, &path))
+        .and_then(|()| {
+            #[cfg(target_os = "windows")]
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+            fs::rename(&temporary, &path)
+        })
         .map_err(|_| DesktopDiagnostic::new("DF629"));
     if result.is_err() {
         let _ = fs::remove_file(temporary);

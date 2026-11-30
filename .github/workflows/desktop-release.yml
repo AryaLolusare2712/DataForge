@@ -1,0 +1,199 @@
+name: Desktop Release (macOS / Windows / Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional tag to create or update GitHub Release assets (e.g. v0.1.1)
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Build (${{ matrix.os_label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            os_label: macos-arm64
+            artifact_name: dataforge-macos-arm64
+            bundle_globs: |
+              apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          - os: windows-latest
+            os_label: windows-x64
+            artifact_name: dataforge-windows-x64
+            bundle_globs: |
+              apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+              apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+          - os: ubuntu-22.04
+            os_label: linux-x64
+            artifact_name: dataforge-linux-x64
+            bundle_globs: |
+              apps/desktop/src-tauri/target/release/bundle/deb/*.deb
+              apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux WebKitGTK & AppImage dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            squashfs-tools \
+            libfuse2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup uv & Python 3.12.14
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12.14"
+
+      - name: Install frontend npm dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Prefetch Cargo crates
+        working-directory: apps/desktop
+        run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Bootstrap pinned sidecar build environment
+        working-directory: apps/desktop
+        run: uv run --python 3.12.14 --no-project python scripts/bootstrap_sidecar_build_env.py
+
+      - name: Build & verify native desktop installers
+        working-directory: apps/desktop
+        env:
+          NO_STRIP: "true"
+        run: uv run --python 3.12.14 --no-project python scripts/build_release.py
+
+      - name: Smoke-test frozen native sidecar (hello + workspace.init + source.ingest_file + shutdown)
+        shell: bash
+        run: |
+          uv run --python 3.12.14 --no-project python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import uuid
+          from pathlib import Path
+
+          exe_name = "dataforge-sidecar.exe" if os.name == "nt" else "dataforge-sidecar"
+          sidecar = Path("apps/desktop/src-tauri/sidecar/dist/dataforge-sidecar") / exe_name
+          assert sidecar.is_file(), f"missing frozen sidecar: {sidecar}"
+
+          def send(proc, obj):
+              raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+              proc.stdin.write(len(raw).to_bytes(4, "big", signed=False) + raw)
+              proc.stdin.flush()
+
+          def recv(proc):
+              hdr = proc.stdout.read(4)
+              assert len(hdr) == 4, f"truncated header: {hdr!r}"
+              size = int.from_bytes(hdr, "big", signed=False)
+              body = proc.stdout.read(size)
+              assert len(body) == size, "truncated body"
+              return json.loads(body.decode("utf-8"))
+
+          with tempfile.TemporaryDirectory() as tmp:
+              ws = Path(tmp) / "ws"
+              ws.mkdir()
+              sample = Path(tmp) / "hello.txt"
+              sample.write_text("Hello DataForge cross-platform smoke test.\n", encoding="utf-8")
+
+              proc = subprocess.Popen(
+                  [str(sidecar)],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+              )
+              send(proc, {"protocol": "dataforge.desktop.v1", "type": "hello"})
+              ready = recv(proc)
+              assert ready.get("type") == "ready", ready
+
+              for method, payload in [
+                  ("workspace.init", {"workspace": str(ws)}),
+                  ("source.ingest_file", {"workspace": str(ws), "source": str(sample)}),
+                  ("shutdown", {}),
+              ]:
+                  req_id = str(uuid.uuid4())
+                  send(
+                      proc,
+                      {
+                          "protocol": "dataforge.desktop.v1",
+                          "type": "request",
+                          "id": req_id,
+                          "method": method,
+                          "payload": payload,
+                      },
+                  )
+                  resp = recv(proc)
+                  assert resp.get("id") == req_id and resp.get("ok") is True, resp
+
+              rc = proc.wait(timeout=15)
+              assert rc == 0, f"sidecar exited with {rc}: {proc.stderr.read().decode('utf-8', 'replace')}"
+              print("Frozen sidecar smoke test PASSED on", os.name)
+          PY
+
+      - name: Upload built desktop installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.bundle_globs }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS.txt & upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.event.inputs.release_tag }}
+        run: |
+          cd release-assets
+          ls -lh
+          rm -f SHA256SUMS.txt
+          sha256sum * > /tmp/SHA256SUMS.txt
+          mv /tmp/SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "${{ github.sha }}" --title "DataForge $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" * --clobber

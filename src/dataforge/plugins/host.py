@@ -786,28 +786,59 @@ class PluginHost:
             pass
 
     @staticmethod
+    def _plugin_subprocess_env() -> dict[str, str]:
+        env = {
+            "HOME": str(Path.home()),
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+        }
+        optional_keys = (
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+        )
+        for key in optional_keys:
+            if value := os.environ.get(key):
+                env[key] = value
+        return env
+
+    @staticmethod
+    def _spawn_process(command: list[str], *, cwd: Path) -> subprocess.Popen[bytes]:
+        popen_kwargs: dict[str, object] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "cwd": cwd,
+            "env": PluginHost._plugin_subprocess_env(),
+            "close_fds": True,
+            "start_new_session": os.name == "posix",
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            process = subprocess.Popen(command, **popen_kwargs)  # type: ignore[arg-type]
+            process._dataforge_new_session = os.name == "posix"  # type: ignore[attr-defined]
+            return process
+        except OSError:
+            raise PluginError("process_start_failed") from None
+
+    @staticmethod
     def _spawn(entrypoint: str) -> subprocess.Popen[bytes]:
         if getattr(sys, "frozen", False):
             command = [sys.executable, "--plugin-runtime", entrypoint]
         else:
             command = [sys.executable, "-m", "dataforge.desktop", "--plugin-runtime", entrypoint]
-        env = {
-            "HOME": str(Path.home()), "PATH": os.environ.get("PATH", ""),
-            "PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
-        }
-        if os.environ.get("TMPDIR"):
-            env["TMPDIR"] = os.environ["TMPDIR"]
-        try:
-            process = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=Path(__file__).resolve().parents[2], env=env, close_fds=True,
-                start_new_session=os.name == "posix",
-            )
-            process._dataforge_new_session = os.name == "posix"  # type: ignore[attr-defined]
-            return process
-        except OSError:
-            raise PluginError("process_start_failed") from None
+        return PluginHost._spawn_process(command, cwd=Path(__file__).resolve().parents[2])
 
     @staticmethod
     def _spawn_python(manifest, info, runtime: Path, environment: Path) -> subprocess.Popen[bytes]:
@@ -822,22 +853,7 @@ class PluginHost:
                 manifest.entrypoint, str(runtime), str(environment),
                 ",".join(manifest.capabilities),
             ]
-        env = {
-            "HOME": str(Path.home()), "PATH": os.environ.get("PATH", ""),
-            "PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
-        }
-        if os.environ.get("TMPDIR"):
-            env["TMPDIR"] = os.environ["TMPDIR"]
-        try:
-            process = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=runtime, env=env, close_fds=True, start_new_session=os.name == "posix",
-            )
-            process._dataforge_new_session = os.name == "posix"  # type: ignore[attr-defined]
-            return process
-        except OSError:
-            raise PluginError("process_start_failed") from None
+        return PluginHost._spawn_process(command, cwd=runtime)
 
     @staticmethod
     def _send(stream: BinaryIO | None, value: dict[str, object]) -> None:

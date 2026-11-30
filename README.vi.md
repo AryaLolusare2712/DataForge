@@ -5,11 +5,11 @@
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/rikkurea-boop/DataForge?color=brightgreen)](https://github.com/rikkurea-boop/DataForge/releases)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![Desktop](https://img.shields.io/badge/macOS-Apple_Silicon-black.svg)](docs/DESKTOP_RELEASE.md)
+[![Desktop](https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows%20%7C%20Linux-black.svg)](docs/DESKTOP_RELEASE.md)
 
 **DataForge** là ứng dụng desktop và CLI hỗ trợ chuẩn bị dữ liệu huấn luyện, tinh chỉnh và điều chỉnh hành vi mô hình mã nguồn mở, đồng thời xuất mô hình độc lập — chạy trên **máy cá nhân (Apple Silicon, NVIDIA GPU, CPU)** hoặc **Google Colab**.
 
-[Bản phát hành](https://github.com/rikkurea-boop/DataForge/releases) · [Kiến trúc hệ thống](docs/ARCHITECTURE.md) · [Hướng dẫn build Desktop](docs/DESKTOP_RELEASE.md)
+[Bản phát hành](https://github.com/rikkurea-boop/DataForge/releases) · [Kiến trúc hệ thống](docs/ARCHITECTURE.md) · [Hướng dẫn build Desktop](docs/DESKTOP_RELEASE.md) · [Hướng dẫn cho AI Agent](AGENTS.md)
 
 ---
 
@@ -26,18 +26,21 @@
 
 ## Cài đặt
 
-### Ứng dụng Desktop (macOS Apple Silicon)
+### Ứng dụng Desktop (macOS, Windows & Linux)
 
-Tải `DataForge_0.1.0_aarch64.dmg` tại [GitHub Releases](https://github.com/rikkurea-boop/DataForge/releases).  
-*Lưu ý: Bản mã nguồn mở ký ad-hoc — lần mở đầu tiên hãy chuột phải `DataForge.app` → **Open**.*
+Bộ cài từng hệ điều hành được build trực tiếp qua [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) và phát hành tại [GitHub Releases](https://github.com/rikkurea-boop/DataForge/releases) (hoặc tự build từ mã nguồn):
+
+- **macOS (Apple Silicon `arm64`):** Tải `DataForge_0.1.0_aarch64.dmg`. *Bản mã nguồn mở ký ad-hoc — lần mở đầu tiên chuột phải `DataForge.app` → **Open**.*
+- **Windows (`x64`):** Tải bộ cài NSIS `.exe` hoặc `.msi` (khi được đính kèm trên Release) hoặc build trực tiếp trên Windows từ mã nguồn; có sẵn WebView2 Bootstrapper.
+- **Linux (`x64` / `arm64`):** Tải `.deb` (`sudo apt install ./DataForge_*.deb`) hoặc `.AppImage` (`chmod +x` rồi chạy) khi được đính kèm trên Release, hoặc build trực tiếp trên Linux từ mã nguồn.
 
 ### CLI & Gói Python
 
-Yêu cầu **Python 3.11+**:
+Yêu cầu **Python 3.11+** (chạy trực tiếp trên **macOS**, **Linux** và **Windows**):
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install .
 ```
 
@@ -107,12 +110,12 @@ Thư mục `hf_merged` đã xuất có thể dùng trực tiếp với `mlx_lm` 
 
 ## Build từ mã nguồn
 
-Yêu cầu Node.js, Rust và Python 3.12 (xem [`docs/DESKTOP_RELEASE.md`](docs/DESKTOP_RELEASE.md)):
+Yêu cầu Node.js, Rust và Python 3.12.14 trên hệ điều hành đích (**macOS**, **Windows** hoặc **Linux**, xem [`docs/DESKTOP_RELEASE.md`](docs/DESKTOP_RELEASE.md)):
 
 ```bash
 cd apps/desktop
 npm ci
-sh scripts/bootstrap_sidecar_build_env.sh
+python3 scripts/bootstrap_sidecar_build_env.py   # Windows: python scripts\bootstrap_sidecar_build_env.py
 npm run build:release
 ```
 
@@ -122,12 +125,13 @@ npm run build:release
 
 - **Thông tin xác thực ở lại máy bạn:** Khóa OAuth và token chỉ lưu trong `<workspace>/.secrets/` (`0600`), tự động ẩn khỏi log và chẩn đoán.
 - **Kết nối thẳng tài khoản Colab cá nhân:** Không qua máy chủ trung gian; tự động tắt GPU VM sau khi hoàn tất.
-- **Tách biệt môi trường chạy:** `DataForge.app` chỉ đóng gói thư viện chuẩn Python; gỡ ứng dụng không ảnh hưởng đến workspace và mô hình đã xuất.
+- **Tách biệt môi trường chạy:** Ứng dụng Desktop chỉ đóng gói thư viện chuẩn Python; gỡ ứng dụng không ảnh hưởng đến workspace và mô hình đã xuất.
 
 ---
 
 ## Tài liệu & Giấy phép
 
+- [Hướng dẫn vận hành cho AI Agent (`AGENTS.md`)](AGENTS.md) — Chỉ dẫn từng tab trên Desktop, lệnh CLI `--json`, API `StudioService` và xử lý mã lỗi
 - [Kiến trúc & Tài liệu kỹ thuật](docs/ARCHITECTURE.md)
-- [Hướng dẫn build & phát hành Desktop macOS](docs/DESKTOP_RELEASE.md)
+- [Hướng dẫn build & phát hành Desktop đa nền tảng](docs/DESKTOP_RELEASE.md)
 - Phát hành theo giấy phép [Apache License 2.0](LICENSE)

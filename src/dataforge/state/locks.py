@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import hashlib
+import os
 import time
 from pathlib import Path
 from types import TracebackType
@@ -10,12 +12,28 @@ from .repository import StateBusyError
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - exercised only on non-POSIX hosts
+except ImportError:  # pragma: no cover - exercised on non-POSIX hosts
     fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - exercised on Windows hosts
+    msvcrt = None
 
 
 class RunLockBusyError(StateBusyError):
     """Another local process owns the requested run lock."""
+
+
+def _is_msvcrt_busy(exc: OSError) -> bool:
+    if isinstance(exc, (BlockingIOError, PermissionError)):
+        return True
+    return exc.errno in {
+        errno.EACCES,
+        errno.EAGAIN,
+        getattr(errno, "EDEADLK", errno.EACCES),
+        getattr(errno, "EDEADLOCK", errno.EACCES),
+    }
 
 
 class LocalFileLock:
@@ -28,14 +46,26 @@ class LocalFileLock:
         self._file = None
 
     def acquire(self) -> Self:
-        if fcntl is None:
-            raise StateBusyError("unsupported-lock-backend: POSIX advisory locks unavailable")
+        if fcntl is None and msvcrt is None:
+            raise StateBusyError(
+                "unsupported-lock-backend: no supported local file lock backend available"
+            )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         file = self.path.open("a+b")
+        if fcntl is None and msvcrt is not None:
+            file.seek(0, os.SEEK_END)
+            if file.tell() == 0:
+                file.write(b"\x00")
+                file.flush()
         deadline = time.monotonic() + self.timeout
         while True:
             try:
-                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if fcntl is not None:
+                    fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    assert msvcrt is not None
+                    file.seek(0)
+                    msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
                 self._file = file
                 return self
             except BlockingIOError:
@@ -43,7 +73,13 @@ class LocalFileLock:
                     file.close()
                     raise RunLockBusyError(f"local lock is busy: {self.path.name}")
                 time.sleep(self.poll_interval)
-            except OSError:
+            except OSError as exc:
+                if fcntl is None and msvcrt is not None and _is_msvcrt_busy(exc):
+                    if time.monotonic() >= deadline:
+                        file.close()
+                        raise RunLockBusyError(f"local lock is busy: {self.path.name}")
+                    time.sleep(self.poll_interval)
+                    continue
                 file.close()
                 raise
 
@@ -51,7 +87,11 @@ class LocalFileLock:
         if self._file is None:
             return
         try:
-            fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
         finally:
             self._file.close()
             self._file = None

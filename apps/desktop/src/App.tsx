@@ -181,6 +181,8 @@ const stepGroupHeadings: Record<StepGroup, TranslationKey> = {
   system: "nav.system",
 };
 
+const DEFAULT_OPEN_TABS: RouteId[] = ["home", "sources", "datasets", "studio", "eval"];
+
 const themeKey = "dataforge.desktop.theme";
 
 const routeKeys: Record<RouteId, { label: TranslationKey; description: TranslationKey; emptyTitle: TranslationKey; emptyBody: TranslationKey }> = {
@@ -259,6 +261,11 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     diagnostics: <><path d="M4 12h3l2-6 4 12 2-6h5" /><circle cx="12" cy="12" r="9" /></>,
     settings: <><circle cx="12" cy="12" r="3" /><path d="m19.4 15 .1.1 1.1 1.8-1.7 2.9-2.1-.5a8 8 0 0 1-1.7 1l-.4 2.2h-3.4l-.4-2.2a8 8 0 0 1-1.7-1l-2.1.5-1.7-2.9 1.1-1.8A8 8 0 0 1 6 13l-2-1 1-3.3 2.2-.2a8 8 0 0 1 1-1.7l-.6-2.1 3-1.7 1.7 1.3a8 8 0 0 1 2 0l1.7-1.3 3 1.7-.6 2.1a8 8 0 0 1 1 1.7l2.2.2 1 3.3-2 1a8 8 0 0 1-.3 2Z" transform="translate(-1 -1) scale(.92)" /></>,
     chevron: <path d="m9 18 6-6-6-6" />,
+    close: <path d="M6 6l12 12M18 6 6 18" />,
+    plus: <path d="M12 5v14M5 12h14" />,
+    folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
+    brand: <><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" /><path d="M4 7.5 12 12l8-4.5" /><path d="M12 12v9" /></>,
+    sidebar: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></>,
     spark: <><path d="m12 3 1.6 6.4L20 11l-6.4 1.6L12 19l-1.6-6.4L4 11l6.4-1.6L12 3Z" /><path d="m19 16 .7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z" /></>,
   };
 
@@ -268,6 +275,12 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
 function AppShell() {
   const { t, language, setLanguage } = useI18n();
   const [active, setActive] = useState<RouteId>(currentRoute);
+  const [openTabs, setOpenTabs] = useState<RouteId[]>(() => {
+    const initial = currentRoute();
+    return DEFAULT_OPEN_TABS.includes(initial) ? [...DEFAULT_OPEN_TABS] : [...DEFAULT_OPEN_TABS, initial];
+  });
+  const [tabMenuOpen, setTabMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [theme, setTheme] = useState<Theme>(readTheme);
   const [backend, setBackend] = useState<BackendStatus>({ state: "starting", diagnostic: null });
   const [workspace, setWorkspace] = useState<WorkspaceResult>({ state: "not_selected" });
@@ -290,6 +303,7 @@ function AppShell() {
   const route = routes.find((item) => item.id === active) ?? routes[0];
   const headingRef = useRef<HTMLHeadingElement>(null);
   const previousView = useRef<string | null>(null);
+  const tabMenuRef = useRef<HTMLDivElement>(null);
   const showingOnboarding = active === "home" && onboardingStep !== null;
   const routeLabel = t(routeKeys[route.id].label);
   const helpRoute = (route.id === "home" ? "overview" : route.id === "sources" ? "import" : route.id) as HelpRoute;
@@ -363,6 +377,34 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
+    setOpenTabs((prev) => (prev.includes(active) ? prev : [...prev, active]));
+  }, [active]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const isEditable = target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b" && !isEditable) {
+        event.preventDefault();
+        setSidebarCollapsed((prev) => !prev);
+      } else if (event.key === "Escape") {
+        setTabMenuOpen(false);
+      }
+    };
+    const onPointerDown = (event: MouseEvent) => {
+      if (tabMenuRef.current && !tabMenuRef.current.contains(event.target as Node)) {
+        setTabMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onPointerDown);
+    };
+  }, []);
+
+  useEffect(() => {
     const view = `${active}:${showingOnboarding ? onboardingStep : "app"}`;
     if (previousView.current !== null && previousView.current !== view) {
       headingRef.current?.focus();
@@ -382,6 +424,35 @@ function AppShell() {
   }, [theme]);
 
   const link = (id: RouteId) => `#/${id}`;
+  const closedRoutes = routes.filter((item) => !openTabs.includes(item.id));
+  const tabMenuRoutes = closedRoutes.length > 0 ? closedRoutes : routes;
+
+  function navigateTo(id: RouteId) {
+    window.location.hash = `#/${id}`;
+    setActive(id);
+    setOpenTabs((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    setTabMenuOpen(false);
+  }
+
+  function closeTab(id: RouteId) {
+    if (openTabs.length <= 1) return;
+    const idx = openTabs.indexOf(id);
+    const nextTabs = openTabs.filter((item) => item !== id);
+    setOpenTabs(nextTabs);
+    if (active === id) {
+      const nextId = nextTabs[Math.min(idx, nextTabs.length - 1)] ?? "home";
+      window.location.hash = `#/${nextId}`;
+      setActive(nextId);
+    }
+  }
+
+  function cycleTheme() {
+    setTheme((prev) => (prev === "system" ? "light" : prev === "light" ? "dark" : "system"));
+  }
+
+  function toggleLanguage() {
+    setLanguage(language === "en" ? "vi" : "en");
+  }
 
   async function runAction(action: () => Promise<void>) {
     if (busy) return;
@@ -508,13 +579,12 @@ function AppShell() {
   }
 
   return (
-    <div className="desktop-shell">
-      <aside className="sidebar" aria-label={t("app.localWorkspace")}>
+    <div className={`desktop-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+      <aside className={`sidebar${sidebarCollapsed ? " collapsed" : ""}`} aria-label={t("app.localWorkspace")}>
         <a className="brand" href={link("home")} aria-label={t("nav.overview")}>
-          <span className="brand-mark" aria-hidden="true"><span /></span>
+          <span className="brand-mark" aria-hidden="true"><Icon name="brand" size={16} /></span>
           <span className="brand-copy">
             <span className="brand-name">DataForge</span>
-            <span className="brand-caption">{t("app.localWorkstation")}</span>
           </span>
         </a>
 
@@ -524,7 +594,6 @@ function AppShell() {
             <strong>{serviceStateLabel(backend.state, t)}</strong>
             <span>{backend.state === "connected" ? workspace.state === "valid" ? workspace.displayName ?? t("status.workspaceReady") : workspaceStateLabel(workspace.state, t) : t("status.openDiagnostics")}</span>
           </span>
-          <span className="connection-indicator" aria-hidden="true" />
         </div>
 
         <nav className="primary-nav" aria-label={t("app.mainNavigation")}>
@@ -554,10 +623,6 @@ function AppShell() {
         </nav>
 
         <div className="sidebar-bottom">
-          <div className="local-note">
-            <span className="local-note-icon"><Icon name="spark" size={16} /></span>
-            <p><strong>{t("app.onThisDevice")}</strong><br />{t("app.noRemoteService")}</p>
-          </div>
           <div className="sidebar-footer">
             <span className="footer-mark">DF</span>
             <span>{t("app.desktopShell")} <span className="version-label">0.1</span></span>
@@ -568,18 +633,107 @@ function AppShell() {
       </aside>
 
       <main className="main-panel">
-        <header className="topbar">
-          <div className="breadcrumb" aria-label={t("app.currentLocation")}>
-            <span>DataForge</span><Icon name="chevron" size={14} /><strong>{routeLabel}</strong>
+        <header className="editor-tabs-bar">
+          <button
+            type="button"
+            className="sidebar-toggle"
+            aria-label={t("app.toggleSidebar")}
+            title="⌘B"
+            aria-expanded={!sidebarCollapsed}
+            onClick={() => setSidebarCollapsed((prev) => !prev)}
+          >
+            <Icon name="sidebar" size={16} />
+          </button>
+
+          <div className="editor-tabs-list" role="tablist" aria-label={t("app.openTabs")}>
+            {openTabs.map((tabId) => {
+              const tabRoute = routes.find((item) => item.id === tabId) ?? routes[0];
+              const tabLabel = t(routeKeys[tabId].label);
+              return (
+                <div key={tabId} className={`editor-tab${active === tabId ? " active" : ""}`}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={active === tabId}
+                    className="editor-tab-trigger"
+                    onClick={() => navigateTo(tabId)}
+                  >
+                    <Icon name={tabRoute.icon} size={13} />
+                    <span>{tabLabel}</span>
+                  </button>
+                  {openTabs.length > 1 && (
+                    <button
+                      type="button"
+                      className="editor-tab-close"
+                      aria-label={t("app.closeTab", { label: tabLabel })}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        closeTab(tabId);
+                      }}
+                    >
+                      <Icon name="close" size={11} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
+
+          <div className="editor-tab-add-wrap" ref={tabMenuRef}>
+            <button
+              type="button"
+              className="editor-tab-add"
+              aria-label={t("app.newTab")}
+              aria-expanded={tabMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setTabMenuOpen((prev) => !prev)}
+            >
+              <Icon name="plus" size={13} />
+            </button>
+            {tabMenuOpen && (
+              <div className="editor-tab-menu" role="menu" aria-label={t("app.newTab")}>
+                {tabMenuRoutes.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="menuitem"
+                    className={`editor-tab-menu-item${active === item.id ? " active" : ""}`}
+                    onClick={() => navigateTo(item.id)}
+                  >
+                    <Icon name={item.icon} size={13} />
+                    <span>{t(routeKeys[item.id].label)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="topbar-right">
             <span className="local-badge"><span aria-hidden="true" />{t("app.localWorkspace")}</span>
             <span className="topbar-divider" aria-hidden="true" />
-            <a className="topbar-settings" href={link("settings")} aria-label={t("app.openSettings")}>
-              <Icon name="settings" size={17} />
-            </a>
+            <button
+              type="button"
+              className="topbar-settings"
+              aria-label={t("app.openSettings")}
+              onClick={() => navigateTo("settings")}
+            >
+              <Icon name="settings" size={16} />
+            </button>
           </div>
         </header>
+
+        <div className="breadcrumb-bar" aria-label={t("app.currentLocation")}>
+          <div className="breadcrumb">
+            <span>DataForge</span>
+            <Icon name="chevron" size={12} />
+            <span>{t(stepGroupHeadings[route.stepGroup])}</span>
+            <Icon name="chevron" size={12} />
+            <strong>{routeLabel}</strong>
+          </div>
+          {workspace.state === "valid" && workspace.displayName && (
+            <span className="topbar-workspace-pill">{workspace.displayName}</span>
+          )}
+        </div>
 
         <div className="page-scroll">
           <section className="page-heading">
@@ -589,7 +743,6 @@ function AppShell() {
               <p className="page-subtitle">{showingOnboarding ? t("onboarding.subtitle") : t(routeKeys[route.id].description)}</p>
             </div>
             <div className="page-heading-actions">
-              {route.id === "home" && <span className="heading-orbit" aria-hidden="true"><Icon name="spark" size={26} /></span>}
               <button className="help-trigger" type="button" aria-label={t("help.open")} title={t("help.open")} onClick={() => setHelpOpen(true)}>?</button>
             </div>
           </section>
@@ -631,9 +784,21 @@ function AppShell() {
           ) : route.id === "export" ? (
             <ExportPage ready={workspace.state === "valid" && backend.state === "connected"} />
           ) : route.id === "studio" ? (
-            <ModelStudioPage ready={workspace.state === "valid" && backend.state === "connected"} />
+            <ModelStudioPage
+              ready={workspace.state === "valid" && backend.state === "connected"}
+              workspace={workspace}
+              backend={backend}
+              onChooseWorkspace={chooseWorkspace}
+              onInitializeWorkspace={initializeWorkspace}
+            />
           ) : route.id === "eval" ? (
-            <EvalLabPage ready={workspace.state === "valid" && backend.state === "connected"} />
+            <EvalLabPage
+              ready={workspace.state === "valid" && backend.state === "connected"}
+              workspace={workspace}
+              backend={backend}
+              onChooseWorkspace={chooseWorkspace}
+              onInitializeWorkspace={initializeWorkspace}
+            />
           ) : route.id === "settings" ? (
             <SettingsPage theme={theme} setTheme={setTheme} language={language} setLanguage={setLanguage} />
           ) : route.id === "diagnostics" ? (
@@ -647,6 +812,48 @@ function AppShell() {
             <span>{t("app.localInterface")}</span><span className="footer-spacer" />
             <span className="footer-copyright">{t("app.builtForFocusedWork")}</span>
           </footer>
+        </div>
+
+        <div className="statusbar">
+          <div className="statusbar-left">
+            <button
+              type="button"
+              className={`statusbar-workspace${workspace.state === "valid" ? " is-valid" : ""}`}
+              aria-label={t("statusbar.switchWorkspace")}
+              disabled={backend.state !== "connected"}
+              onClick={() => void chooseWorkspace("open")}
+            >
+              <Icon name="folder" size={12} />
+              <span>{workspace.state === "valid" && workspace.displayName ? workspace.displayName : t("statusbar.noWorkspace")}</span>
+            </button>
+            <span className={`statusbar-engine statusbar-engine-${backend.state}`}>
+              <span className="statusbar-dot" aria-hidden="true" />
+              {backend.state === "connected"
+                ? t("statusbar.engineConnected")
+                : backend.state === "starting"
+                  ? t("statusbar.engineStarting")
+                  : t("statusbar.engineAttention")}
+            </span>
+          </div>
+          <div className="statusbar-right">
+            <button
+              type="button"
+              className="statusbar-item"
+              aria-label={t("statusbar.toggleLanguage")}
+              onClick={toggleLanguage}
+            >
+              {language.toUpperCase()}
+            </button>
+            <button
+              type="button"
+              className="statusbar-item"
+              aria-label={t("statusbar.cycleTheme")}
+              onClick={cycleTheme}
+            >
+              <span aria-hidden="true">{theme === "system" ? "Auto" : theme === "light" ? "Light" : "Dark"}</span>
+            </button>
+            <span className="statusbar-version">DataForge 0.1</span>
+          </div>
         </div>
       </main>
     </div>
@@ -724,14 +931,6 @@ function HomePage({
           </div>
           {workspace.state === "missing" && <button className="secondary-action" type="button" onClick={onInitializeWorkspace}>{t("home.createWorkspace")}</button>}
         </div>
-        <div className="welcome-art" aria-hidden="true">
-          <div className="art-grid" />
-          <div className="art-orbit orbit-one" />
-          <div className="art-orbit orbit-two" />
-          <div className="art-core"><span>DF</span></div>
-          <div className="art-node node-one" /><div className="art-node node-two" /><div className="art-node node-three" />
-        </div>
-        <div className="welcome-corner" aria-hidden="true">{t("home.localBadge")}</div>
       </section>
 
       <section className="section-block" aria-labelledby="start-heading">

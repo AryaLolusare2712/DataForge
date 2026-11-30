@@ -1485,21 +1485,38 @@ class DesktopAdapter:
             command = [sys.executable, "-m", "dataforge.desktop", "--capability-worker"]
         environment = {
             key: os.environ[key]
-            for key in ("HOME", "PATH", "TMPDIR", "APPDATA", "XDG_DATA_HOME", "LANG")
+            for key in (
+                "HOME",
+                "PATH",
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "USERPROFILE",
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "PATHEXT",
+                "XDG_DATA_HOME",
+                "LANG",
+            )
             if key in os.environ
         }
         environment.update(PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
         if not getattr(sys, "frozen", False):
             environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
-        return subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=environment,
-            cwd=Path(__file__).resolve().parents[2],
-            close_fds=True,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "env": environment,
+            "cwd": Path(__file__).resolve().parents[2],
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return subprocess.Popen(command, **popen_kwargs)
 
     def _service(self, workspace: Path):
         from dataforge.multiworker.service import MultiworkerService

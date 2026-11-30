@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   DesktopIpcError,
   desktopIpc,
+  type BackendStatus,
   type StudioAdapterComparison,
   type StudioBakeMode,
   type StudioColabSpec,
@@ -17,9 +18,81 @@ import {
   type StudioStreamBakeResult,
   type StudioStreamSurgeryMode,
   type StudioVector,
+  type WorkspaceResult,
 } from "./desktopIpc";
 import { useI18n, type TranslationKey } from "./i18n";
 import { VectorInspectorSection, WeightInspectorSection } from "./WeightVectorInspector";
+
+export interface StudioPageProps {
+  ready: boolean;
+  workspace?: WorkspaceResult;
+  backend?: BackendStatus;
+  onChooseWorkspace?: () => void;
+  onInitializeWorkspace?: () => void;
+}
+
+function ColabCell({
+  index,
+  status = "idle",
+  ariaLabelledBy,
+  className,
+  children,
+}: {
+  index: number;
+  status?: "idle" | "active" | "done";
+  ariaLabelledBy?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      className={`colab-cell${className ? ` ${className}` : ""}`}
+      aria-labelledby={ariaLabelledBy}
+    >
+      <div className="colab-gutter" aria-hidden="true">
+        <span className={`colab-play colab-play-${status}`}>
+          {status === "done" ? "✓" : "▶"}
+        </span>
+        <span className="colab-index">[{index}]</span>
+      </div>
+      <div className="colab-cell-body">{children}</div>
+    </section>
+  );
+}
+
+function NotebookToolbar<T extends string>({
+  tabs,
+  active,
+  onSelect,
+  ariaLabel,
+  runtimeBadge,
+}: {
+  tabs: { id: T; label: string }[];
+  active: T;
+  onSelect: (id: T) => void;
+  ariaLabel: string;
+  runtimeBadge: string;
+}) {
+  return (
+    <div className="studio-notebook-bar">
+      <div className="notebook-tabs" role="tablist" aria-label={ariaLabel}>
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={active === tab.id}
+            className={`notebook-tab${active === tab.id ? " active" : ""}`}
+            onClick={() => onSelect(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+      <span className="notebook-runtime-pill">{runtimeBadge}</span>
+    </div>
+  );
+}
 
 const MODEL_PRESETS = [
   { id: "unsloth/Qwen3-0.6B-unsloth-bnb-4bit", labelKey: "studio.modelPresetTinyQwen3" },
@@ -110,7 +183,13 @@ function formatRunStatus(status: string, t: (key: TranslationKey) => string): st
   return keyMap[status] ? t(keyMap[status]) : status;
 }
 
-export function ModelStudioPage({ ready }: { ready: boolean }) {
+export function ModelStudioPage({
+  ready,
+  workspace,
+  backend,
+  onChooseWorkspace,
+  onInitializeWorkspace,
+}: StudioPageProps) {
   const { t } = useI18n();
   const [overview, setOverview] = useState<StudioOverview | null>(null);
   const [specs, setSpecs] = useState<StudioColabSpec[]>([]);
@@ -119,6 +198,7 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showColabConfig, setShowColabConfig] = useState(true);
+  const [activeCell, setActiveCell] = useState<"all" | "runtime" | "finetune" | "steering" | "runs">("all");
   const colabInitRef = useRef(false);
 
   // Colab & Local Compute config
@@ -225,18 +305,64 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
 
   if (!ready) {
     return (
-      <section className="d5-panel">
+      <ColabCell index={1} status="idle">
         <p className="d5-empty">{t("empty.studio.body")}</p>
-      </section>
+        {onChooseWorkspace && (
+          <div className="studio-empty-actions">
+            <button
+              className="primary-action"
+              type="button"
+              onClick={onChooseWorkspace}
+              disabled={backend ? backend.state !== "connected" : false}
+            >
+              {t("home.openWorkspace")}
+            </button>
+            {workspace?.state === "missing" && onInitializeWorkspace && (
+              <button
+                className="secondary-action"
+                type="button"
+                onClick={onInitializeWorkspace}
+              >
+                {t("home.createWorkspace")}
+              </button>
+            )}
+          </div>
+        )}
+      </ColabCell>
     );
   }
 
+  const hasRuns = (overview?.runs.length ?? 0) > 0;
+  const studioTabs: { id: "all" | "runtime" | "finetune" | "steering" | "runs"; label: string }[] = [
+    { id: "all", label: t("studio.cellAll") },
+    { id: "runtime", label: t("studio.cellRuntime") },
+    { id: "finetune", label: t("studio.cellFinetune") },
+    { id: "steering", label: t("studio.cellSteering") },
+    ...(hasRuns ? [{ id: "runs" as const, label: t("studio.cellRuns") }] : []),
+  ];
+  const studioRuntimeBadge =
+    executionMode === "local"
+      ? (localProbe?.accelerator?.toUpperCase() || "LOCAL")
+      : (overview?.colab.connected ? "COLAB GPU" : "COLAB");
+
   return (
     <div className="studio-stack">
+      <NotebookToolbar
+        tabs={studioTabs}
+        active={activeCell}
+        onSelect={setActiveCell}
+        ariaLabel={t("studio.cellsAria")}
+        runtimeBadge={studioRuntimeBadge}
+      />
       {notice && <div className="source-result" role="status">{notice}</div>}
       {errorMsg && <div className="action-error" role="alert">{errorMsg}</div>}
 
-      <section className="d5-panel" aria-labelledby="colab-bridge-title">
+      {(activeCell === "all" || activeCell === "runtime") && (
+      <ColabCell
+        index={1}
+        status={executionMode === "local" || overview?.colab.connected ? "done" : "active"}
+        ariaLabelledBy="colab-bridge-title"
+      >
         <div className="d5-toolbar">
           <div>
             <h2 id="colab-bridge-title">{t("studio.colabTitle")}</h2>
@@ -470,9 +596,15 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
             )}
           </div>
         )}
-      </section>
+      </ColabCell>
+      )}
 
-      <section className="d5-panel" aria-labelledby="unsloth-ft-title">
+      {(activeCell === "all" || activeCell === "finetune") && (
+      <ColabCell
+        index={2}
+        status={hasCompletedFinetune ? "done" : manifestId ? "active" : "idle"}
+        ariaLabelledBy="unsloth-ft-title"
+      >
         <div className="d5-toolbar">
           <div>
             <h2 id="unsloth-ft-title">{t("studio.finetuneTitle")}</h2>
@@ -603,10 +735,17 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
             </div>
           </>
         )}
-      </section>
+      </ColabCell>
+      )}
 
-      <details className="d5-panel d5-advanced studio-optional-panel" open={pairs.length > 0}>
-        <summary>{t("studio.optionalSteeringSummary")}</summary>
+      {(activeCell === "all" || activeCell === "steering") && (
+      <ColabCell
+        index={3}
+        status={(overview?.vectors.length ?? 0) > 0 ? "done" : pairs.length > 0 ? "active" : "idle"}
+        ariaLabelledBy="steering-extract-title"
+      >
+        <details className="d5-advanced studio-optional-panel" open={pairs.length > 0}>
+          <summary>{t("studio.optionalSteeringSummary")}</summary>
         <div className="d5-toolbar">
           <div>
             <h2 id="steering-extract-title">{t("studio.steeringTitle")}</h2>
@@ -718,10 +857,16 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
             ))}
           </ul>
         )}
-      </details>
+        </details>
+      </ColabCell>
+      )}
 
-      {(overview?.runs.length ?? 0) > 0 && (
-        <section className="d5-panel" aria-labelledby="studio-runs-title">
+      {hasRuns && (activeCell === "all" || activeCell === "runs") && (
+        <ColabCell
+          index={4}
+          status={hasActiveRun ? "active" : "done"}
+          ariaLabelledBy="studio-runs-title"
+        >
           <div className="d5-toolbar">
             <h2 id="studio-runs-title">{t("studio.recentRuns")}</h2>
             <div className="welcome-actions-row">
@@ -828,13 +973,19 @@ export function ModelStudioPage({ ready }: { ready: boolean }) {
               );
             })}
           </ul>
-        </section>
+        </ColabCell>
       )}
     </div>
   );
 }
 
-export function EvalLabPage({ ready }: { ready: boolean }) {
+export function EvalLabPage({
+  ready,
+  workspace,
+  backend,
+  onChooseWorkspace,
+  onInitializeWorkspace,
+}: StudioPageProps) {
   const { t } = useI18n();
   const [vectors, setVectors] = useState<StudioVector[]>([]);
   const [finetuneRuns, setFinetuneRuns] = useState<StudioRun[]>([]);
@@ -867,6 +1018,7 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
   const [streamingBusy, setStreamingBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [activeCell, setActiveCell] = useState<"all" | "adapters" | "surgery" | "steering" | "export">("all");
 
   const refreshOverview = useCallback(async (preserveError = false) => {
     try {
@@ -1047,9 +1199,30 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
 
   if (!ready) {
     return (
-      <section className="d5-panel">
+      <ColabCell index={1} status="idle">
         <p className="d5-empty">{t("empty.eval.body")}</p>
-      </section>
+        {onChooseWorkspace && (
+          <div className="studio-empty-actions">
+            <button
+              className="primary-action"
+              type="button"
+              onClick={onChooseWorkspace}
+              disabled={backend ? backend.state !== "connected" : false}
+            >
+              {t("home.openWorkspace")}
+            </button>
+            {workspace?.state === "missing" && onInitializeWorkspace && (
+              <button
+                className="secondary-action"
+                type="button"
+                onClick={onInitializeWorkspace}
+              >
+                {t("home.createWorkspace")}
+              </button>
+            )}
+          </div>
+        )}
+      </ColabCell>
     );
   }
 
@@ -1065,11 +1238,31 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
   const effectiveExportVectorId = exportIsSeq2Seq ? "" : exportVectorId;
   const adapterBatchRows = adapterComparison?.batch_results ?? [];
   const steeringBatchRows = comparison?.batch_results ?? [];
+  const evalTabs: { id: "all" | "adapters" | "surgery" | "steering" | "export"; label: string }[] = [
+    { id: "all", label: t("studio.cellAll") },
+    { id: "adapters", label: t("eval.cellAdapters") },
+    { id: "surgery", label: t("eval.cellSurgery") },
+    { id: "steering", label: t("eval.cellSteering") },
+    { id: "export", label: t("eval.cellExport") },
+  ];
 
   return (
     <div className="studio-stack">
+      <NotebookToolbar
+        tabs={evalTabs}
+        active={activeCell}
+        onSelect={setActiveCell}
+        ariaLabel={t("eval.cellsAria")}
+        runtimeBadge={`${downloadedAdapters.length} adapters · ${vectors.length} vectors`}
+      />
       {errorMsg && <div className="action-error" role="alert">{errorMsg}</div>}
-      <section className="d5-panel" aria-labelledby="eval-adapters-title">
+      {(activeCell === "all" || activeCell === "adapters") && (
+      <>
+      <ColabCell
+        index={1}
+        status={adapterComparison ? "done" : selectableAdapters.length > 0 ? "active" : "idle"}
+        ariaLabelledBy="eval-adapters-title"
+      >
         <h2 id="eval-adapters-title">{t("eval.adaptersTitle")}</h2>
         {downloadedAdapters.length === 0 ? (
           <p className="d5-subcopy">{t("eval.adaptersEmpty")}</p>
@@ -1220,7 +1413,7 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
             )}
           </>
         )}
-      </section>
+      </ColabCell>
       <WeightInspectorSection
         runs={finetuneRuns}
         selectedAdapterRunId={selectedRunId}
@@ -1228,7 +1421,14 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
         onAdapterEdited={(id) => setSelectedRunId(id)}
         busy={busy}
       />
-      <section className="d5-panel" aria-labelledby="stream-surgery-title">
+      </>
+      )}
+      {(activeCell === "all" || activeCell === "surgery") && (
+      <ColabCell
+        index={2}
+        status={streamResult ? "done" : streamingBusy ? "active" : "idle"}
+        ariaLabelledBy="stream-surgery-title"
+      >
         <div className="d5-toolbar">
           <div>
             <h2 id="stream-surgery-title">{t("eval.streamSurgeryTitle")}</h2>
@@ -1379,8 +1579,15 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
             )}
           </div>
         )}
-      </section>
-      <section className="d5-panel" aria-labelledby="eval-controls-title">
+      </ColabCell>
+      )}
+      {(activeCell === "all" || activeCell === "steering") && (
+      <>
+      <ColabCell
+        index={3}
+        status={comparison ? "done" : selectedVectorId ? "active" : "idle"}
+        ariaLabelledBy="eval-controls-title"
+      >
         <h2 id="eval-controls-title">{t("eval.controlsTitle")}</h2>
         <div className="studio-form-grid">
           <label className="studio-field">
@@ -1452,7 +1659,7 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
             {t("eval.runCompare")}
           </button>
         </div>
-      </section>
+      </ColabCell>
       <VectorInspectorSection
         selectedVectorId={selectedVectorId}
         onOverviewChanged={refreshOverview}
@@ -1537,8 +1744,15 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
           )}
         </section>
       )}
+      </>
+      )}
 
-      <section className="d5-panel" aria-labelledby="eval-export-title">
+      {(activeCell === "all" || activeCell === "export") && (
+      <ColabCell
+        index={4}
+        status={exportResult ? "done" : exportRunId || effectiveExportVectorId ? "active" : "idle"}
+        ariaLabelledBy="eval-export-title"
+      >
         <div className="d5-toolbar">
           <div>
             <h2 id="eval-export-title">{t("eval.exportTitle")}</h2>
@@ -1670,7 +1884,8 @@ export function EvalLabPage({ ready }: { ready: boolean }) {
             </div>
           </div>
         )}
-      </section>
+      </ColabCell>
+      )}
     </div>
   );
 }

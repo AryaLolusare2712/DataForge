@@ -211,6 +211,44 @@ def _safe_remove_generated(path: Path, target_root: Path) -> None:
         path.unlink()
 
 
+def _sidecar_binary_name(system: str | None = None) -> str:
+    resolved = system or platform.system()
+    return "dataforge-sidecar.exe" if resolved == "Windows" else "dataforge-sidecar"
+
+
+def _requirements_path(desktop_root: Path, system: str | None = None) -> Path:
+    resolved = system or platform.system()
+    if resolved == "Windows":
+        return desktop_root / "sidecar-build-requirements.windows.txt"
+    if resolved == "Linux":
+        return desktop_root / "sidecar-build-requirements.linux.txt"
+    return desktop_root / "sidecar-build-requirements.txt"
+
+
+def _venv_python(desktop_root: Path, system: str | None = None) -> Path:
+    resolved = system or platform.system()
+    if resolved == "Windows":
+        return desktop_root / ".venv" / "Scripts" / "python.exe"
+    return desktop_root / ".venv" / "bin" / "python"
+
+
+def _validate_supported_platform(
+    system: str | None = None, machine: str | None = None
+) -> None:
+    resolved_sys = system or platform.system()
+    resolved_arch = (machine or platform.machine()).lower()
+    supported: dict[str, set[str]] = {
+        "Darwin": {"arm64", "aarch64", "x86_64", "amd64"},
+        "Windows": {"amd64", "x86_64", "arm64", "aarch64"},
+        "Linux": {"x86_64", "amd64", "aarch64", "arm64"},
+    }
+    allowed_arches = supported.get(resolved_sys)
+    if allowed_arches is None or resolved_arch not in allowed_arches:
+        raise SystemExit(
+            f"Unsupported packaged sidecar host target: {resolved_sys} {resolved_arch}"
+        )
+
+
 def main() -> int:
     desktop_root = Path(__file__).resolve().parents[1]
     repository_root = desktop_root.parents[1]
@@ -219,15 +257,15 @@ def main() -> int:
     migrations = repository_root / "src" / "dataforge" / "state" / "migrations"
     builtin_plugins = repository_root / "src" / "dataforge" / "plugins" / "builtin"
     entrypoint = repository_root / "src" / "dataforge" / "desktop" / "__main__.py"
-    requirements = desktop_root / "sidecar-build-requirements.txt"
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise SystemExit("D7 packaged sidecar build requires macOS arm64")
+    current_system = platform.system()
+    requirements = _requirements_path(desktop_root, current_system)
+    _validate_supported_platform(current_system, platform.machine())
     if not migrations.is_dir() or not builtin_plugins.is_dir() or not entrypoint.is_file():
         raise SystemExit("DataForge package resources are missing")
 
     pins = _read_pins(requirements)
     python = os.environ.get("DATAFORGE_DESKTOP_BUILD_PYTHON") or str(
-        desktop_root / ".venv" / "bin" / "python"
+        _venv_python(desktop_root, current_system)
     )
     if not Path(python).is_absolute() or not Path(python).is_file():
         raise SystemExit("Create the pinned sidecar build venv before packaging")
@@ -285,8 +323,8 @@ def main() -> int:
         return completed.returncode
 
     staged_bundle = staging_root / "dataforge-sidecar"
-    binary = staged_bundle / "dataforge-sidecar"
-    if not binary.is_file() or not os.access(binary, os.X_OK):
+    binary = staged_bundle / _sidecar_binary_name(current_system)
+    if not binary.is_file() or (current_system != "Windows" and not os.access(binary, os.X_OK)):
         raise SystemExit("PyInstaller did not create the fixed executable")
     size = sum(path.stat().st_size for path in staged_bundle.rglob("*") if path.is_file())
     if size > MAX_SIDECAR_BYTES:

@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
-    "build:sidecar": "python3 scripts/build_sidecar.py",
-    "build:release": "python3 scripts/build_release.py",
+    "build:sidecar": "node scripts/run_python.mjs scripts/build_sidecar.py",
+    "build:release": "node scripts/run_python.mjs scripts/build_release.py",
     "check": "tsc --noEmit",
     "tauri": "tauri"
   },
