@@ -4,6 +4,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID
 
@@ -354,7 +355,7 @@ def parse_request(payload: bytes) -> DesktopRequest:
             or "\x00" in item
         ):
             raise ProtocolFault("DF618")
-        if ((key in _PATH_FIELDS and item) or (key == "client_id_file" and item)) and not item.startswith("/"):
+        if ((key in _PATH_FIELDS and item) or (key == "client_id_file" and item)) and not Path(item).is_absolute():
             raise ProtocolFault("DF618")
         if key in _IDENTIFIER_FIELDS and len(item) > 256:
             raise ProtocolFault("DF618")

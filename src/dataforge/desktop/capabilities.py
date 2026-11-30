@@ -49,7 +49,7 @@ class CapabilityRegistry:
         }
 
     def set_path(self, key: str, value: str) -> None:
-        if key not in _PATH_KEYS or not isinstance(value, str) or not value.startswith("/"):
+        if key not in _PATH_KEYS or not isinstance(value, str) or not Path(value).is_absolute():
             raise ValueError("invalid capability path")
         path = Path(value)
         if path.is_symlink() or not path.is_dir():

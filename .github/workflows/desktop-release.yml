@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             os_label: macos-arm64
             artifact_name: dataforge-macos-arm64
             bundle_globs: |
@@ -109,17 +109,51 @@ jobs:
           sidecar = Path("apps/desktop/src-tauri/sidecar/dist/dataforge-sidecar") / exe_name
           assert sidecar.is_file(), f"missing frozen sidecar: {sidecar}"
 
+          env = {"PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1"}
+          keep_vars = (
+              ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "COMSPEC", "PATHEXT")
+              if os.name == "nt"
+              else ("HOME", "TMPDIR", "LANG")
+          )
+          for key in keep_vars:
+              if key in os.environ:
+                  env[key] = os.environ[key]
+
+          def fail_with_diagnostics(proc, msg):
+              try:
+                  if proc.stdin and not proc.stdin.closed:
+                      proc.stdin.close()
+              except OSError:
+                  pass
+              try:
+                  rc = proc.wait(timeout=2)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+                  rc = proc.wait(timeout=2)
+              stderr_text = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+              files = sorted(p.name for p in sidecar.parent.iterdir())
+              warn_path = Path("apps/desktop/src-tauri/target/sidecar-work/dataforge-sidecar/warn-dataforge-sidecar.txt")
+              warn_tail = warn_path.read_text("utf-8", "replace").splitlines()[-25:] if warn_path.is_file() else []
+              raise AssertionError(
+                  f"{msg} | rc={rc} (hex={rc & 0xFFFFFFFF:#x}) | files={files} | stderr={stderr_text!r} | warn_tail={warn_tail}"
+              )
+
           def send(proc, obj):
               raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-              proc.stdin.write(len(raw).to_bytes(4, "big", signed=False) + raw)
-              proc.stdin.flush()
+              try:
+                  proc.stdin.write(len(raw).to_bytes(4, "big", signed=False) + raw)
+                  proc.stdin.flush()
+              except OSError as exc:
+                  fail_with_diagnostics(proc, f"stdin write failed: {exc}")
 
           def recv(proc):
               hdr = proc.stdout.read(4)
-              assert len(hdr) == 4, f"truncated header: {hdr!r}"
+              if len(hdr) != 4:
+                  fail_with_diagnostics(proc, f"truncated header: {hdr!r}")
               size = int.from_bytes(hdr, "big", signed=False)
               body = proc.stdout.read(size)
-              assert len(body) == size, "truncated body"
+              if len(body) != size:
+                  fail_with_diagnostics(proc, f"truncated body: got {len(body)} of {size}")
               return json.loads(body.decode("utf-8"))
 
           with tempfile.TemporaryDirectory() as tmp:
@@ -130,13 +164,15 @@ jobs:
 
               proc = subprocess.Popen(
                   [str(sidecar)],
+                  env=env,
                   stdin=subprocess.PIPE,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.PIPE,
               )
               send(proc, {"protocol": "dataforge.desktop.v1", "type": "hello"})
               ready = recv(proc)
-              assert ready.get("type") == "ready", ready
+              if ready.get("type") != "ready":
+                  fail_with_diagnostics(proc, f"unexpected handshake reply: {ready!r}")
 
               for method, payload in [
                   ("workspace.init", {"workspace": str(ws)}),
@@ -155,10 +191,12 @@ jobs:
                       },
                   )
                   resp = recv(proc)
-                  assert resp.get("id") == req_id and resp.get("ok") is True, resp
+                  if resp.get("id") != req_id or resp.get("ok") is not True:
+                      fail_with_diagnostics(proc, f"request {method} failed: {resp!r}")
 
               rc = proc.wait(timeout=15)
-              assert rc == 0, f"sidecar exited with {rc}: {proc.stderr.read().decode('utf-8', 'replace')}"
+              if rc != 0:
+                  fail_with_diagnostics(proc, f"non-zero exit after shutdown: {rc}")
               print("Frozen sidecar smoke test PASSED on", os.name)
           PY
 

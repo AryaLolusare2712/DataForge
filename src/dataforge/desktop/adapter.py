@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import select
 import stat
@@ -1340,6 +1341,36 @@ class DesktopAdapter:
             profile = spec["profile_projection"].get("profile_id")
             return profile if isinstance(profile, str) else None
 
+    @staticmethod
+    def _read_line_with_timeout(
+        stream: Any, timeout_seconds: float, max_bytes: int
+    ) -> bytes:
+        from dataforge.desktop.errors import ProtocolFault
+
+        if os.name == "posix":
+            ready, _, _ = select.select([stream], [], [], timeout_seconds)
+            if not ready:
+                raise ProtocolFault("DF027")
+            return stream.readline(max_bytes + 1)
+        result: queue.Queue[bytes | BaseException] = queue.Queue(maxsize=1)
+
+        def _reader() -> None:
+            try:
+                result.put_nowait(stream.readline(max_bytes + 1))
+            except BaseException as exc:  # noqa: BLE001
+                result.put_nowait(exc)
+
+        threading.Thread(
+            target=_reader, name="dataforge-capability-readline", daemon=True
+        ).start()
+        try:
+            item = result.get(timeout=timeout_seconds)
+        except queue.Empty:
+            raise ProtocolFault("DF027") from None
+        if isinstance(item, BaseException):
+            raise ProtocolFault("DF027") from None
+        return item
+
     def _submit_isolated_job(
         self,
         workspace: Path,
@@ -1362,10 +1393,7 @@ class DesktopAdapter:
         try:
             process.stdin.write(json.dumps(request, separators=(",", ":")).encode() + b"\n")
             process.stdin.flush()
-            ready, _, _ = select.select([process.stdout], [], [], 8)
-            if not ready:
-                raise ProtocolFault("DF027")
-            line = process.stdout.readline(64 * 1024 + 1)
+            line = self._read_line_with_timeout(process.stdout, 8, 64 * 1024)
             if len(line) > 64 * 1024 or not line.endswith(b"\n"):
                 raise ProtocolFault("DF027")
             response = json.loads(line.decode("utf-8"))

@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 _POSIX_USER_PATH = re.compile(rb"(?<![A-Za-z0-9:])/(?:Users|home)/[A-Za-z0-9._-]+/")
+_GENERIC_TEMP_DIRS = frozenset({"/tmp", "/var/tmp"})
 _CHUNK_SIZE = 1024 * 1024
 _OVERLAP_SIZE = 512
 
@@ -35,11 +36,15 @@ def _encoded_rustflags(
 
 def _path_patterns(paths: dict[str, Path]) -> list[tuple[str, bytes]]:
     priority = ("repository", "cargo_home", "build_venv", "temp", "home")
-    return [
-        (name, str(paths[name]).rstrip("/\\").encode())
-        for name in priority
-        if name in paths
-    ]
+    patterns: list[tuple[str, bytes]] = []
+    for name in priority:
+        if name not in paths:
+            continue
+        raw = str(paths[name]).rstrip("/\\")
+        if not raw or (name == "temp" and raw in _GENERIC_TEMP_DIRS):
+            continue
+        patterns.append((name, raw.encode()))
+    return patterns
 
 
 def _scan_file(path: Path, patterns: list[tuple[str, bytes]]) -> set[str]:
