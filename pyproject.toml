@@ -9,6 +9,36 @@ description = "Local-first training data workbench, Local (Apple Silicon MPS / C
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
+keywords = [
+  "llm",
+  "fine-tuning",
+  "lora",
+  "datasets",
+  "steering-vectors",
+  "safetensors",
+  "gguf",
+  "mlx",
+  "ollama",
+  "google-colab",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/rikkurea-boop/DataForge"
+Repository = "https://github.com/rikkurea-boop/DataForge"
+Issues = "https://github.com/rikkurea-boop/DataForge/issues"
+Releases = "https://github.com/rikkurea-boop/DataForge/releases"
+Changelog = "https://github.com/rikkurea-boop/DataForge/blob/main/CHANGELOG.md"
 
 [project.scripts]
 dataforge = "dataforge.cli:main"

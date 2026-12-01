@@ -1,0 +1,74 @@
+name: Bug Report
+description: Report a bug in DataForge Desktop, CLI, local compute, or Google Colab integration.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please check existing issues and verify your secrets/tokens are removed before pasting logs.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / Component
+      description: Which platform or installation method are you using?
+      options:
+        - macOS Apple Silicon (arm64 .dmg)
+        - Windows (x64 .exe / .msi)
+        - Linux (x64 .deb)
+        - Linux (x64 .AppImage)
+        - CLI / Python package
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: compute_mode
+    attributes:
+      label: Execution Mode
+      options:
+        - Desktop UI / Dataset Prep only
+        - Local Apple Silicon (MPS)
+        - Local NVIDIA GPU (CUDA)
+        - Local CPU
+        - Google Colab (OAuth 2.0 / .ipynb)
+        - Weight Surgery / Export (GGUF / hf_merged)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DataForge Version
+      description: Release tag or git commit SHA
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including any error code (e.g. DFxxx).
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open DataForge and select workspace...
+        2. Run ...
+        3. Observe error...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Diagnostics (Redacted)
+      description: Paste any CLI JSON error output or Desktop diagnostics (confirm no OAuth tokens or personal secrets are included).
+      render: text

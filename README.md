@@ -22,17 +22,30 @@
 - **Evaluation & export:** Compare base, steered, and fine-tuned outputs (single or batch prompts) and export standalone **GGUF** (Ollama, `llama.cpp`) or **HuggingFace Merged** (MLX, CTranslate2) models.
 - **Zero-bloat core:** Pure Python standard-library core and desktop sidecar; heavy ML dependencies remain in your external Python environment or Colab.
 
+### Why DataForge?
+
+| Advantage | How DataForge Helps |
+| :--- | :--- |
+| **Lightweight Native App (~20 MB)** | Pure Python stdlib sidecar — no multi-GB PyTorch bundled inside the desktop installer. |
+| **O(1)-RAM Weight Surgery & Steering UI** | Edit sharded `.safetensors` checkpoints shard-by-shard and extract/compare contrastive steering vectors visually. |
+| **Hybrid Compute** | Run locally on Apple Silicon (MPS), NVIDIA CUDA, or CPU — or connect directly to your own Google Colab GPU. |
+| **AI-Agent Ready** | Ships with [`AGENTS.md`](AGENTS.md) so external AI coding and desktop agents can operate every tab, CLI `--json` command, and `StudioService` API safely. |
+
 ---
 
 ## Installation
 
 ### Desktop App (macOS, Windows & Linux)
 
-Installers are built natively per OS via [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) and published on [GitHub Releases](https://github.com/rikkurea-boop/DataForge/releases) (or built locally from source):
+Installers are built natively per OS via [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) and published on [GitHub Releases (`v0.1.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.1.0) (or built locally from source):
 
-- **macOS (Apple Silicon `arm64`):** Download `DataForge_0.1.0_aarch64.dmg`. *The open-source build is ad-hoc signed — on first launch, right-click `DataForge.app` → **Open**.*
-- **Windows (`x64`):** Download the NSIS `.exe` setup or `.msi` installer (when attached to the release) or build natively on Windows from source; WebView2 Bootstrapper is included.
-- **Linux (`x64` / `arm64`):** Download `.deb` (`sudo apt install ./DataForge_*.deb`) or `.AppImage` (`chmod +x` and run) when attached to the release, or build natively on Linux from source.
+| Platform | Architecture | Installer / Direct Download | First-Launch Notes |
+| :--- | :--- | :--- | :--- |
+| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.1.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.1.0/DataForge_0.1.0_aarch64.dmg) | Ad-hoc signed — right-click `DataForge.app` → **Open** (or `xattr -cr /Applications/DataForge.app`) |
+| **Windows** | `x64` | [`DataForge_0.1.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.1.0/DataForge_0.1.0_x64-setup.exe) · [`DataForge_0.1.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.1.0/DataForge_0.1.0_x64_en-US.msi) | WebView2 bootstrapper included; if SmartScreen prompts on this unsigned build, choose **More info → Run anyway** |
+| **Linux** | `x64` (`amd64`) | [`DataForge_0.1.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.1.0/DataForge_0.1.0_amd64.deb) · [`DataForge_0.1.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.1.0/DataForge_0.1.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.1.0_amd64.deb` · `.AppImage`: `chmod +x` and run (requires WebKitGTK 4.1) |
+
+Verify downloaded installers against [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.1.0/SHA256SUMS.txt). Intel macOS (`x86_64`) and Linux `arm64` can be built natively from source using the instructions below.
 
 ### CLI & Python Package
 
@@ -61,9 +74,11 @@ For local GPU/MPS execution in `DataForge.app`, point **Local Python Path** to a
 
 ### Prepare & Export a Dataset
 
+Runnable sample inputs (`sample_notes.txt`, `sample_sft.jsonl`, and `sample_steering_pairs.jsonl`) are included in [`examples/`](examples/README.md):
+
 ```bash
 dataforge init --workspace ./my-workspace
-dataforge run --workspace ./my-workspace --source ./notes.txt --profile text
+dataforge run --workspace ./my-workspace --source ./examples/sample_notes.txt --profile text
 dataforge status --workspace ./my-workspace
 dataforge export --workspace ./my-workspace --run RUN_ID --output ./verified-dataset
 ```
@@ -131,7 +146,9 @@ npm run build:release
 
 ## Documentation & License
 
+- [Quick-Start Examples (`examples/`)](examples/README.md) — Runnable sample text, SFT JSONL, and contrastive steering pairs
 - [AI Agent Operation Guide (`AGENTS.md`)](AGENTS.md) — Step-by-step Desktop tab manual, CLI `--json` flags, `StudioService` API, and error recovery
 - [Architecture & Technical Reference](docs/ARCHITECTURE.md)
 - [Cross-Platform Desktop Build & Release Guide](docs/DESKTOP_RELEASE.md)
+- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 - Licensed under [Apache License 2.0](LICENSE)

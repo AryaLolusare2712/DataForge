@@ -1,0 +1,37 @@
+name: Feature Request
+description: Suggest a new feature, model format, or workflow improvement for DataForge.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - Desktop UI
+        - Dataset Pipeline & QA
+        - Fine-Tuning (LoRA / LISA)
+        - Steering & Weight Surgery
+        - Export (GGUF / MLX / HuggingFace)
+        - CLI / Python API
+        - AI Agent Guide (AGENTS.md) / Docs
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or pain point would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this working in the Desktop UI, CLI, or StudioService API.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (Optional)

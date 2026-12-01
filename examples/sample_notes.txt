@@ -1,0 +1,15 @@
+Low-Rank Adaptation (LoRA) reduces fine-tuning memory by freezing the pretrained weight matrices and injecting trainable low-rank decomposition matrices A and B into target attention and MLP projections.
+
+Because only A and B accumulate gradients and optimizer states, LoRA cuts VRAM usage dramatically while keeping adapter checkpoints small, modular, and easy to merge back into the base model.
+
+During autoregressive decoding, the KV cache stores previously computed key and value tensors across layers so each new token avoids recomputing past attention states. Memory scales linearly with sequence length, number of layers, key-value heads, and batch size.
+
+Grouped-Query Attention (GQA) shrinks KV cache memory by letting multiple query heads share a smaller number of key and value heads without noticeably degrading generation quality.
+
+Post-training quantization Formats such as GGUF allow consumer hardware to run 4-bit models (for example Q4_K_M) in llama.cpp and Ollama with minimal perplexity loss compared to FP16 weights.
+
+Contrastive activation steering computes a direction vector from the mean activation difference between positive and negative behavioral pairs at chosen transformer layers, enabling lightweight style or refusal control without full retraining.
+
+LISA (Layer-wise Importance Sampled Activation) further limits fine-tuning memory pressure by selectively updating subsets of transformer layers instead of holding activations across all layers simultaneously.
+
+Out-of-core streaming weight surgery processes sharded safetensors files chunk by chunk so large open-weight checkpoints can be inspected and modified on standard workstations with flat RAM overhead.

@@ -56,7 +56,7 @@ Generated outputs appear under `apps/desktop/src-tauri/target/release/bundle/`:
 
 ## Automated 3-OS GitHub Actions Pipeline
 
-[`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-release.yml) builds natively on `macos-14`, `windows-latest`, and `ubuntu-22.04`, smoke-tests the frozen sidecar IPC (`hello`, `workspace.init`, `source.ingest_file`, `shutdown`), uploads per-OS artifacts, and attaches combined installers + `SHA256SUMS.txt` when triggered with a `v*` tag or `workflow_dispatch` `release_tag`.
+[`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-release.yml) builds natively on `macos-15`, `windows-latest`, and `ubuntu-22.04`, smoke-tests the frozen sidecar IPC (`hello`, `workspace.init`, `source.ingest_file`, `shutdown`), uploads per-OS artifacts, and attaches combined installers + `SHA256SUMS.txt` when triggered with a `v*` tag or `workflow_dispatch` `release_tag`.
 
 ---
 
