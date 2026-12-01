@@ -264,7 +264,7 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     close: <path d="M6 6l12 12M18 6 6 18" />,
     plus: <path d="M12 5v14M5 12h14" />,
     folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
-    brand: <><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" /><path d="M4 7.5 12 12l8-4.5" /><path d="M12 12v9" /></>,
+    brand: <path d="M2.5 8.5 H8 V7 H21.5 V9.5 H18 C16.5 11.5 16.5 14.5 17.8 16.5 H19.5 V18.5 H5.5 V16.5 H7.2 C8.5 14.5 8.5 12.5 7.4 11.2 C4.8 11 3.1 9.9 2.5 8.5 Z" />,
     sidebar: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></>,
     spark: <><path d="m12 3 1.6 6.4L20 11l-6.4 1.6L12 19l-1.6-6.4L4 11l6.4-1.6L12 3Z" /><path d="m19 16 .7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z" /></>,
   };
