@@ -11,6 +11,23 @@
 
 [Bản phát hành](https://github.com/rikkurea-boop/DataForge/releases) · [Kiến trúc hệ thống](docs/ARCHITECTURE.md) · [Hướng dẫn build Desktop](docs/DESKTOP_RELEASE.md) · [Hướng dẫn cho AI Agent](AGENTS.md)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-studio-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-eval-light.png">
+    <img alt="DataForge Desktop — Model Studio và Eval Lab" src="docs/assets/screenshot-studio-dark.png" width="100%">
+  </picture>
+</p>
+
+<details>
+<summary>Xem cả 2 giao diện Desktop (Dark: Model Studio · Light: Eval Lab &amp; Weight Surgery)</summary>
+
+| Model Studio (Dark) | Eval Lab &amp; Weight Surgery (Light) |
+| :---: | :---: |
+| ![DataForge Model Studio Dark](docs/assets/screenshot-studio-dark.png) | ![DataForge Eval Lab Light](docs/assets/screenshot-eval-light.png) |
+
+</details>
+
 ---
 
 ## Tính năng chính
@@ -22,14 +39,19 @@
 - **Đánh giá & xuất mô hình:** So sánh đầu ra theo từng prompt hoặc theo lô, xuất trực tiếp sang **GGUF** (Ollama, `llama.cpp`) hoặc **HuggingFace Merged** (MLX, CTranslate2).
 - **Nhân nhẹ không phụ thuộc nặng:** Phần lõi và sidecar desktop chỉ dùng thư viện chuẩn Python; các thư viện ML nặng nằm tách biệt trong môi trường Python ngoài hoặc trên Colab.
 
-### Tại sao chọn DataForge?
+### Tại sao chọn DataForge? (Và khi nào nên dùng công cụ khác)
 
-| Điểm mạnh | Giá trị thực tế |
-| :--- | :--- |
-| **App bản địa siêu nhẹ (~20 MB)** | Sidecar chỉ dùng thư viện chuẩn Python — không nhồi sẵn hàng GB PyTorch vào bộ cài desktop. |
-| **Chỉnh sửa trọng số O(1)-RAM & Steering UI** | Xử lý `.safetensors` theo từng shard tiết kiệm RAM, trích xuất và so sánh steering vector trực quan. |
-| **Chạy linh hoạt Local & Colab** | Chạy trực tiếp trên Apple Silicon (MPS), NVIDIA CUDA, CPU — hoặc kết nối GPU Google Colab cá nhân. |
-| **Sẵn sàng cho AI Agent** | Tích hợp sẵn [`AGENTS.md`](AGENTS.md) để AI agent của bạn tự thao tác các tab, lệnh CLI `--json` và API `StudioService` an toàn. |
+Các framework lớn từ cộng đồng đã làm rất tốt bài toán huấn luyện quy mô lớn: nếu bạn cần **huấn luyện phân tán nhiều node GPU, Megatron/FSDP hoặc RLHF/GRPO chuyên sâu**, hãy dùng thẳng **[Axolotl](https://github.com/axolotl-ai-cloud/axolotl)**, **[LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory)** hoặc **[TRL](https://github.com/huggingface/trl)**.
+
+**DataForge** giải quyết một khoảng trống thực tế khác ở máy cá nhân: đi trọn vòng đời **tệp thô lộn xộn → tập dữ liệu đã kiểm duyệt → LoRA / steering / chỉnh sửa trọng số từng shard → xuất GGUF/MLX** trên một máy đơn lẻ hoặc Google Colab cá nhân, không phải vật lộn với Docker/Gradio hay hàng loạt script rời rạc.
+
+| Khoảng trống thực tế | Framework lớn (`LLaMA-Factory`, `Axolotl`) | Quy trình Notebook (`Unsloth` / Colab script) | App chạy model (`LM Studio`, `Ollama`) | **DataForge** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tệp thô → Dataset đã kiểm duyệt** | Mặc định cần sẵn JSONL / dataset sạch | Tự viết cell parse cho từng bài | Chỉ suy luận (inference) | **Nhập liệu tại chỗ** (`.txt`, `.md`, `.srt`, PDF, SFT), kiểm tra QA, duyệt thủ công & lưu vết SQLite |
+| **Kích thước & Cài đặt Desktop** | Cây phụ thuộc PyTorch / CUDA / Gradio nặng | Mở từng tab trình duyệt, dễ trôi trạng thái cell | App nhẹ nhưng không train/curate | **App Tauri bản địa ~20 MB** (sidecar chỉ stdlib); thư viện ML nặng nằm tách biệt ở venv ngoài hoặc Colab |
+| **Steering & Sửa trọng số O(1)-RAM** | Tập trung LoRA / SFT / alignment | Hook PyTorch thủ công; dễ tràn RAM khi sửa model | Chỉ chạy model đã quantize | **Steering đối lập trực quan**, abliteration đa tầng & **chỉnh sửa `.safetensors` theo luồng 32 MiB giữ RAM phẳng** |
+| **Chuyển đổi Local + Colab** | Chủ yếu chạy server/YAML cố định | Chỉ chạy trên cloud notebook (copy/paste thủ công) | Chỉ chạy cục bộ | **Một workspace duy nhất** chuyển mượt giữa Apple Silicon MPS / CUDA / CPU và **Colab cá nhân** (OAuth hoặc `.ipynb`) |
+| **Cho AI Agent tự vận hành** | WebUI hoặc YAML phức tạp dễ bấm nhầm | Khó điều khiển ổn định qua notebook UI | Hướng GUI thủ công | **Kèm sẵn [`AGENTS.md`](AGENTS.md)** và CLI `--json` / RPC rõ ràng để AI agent thao tác đáng tin cậy |
 
 ---
 

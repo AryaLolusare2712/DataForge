@@ -11,6 +11,23 @@
 
 [Releases](https://github.com/rikkurea-boop/DataForge/releases) · [Architecture](docs/ARCHITECTURE.md) · [Desktop Build Guide](docs/DESKTOP_RELEASE.md) · [AI Agent Guide](AGENTS.md)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-studio-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-eval-light.png">
+    <img alt="DataForge Desktop — Model Studio and Eval Lab" src="docs/assets/screenshot-studio-dark.png" width="100%">
+  </picture>
+</p>
+
+<details>
+<summary>View both Desktop themes &amp; workflows (Dark: Model Studio · Light: Eval Lab &amp; Weight Surgery)</summary>
+
+| Model Studio (Dark) | Eval Lab &amp; Weight Surgery (Light) |
+| :---: | :---: |
+| ![DataForge Model Studio Dark](docs/assets/screenshot-studio-dark.png) | ![DataForge Eval Lab Light](docs/assets/screenshot-eval-light.png) |
+
+</details>
+
 ---
 
 ## Features
@@ -22,14 +39,19 @@
 - **Evaluation & export:** Compare base, steered, and fine-tuned outputs (single or batch prompts) and export standalone **GGUF** (Ollama, `llama.cpp`) or **HuggingFace Merged** (MLX, CTranslate2) models.
 - **Zero-bloat core:** Pure Python standard-library core and desktop sidecar; heavy ML dependencies remain in your external Python environment or Colab.
 
-### Why DataForge?
+### Why DataForge? (And When to Use Something Else)
 
-| Advantage | How DataForge Helps |
-| :--- | :--- |
-| **Lightweight Native App (~20 MB)** | Pure Python stdlib sidecar — no multi-GB PyTorch bundled inside the desktop installer. |
-| **O(1)-RAM Weight Surgery & Steering UI** | Edit sharded `.safetensors` checkpoints shard-by-shard and extract/compare contrastive steering vectors visually. |
-| **Hybrid Compute** | Run locally on Apple Silicon (MPS), NVIDIA CUDA, or CPU — or connect directly to your own Google Colab GPU. |
-| **AI-Agent Ready** | Ships with [`AGENTS.md`](AGENTS.md) so external AI coding and desktop agents can operate every tab, CLI `--json` command, and `StudioService` API safely. |
+Mature community frameworks already excel at scale: if you need **multi-node GPU cluster runs, Megatron/FSDP, or full RLHF/GRPO sweeps**, use **[Axolotl](https://github.com/axolotl-ai-cloud/axolotl)**, **[LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory)**, or **[TRL](https://github.com/huggingface/trl)** directly.
+
+**DataForge** fills a different everyday gap: going from **raw, messy local files → QA-reviewed dataset → LoRA / steering / shard-level weight surgery → GGUF/MLX export** on a single workstation or your own Google Colab, without maintaining brittle Conda/Docker stacks or one-off scripts.
+
+| Workflow Gap | Mature Trainers (`LLaMA-Factory`, `Axolotl`) | Notebook Workflows (`Unsloth` / Colab Scripts) | Inference Apps (`LM Studio`, `Ollama`) | **DataForge** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Messy Files → Verified Dataset** | Expect pre-formatted JSONL/HF datasets | Ad-hoc parsing cells per notebook | Inference only | **Local ingest** (`.txt`, `.md`, `.srt`, PDF, SFT), deterministic QA, human review & SQLite lineage |
+| **Desktop Footprint & Setup** | Heavy Python + CUDA/Gradio dependency tree | Browser tabs, lost cell state, manual downloads | Native GUI, no training/curation | **~20 MB native Tauri app** (pure stdlib sidecar); heavy ML deps stay strictly in your external venv or Colab |
+| **Steering & Out-of-Core Weight Surgery** | Focused on LoRA / SFT / alignment training | Manual PyTorch hooks; full-model RAM spikes | Runs quantized models only | **Visual contrastive steering**, multi-layer abliteration & **32 MiB chunked O(1)-RAM `.safetensors` surgery** |
+| **Local + Remote Switching** | Primarily local/server YAML or WebUI | Cloud notebook only (copy/paste to switch) | Local inference only | **One workspace** switching cleanly between Apple Silicon MPS / CUDA / CPU and **BYO Google Colab** (OAuth or `.ipynb`) |
+| **AI-Agent Operability** | Fragile WebUI forms or sprawling YAML | Interactive notebook UI, hard for agents | GUI-first | **Ships with [`AGENTS.md`](AGENTS.md)** + `--json` CLI/RPC contracts so external coding agents can operate it reliably |
 
 ---
 
