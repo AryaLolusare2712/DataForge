@@ -6,17 +6,19 @@ This document enables external AI agents (coding agents, desktop/GUI automation 
 
 ## 1. Execution Model & Interface Selection
 
-DataForge exposes three layers over the same workspace SQLite state and content-addressed artifact store:
+DataForge exposes four interfaces over the same workspace SQLite state and content-addressed artifact store:
 
 | Interface | Best Used For | Structured Output / Control |
 | :--- | :--- | :--- |
-| **Python CLI (`dataforge`)** | Dataset ingestion, QA verification, export, diagnostics, Colab login, SFT launch, steering extraction/comparison | Append `--json` on nearly all commands for machine-readable JSON |
-| **Python API (`dataforge.studio.service.StudioService`)** | Operations not yet exposed on CLI: `execution_mode="local"` (MPS/CUDA/CPU), SFT `.jsonl/.csv/.tsv` import, `weights_inspect`, `weights_stream_bake`, `vector_inspect/edit`, `adapter_compare`, `model_export` | Returns structured Python `dict[str, Any]` |
-| **Desktop App (`DataForge.app`)** | Interactive workspace onboarding, human review queue (`Review`), visual weight/neuron heatmaps, browser-based Google OAuth login, step-by-step guided execution | Tauri v2 UI backed by pure-stdlib `dataforge-sidecar` |
+| **Fast Synchronized CLI (`dforge` · `dataforge.live.v1`)** | **Primary AI agent interface** covering all **67 RPC methods** via Desktop Live IPC (or `--headless` bundled sidecar): workspace, ingest, jobs, datasets, review, search, export, Model Studio, Eval Lab, diagnostics, and plugins | Single-line compact JSON (`-c`), on-demand `schema`, filters (`--fields`, `--limit`, `--max-bytes`, `--summary`), guardrails (`--dry-run`, `--yes`), async `--wait`, `$steps[i]` batch chaining, semantic exit codes |
+| **Python CLI (`dataforge`)** | Offline single-node pipeline execution, `tool` dispatcher, and `dataforge live` LiveClient wrapper | Append `--json` (or `--compact` under `dataforge live`) for machine-readable output |
+| **Python API (`dataforge.studio.service.StudioService`)** | Direct in-process Python automation (`execution_mode="local"`, SFT `.jsonl/.csv/.tsv` import, `weights_*`, `vector_*`, `adapter_compare`, `model_export`) | Returns structured Python `dict[str, Any]` |
+| **Desktop App (`DataForge.app`)** | Interactive workspace onboarding, human review queue (`Review`), visual weight/neuron heatmaps, browser-based Google OAuth login, built-in CLI terminal overlay | Tauri v2 UI + Live IPC TCP bridge (`dataforge.live.v1`) backed by pure-stdlib `dataforge-sidecar` |
 
 **Agent Rule of Thumb:**
-- If you have shell access and do **not** need GUI visual inspection, prefer **CLI (`--json`) + `StudioService`**.
-- If you are automating **DataForge Desktop UI** directly, follow **Section 3 (Critical Gates)** and **Section 4 (Tab-by-Tab Manual)** literally—all UI labels are listed in **English / Tiếng Việt** so you can operate regardless of the active language setting.
+- If you have shell access and do **not** need GUI visual inspection, prefer **Pure-CLI Agent v2 (`dforge -c ...`)** first: run `dforge -c agent-brief` once, inspect exact RPC parameters on demand with `dforge -c schema <method|ns>`, and pass `--fields` / `--limit` / `--max-bytes` / `--summary` to keep context compact.
+- Use Python **`StudioService`** (or `dataforge.cli.live_client.LiveClient`) when orchestrating directly from Python without invoking `dforge`.
+- If you are automating **DataForge Desktop UI** directly, follow **Section 3 (Critical Gates)** and **Section 4–5 (Desktop Shell & Tab Manual)**—all UI labels are listed in **English / Tiếng Việt** so you can operate regardless of the active language setting.
 
 ---
 
@@ -45,9 +47,10 @@ DataForge exposes three layers over the same workspace SQLite state and content-
    - **Rule:** Comparing Base vs Steered outputs requires extracting at least one steering vector first in **Model Studio → `[3] Steering`**.
 4. **Secret Handling:**
    - **Never** read aloud, log, print, commit, or exfiltrate files under `<workspace>/.secrets/` (where Google OAuth credentials/tokens are stored with `0600` permissions).
-5. **CLI Flag Boundary:**
-   - Always pass `--json` when scripting CLI calls so errors return structured diagnostic codes rather than prose.
-   - For **`--execution-mode local`** (local MPS/CUDA/CPU runs), use **Desktop UI** or Python **`StudioService`**, because the CLI subcommands `dataforge studio finetune|steer-extract|steer-compare` currently accept only `colab_api` or `notebook_fallback`.
+5. **CLI Flag Boundary & Pure-CLI v2 Guardrails:**
+   - **Never dump full schemas or guess payloads:** Use `dforge -c schema <method|ns>` (on-demand) before calling unfamiliar RPCs, and pass `--fields` / `--limit` / `--max-bytes` / `--summary` to minimize token usage.
+   - **Preview & explicit confirmation:** Pass `--dry-run` to validate and preview mutating RPCs without writing state. The 9 destructive / owner-confirmed RPCs (`plugin.remove`, `plugin.developer_mode.set`, `plugin.repository.install`, `plugin.capability.install`, `plugin.trust_revision`, `studio.weights.stream_bake`, `studio.colab.disconnect`, `studio.pairs.delete`, `diagnostics.fix_safe`) fail closed with exit code `10` (`DF_CONFIRM_REQUIRED`) unless `-y` / `--yes` is passed.
+   - **Local & full-RPC parity:** `dforge studio` / `dforge eval` (via Desktop Live IPC or `--headless`), `StudioService`, and Desktop UI expose all **67 RPC methods** including `execution_mode="local"`, SFT/pairs import, weight surgery, vector inspection/editing, adapter comparison, and GGUF/HF export. Only the legacy offline Python CLI subcommands (`dataforge studio finetune|steer-extract|steer-compare`) are restricted to `colab_api` or `notebook_fallback`; always pass `--json` on standalone `dataforge` calls.
 
 ---
 
@@ -167,7 +170,80 @@ DataForge Desktop uses a **VS Code × Google Colab Hybrid** layout:
 
 ---
 
-## 6. End-to-End Agent Playbooks (CLI & Python)
+## 6. Pure-CLI Agent v2 (`dforge` · `dataforge.live.v1`)
+
+`dforge` (`dataforge-desktop` invoked via `~/.local/bin/dforge` or `~/.local/bin/dataforge`, plus the Desktop app's embedded CLI terminal) implements **Pure-CLI Agent v2** over `dataforge.live.v1` with advertised capabilities:
+`schema.v2`, `errors.v2`, `batch.refs.v2`, `guardrails.v2`, `output.filter.v2`.
+
+> **Design Note:** Pure-CLI Agent v2 focuses exclusively on low-token structured CLI/RPC control, schema lookup, guardrails, batch chaining, and non-blocking async waits (keeping only v1 one-way UI route Auto-Follow unless `--no-follow` is passed).
+
+### 6.1 Zero-Guess Discovery
+- `dforge -c agent-brief` — Compact (~350 tokens) quick-reference for AI agents.
+- `dforge -c schema` — Compact index of all **67 RPC methods**, routes, and shortcut availability (does **not** dump parameter lists).
+- `dforge -c schema <namespace>` — Detailed specs for one namespace (e.g., `dforge -c schema review`).
+- `dforge -c schema <method>` — Single-method contract (`params`, `mutates`, `destructive`, `example`, e.g., `dforge -c schema studio.finetune.launch`).
+- Pass `--full` only when the full 67-method parameter catalog is strictly needed.
+
+### 6.2 Global Flags (Output Compression, Routing, Safety, Async Wait)
+- **Output:** `-j`/`--json`, `-c`/`--compact` (single-line compact JSON), `--fields <a,b.c>` (dot-path projection), `--limit <N>` (`N >= 1`), `--max-bytes <N>` (`N >= 64`), `--summary` (collapse arrays to counts + 3-item previews).
+- **Routing:** `-w <DIR>`/`--ws <DIR>` (workspace override), `--no-follow` (keep Desktop route unchanged), `--actor <NAME>`, `--launch` (start `DataForge.app` if offline), `--headless` (run bundled `dataforge-sidecar` directly without Desktop Live IPC).
+- **Guardrails:** `--dry-run` (validate params & return normalized preview without mutating state), `-y`/`--yes` (required confirmation for the 9 destructive / owner-confirmed RPCs: `plugin.remove`, `plugin.developer_mode.set`, `plugin.repository.install`, `plugin.capability.install`, `plugin.trust_revision`, `studio.weights.stream_bake`, `studio.colab.disconnect`, `studio.pairs.delete`, `diagnostics.fix_safe`).
+- **Async Wait:** `--wait`, `--interval-ms <N>` (default `1500`, `>= 10`), `--timeout <S>` (`>= 1`; also sets `timeout_s` on `studio cell`). While polling, NDJSON events (`wait.started`, `wait.tick`) stream to `stderr` so `stdout` stays a single valid JSON object.
+
+### 6.3 Complete 67/67 Shortcut Families
+- **Live Sync & Shell:** `status|st`, `ws open|init|check` (`ws init --headless`), `go <ROUTE>`, `ui state|split|follow|toast`, `gpu on|off|toggle`, `watch|w`, `install-cli`, `completions <zsh|bash|fish>`
+- **Data Pipeline:** `src ingest|url-inspect|url-ingest|profiles`, `job ls|submit|status|cancel|resume|retry|wait`, `ds ls|search|get|rename|page`, `rev ls|get|accept|reject|edit`, `find`, `exp prepare|run`
+- **Model Studio & Eval Lab:** `studio|s overview|local|colab|colab-config|colab-login|specs|cell|disconnect|nb|pairs|pairs-add|pairs-del|pairs-from-ds|pairs-import|ft|extract|steer|compare-adapter|export|weights|weights-edit|bake|vector|vector-edit|runs|wait|cancel` and `eval runs|wait|steer|adapter|export|weights|vector`
+- **Diagnostics & Plugins:** `diag status|doctor|verify|fix`, `plugin ls|dev|invoke|repo-inspect|repo-install|cap-install|install-status|install-wait|cap-path|trust|enable|disable|rm`
+- **Direct RPC & Batch Chaining:** `rpc <METHOD> [JSON|-]`, `batch|b [--stop-on-error] [--file F]` supporting `$steps[i].result.<path>` (or `$steps[i].<field>`) across steps in 1 IPC round-trip.
+- **Embedded Terminal Parity:** DataForge Desktop's in-app CLI supports `agent-brief`, `schema [filter] [--full]`, `--fields`/`--limit`/`--max-bytes`/`--summary`, `--dry-run`/`--yes`, `--wait`, inline `batch`, and semantic exit codes.
+
+### 6.4 Pure-CLI v2 Agent Playbooks
+```bash
+# 1. Inspect one RPC contract -> dry-run preview -> explicit destructive confirm
+dforge -c schema plugin.remove
+dforge -c --dry-run plugin rm my-plugin
+dforge -c --yes plugin rm my-plugin
+
+# 2. Filtered queries + non-blocking async wait (stdout=final JSON, stderr=NDJSON ticks)
+dforge -c studio ft --model Qwen/Qwen2.5-0.5B-Instruct --manifest MANIFEST_ID --mode local --wait --timeout 1800
+dforge -c eval runs --fields runs --limit 5
+dforge -c job wait JOB_ID --interval-ms 1000 --timeout 600
+dforge -c plugin install-wait INSTALL_ID
+
+# 3. Multi-step single round-trip pipeline with $steps[i] chaining
+dforge -c batch --stop-on-error <<'JSON'
+[
+  {"method":"source.ingest_file","payload":{"source":"/abs/path/to/notes.txt"}},
+  {"method":"job.submit","payload":{"materialization_id":"$steps[0].result.materialization_id","profile":"text"}}
+]
+JSON
+```
+
+### 6.5 Python `LiveClient` & `dataforge live` Sync
+- `dataforge.cli.live_client.LiveClient` exposes:
+  - `schema(filter=..., include_params=...)`
+  - `rpc(..., dry_run=..., confirm=..., enforce_confirm=...)` and `batch(..., dry_run=..., confirm=..., enforce_confirm=...)`
+  - `wait_job(...)`, `wait_run(...)`, `wait_plugin_install(...)` (matching terminal statuses + `DF_NOT_FOUND` exit `3` / `DF_WAIT_TIMEOUT` exit `5`)
+  - Structured `LiveSyncError` (`code`, `category`, `hint`, `retryable`, `exit_code`, `.to_detail()`).
+- CLI parity flags on `dataforge live`: `dataforge live schema [filter] [--full] [--compact]`, `dataforge live rpc ... [--dry-run] [-y/--yes] [--compact]`, `dataforge live batch ... [--dry-run] [-y/--yes] [--compact]`.
+
+### 6.6 Semantic Exit Codes (`errors.v2`)
+On errors, Pure-CLI v2 emits `{ "ok": false, "error": "...", "errorDetail": { code, category, message, hint, retryable, exitCode } }`:
+
+| Exit Code | Category / Meaning | Typical Error Codes / Terminal States |
+| :---: | :--- | :--- |
+| `0` | Success or `--dry-run` preview | `COMPLETE` / `PARTIAL` / `completed` / `READY` / `ready_for_colab_notebook` / `pending_colab_execution` |
+| `1` | Backend / execution / runtime error | `FAILED`, `ERROR`, unhandled RPC exception |
+| `2` | Validation, usage, missing param, schema or batch ref error | `DF_MISSING_PARAM`, `DF_SCHEMA_NOT_FOUND`, `DF_BATCH_REF`, `DF619` |
+| `3` | Missing/invalid workspace or resource not found | `DF002`, `DF003`, `DF_NOT_FOUND` |
+| `4` | Auth failure or Desktop Live IPC unreachable | `DF_IPC_OFFLINE`, Google OAuth auth error |
+| `5` | Wait timeout or cancelled operation | `DF_WAIT_TIMEOUT`, `CANCELLED` / `cancelled` |
+| `10` | Explicit confirmation required for destructive RPC | `DF_CONFIRM_REQUIRED` (re-run with `-y` / `--yes`) |
+
+---
+
+## 7. End-to-End Agent Playbooks (CLI & Python)
 
 Always initialize a dedicated workspace first and add `--json` to every CLI call.
 
@@ -285,7 +361,7 @@ result = svc.weights_stream_bake(
 
 ---
 
-## 7. Complete CLI & Bounded Tool Reference
+## 8. Complete CLI & Bounded Tool Reference (Standalone Python CLI)
 
 All commands accept `--state-db <path>` and `--artifact-root <path>` overrides cleanly, and `--json` for structured machine parsing.
 
@@ -322,7 +398,7 @@ All commands accept `--state-db <path>` and `--artifact-root <path>` overrides c
 
 ---
 
-## 8. Workspace Layout & Error Code Recovery
+## 9. Workspace Layout & Error Code Recovery
 
 ### Workspace Directory Layout
 ```text
@@ -340,6 +416,8 @@ All commands accept `--state-db <path>` and `--artifact-root <path>` overrides c
 ```
 
 ### Common Error Codes & Exact Agent Fixes
+
+Under Pure-CLI Agent v2 (`dforge`), errors return structured `errorDetail` JSON and semantic exit codes (`0/1/2/3/4/5/10`); see **Section 6.6** for code mapping.
 
 | Code / Error | Meaning | Agent Action |
 | :--- | :--- | :--- |

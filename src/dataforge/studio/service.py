@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import math
 import os
 import re
 import shlex
 import stat
+import subprocess
+import sys
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,12 +27,17 @@ from .colab import (
     ColabApiClient,
     ColabTokenStore,
     load_google_desktop_client_json,
+    parse_dataforge_events,
     run_loopback_oauth_login,
     to_colab_runtime_key,
 )
 from .finetune import (
+    _SEQ2SEQ_PACKAGES,
+    _UNSLOTH_PACKAGES,
     FinetuneJobConfig,
+    build_ipynb_notebook,
     default_local_run_hint,
+    is_seq2seq_translation_model,
     render_adapter_compare_script,
     render_model_export_script,
     render_unsloth_training_script,
@@ -36,7 +46,13 @@ from .finetune import (
     write_model_export_notebook,
     write_unsloth_notebook,
 )
-from .local import probe_local_compute, resolve_local_python, run_local_script
+from .local import (
+    StudioRunCancelled,
+    probe_local_compute,
+    resolve_local_python,
+    run_local_script,
+    terminate_local_process_tree,
+)
 from .models import (
     DEFAULT_BASE_MODELS,
     FROZEN_TRACK_B_MODULES,
@@ -79,6 +95,10 @@ from .weights import (
 
 ColabClientFactory = Callable[[str], ColabApiClient]
 LocalRunner = Callable[..., dict[str, Any]]
+
+_ACTIVE_RUN_LOCK = threading.Lock()
+_ACTIVE_RUN_HANDLES: dict[tuple[str, str], dict[str, Any]] = {}
+_TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 _TOKEN_SECRET_RE = re.compile(r"(ya29\.|1//)[A-Za-z0-9\-._~+/]+=*")
 _AUTH_HEADER_RE = re.compile(r"(?i)(bearer\s+|client_secret\s*[:=]\s*)\S+")
@@ -185,6 +205,8 @@ class StudioService:
         self.scripts_dir = self.studio_dir / "scripts"
         self.exports_dir = self.studio_dir / "exports"
         self.config_path = self.studio_dir / "config.json"
+        self.active_runtime_path = self.studio_dir / "active_colab_runtime.json"
+        self.scratchpad_dir = self.studio_dir / "scratchpad"
         self.token_store = ColabTokenStore(self.workspace)
         self.pair_store = StudioPairStore(self.workspace)
         self._colab_client_factory = colab_client_factory or (
@@ -235,37 +257,156 @@ class StudioService:
             raise StudioError("DF102", f"Unknown studio run: {clean_id}")
         return StudioRunRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
+    def _load_active_runtime(self) -> dict[str, Any] | None:
+        if not self.active_runtime_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.active_runtime_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return dict(raw) if isinstance(raw, Mapping) else None
+
+    def _save_active_runtime(self, payload: Mapping[str, Any] | None) -> None:
+        if payload is None:
+            with contextlib.suppress(OSError):
+                self.active_runtime_path.unlink(missing_ok=True)
+            return
+        atomic_write_text(
+            self.active_runtime_path,
+            json.dumps(dict(payload), indent=2, ensure_ascii=False) + "\n",
+        )
+        with contextlib.suppress(OSError):
+            os.chmod(self.studio_dir, 0o700)
+            os.chmod(self.active_runtime_path, 0o600)
+
+    def _redacted_active_runtime(self, cfg: ColabConfig | None = None) -> dict[str, Any]:
+        resolved_cfg = cfg or self.get_config()
+        timeout_min = resolved_cfg.idle_timeout_minutes
+        raw = self._load_active_runtime()
+        if not raw or not str(raw.get("runtime_name") or "").strip():
+            return {
+                "active": False,
+                "runtime_name": "",
+                "spec_id": "",
+                "started_at": None,
+                "last_used_at": None,
+                "idle_timeout_minutes": timeout_min,
+                "idle_seconds": 0,
+                "expires_in_seconds": timeout_min * 60 if timeout_min > 0 else None,
+                "expired": False,
+            }
+        started_at = str(raw.get("started_at") or "").strip() or None
+        last_used_at = str(raw.get("last_used_at") or started_at or "").strip() or None
+        idle_seconds = 0
+        if last_used_at:
+            try:
+                parsed = datetime.fromisoformat(last_used_at.replace("Z", "+00:00"))
+                idle_seconds = max(0, int((datetime.now(UTC) - parsed).total_seconds()))
+            except ValueError:
+                idle_seconds = 0
+        timeout_secs = timeout_min * 60
+        expires_in = max(0, timeout_secs - idle_seconds) if timeout_min > 0 else None
+        expired = timeout_min > 0 and idle_seconds >= timeout_secs
+        short_name = str(raw.get("runtime_name") or "").strip().rsplit("/", 1)[-1]
+        return {
+            "active": True,
+            "runtime_name": short_name,
+            "spec_id": str(raw.get("spec_id") or resolved_cfg.default_spec),
+            "started_at": started_at,
+            "last_used_at": last_used_at,
+            "idle_timeout_minutes": timeout_min,
+            "idle_seconds": idle_seconds,
+            "expires_in_seconds": expires_in,
+            "expired": expired,
+        }
+
+    def _oauth_checklist(
+        self,
+        cfg: ColabConfig,
+        token_status: Mapping[str, Any],
+        active_runtime: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        has_client_id = bool(cfg.client_id)
+        is_connected = bool(token_status.get("connected"))
+        runtime_ready = cfg.execution_mode == "local" or (has_client_id and is_connected)
+        client_suffix = cfg.client_id[-12:] if len(cfg.client_id) > 12 else cfg.client_id
+        return [
+            {
+                "id": "client_id",
+                "ok": has_client_id,
+                "detail": f"Configured (*{client_suffix})" if has_client_id else "Add Google Desktop OAuth Client ID",
+            },
+            {
+                "id": "sign_in",
+                "ok": is_connected,
+                "detail": (
+                    f"Active until {token_status.get('expires_at')}"
+                    if is_connected and token_status.get("expires_at")
+                    else ("Authenticated" if is_connected else "Sign in with Google BYO account")
+                ),
+            },
+            {
+                "id": "runtime_ready",
+                "ok": runtime_ready,
+                "detail": (
+                    f"Warm session: {active_runtime.get('spec_id') or cfg.default_spec}"
+                    if active_runtime.get("active")
+                    else (
+                        f"Local mode ({cfg.local_device})"
+                        if cfg.execution_mode == "local"
+                        else (f"Ready ({cfg.default_spec})" if runtime_ready else "Complete OAuth setup")
+                    )
+                ),
+            },
+        ]
+
     def colab_status(self) -> dict[str, Any]:
         cfg = self.get_config()
         token_status = self.token_store.redacted_status()
+        active_runtime = self._redacted_active_runtime(cfg)
         return {
             **cfg.to_dict(),
             **token_status,
             "oauth_ready": bool(cfg.client_id),
             "specs_count": len(DEFAULT_COLAB_SPECS),
+            "active_runtime": active_runtime,
+            "oauth_checklist": self._oauth_checklist(cfg, token_status, active_runtime),
         }
 
     def colab_configure(
         self,
         *,
-        client_id: str,
-        default_spec: str,
-        execution_mode: ExecutionMode,
+        client_id: str | None = None,
+        default_spec: str | None = None,
+        execution_mode: ExecutionMode | None = None,
         allow_gpu_fallback: bool | None = None,
         local_python: str | None = None,
         local_device: LocalDevicePreference | None = None,
+        idle_timeout_minutes: int | None = None,
     ) -> dict[str, Any]:
         prev = self.get_config()
+        resolved_client_id = prev.client_id if client_id is None else client_id.strip()
+        resolved_spec = (
+            prev.default_spec
+            if default_spec is None
+            else require_text(default_spec, "default_spec", max_chars=64)
+        )
+        resolved_mode: ExecutionMode = (
+            prev.execution_mode if execution_mode is None else execution_mode
+        )
         resolved_local_py = prev.local_python if local_python is None else str(local_python).strip()
         resolved_local_dev = (
             prev.local_device
             if local_device is None
             else (str(local_device).strip().lower() or "auto")
         )
+        resolved_idle_timeout = (
+            prev.idle_timeout_minutes if idle_timeout_minutes is None else idle_timeout_minutes
+        )
         cfg = ColabConfig(
-            client_id=client_id.strip(),
-            default_spec=require_text(default_spec, "default_spec", max_chars=64),
-            execution_mode=execution_mode,
+            client_id=resolved_client_id,
+            default_spec=resolved_spec,
+            execution_mode=resolved_mode,
             byo_account_only=True,
             keep_alive=False,
             allow_gpu_fallback=(
@@ -275,6 +416,7 @@ class StudioService:
             ),
             local_python=resolved_local_py,
             local_device=resolved_local_dev,  # type: ignore[arg-type]
+            idle_timeout_minutes=resolved_idle_timeout,
         )
         self._save_config(cfg)
         return self.colab_status()
@@ -356,9 +498,356 @@ class StudioService:
             allow_gpu_fallback=cfg.allow_gpu_fallback,
             local_python=cfg.local_python,
             local_device=cfg.local_device,
+            idle_timeout_minutes=cfg.idle_timeout_minutes,
         )
         self._save_config(updated)
         return self.colab_status()
+
+    def colab_disconnect(self, *, suppress_errors: bool = True) -> dict[str, Any]:
+        """Release any warm interactive Colab runtime and clear cached session state."""
+        cfg = self.get_config()
+        raw = self._load_active_runtime()
+        full_name = str(raw.get("runtime_name") or "").strip() if raw else ""
+        short_name = full_name.rsplit("/", 1)[-1]
+        had_active = bool(full_name)
+        if full_name:
+            token: str | None = None
+            try:
+                token = self.token_store.ensure_fresh_access_token(client_id=cfg.client_id)
+            except StudioError:
+                if not suppress_errors:
+                    raise
+            if token:
+                client = self._colab_client_factory(token)
+                self._release_colab_runtime(
+                    client=client,
+                    token=token,
+                    runtime_name=full_name,
+                    suppress_errors=suppress_errors,
+                )
+        self._save_active_runtime(None)
+        return {
+            "disconnected": had_active,
+            "runtime_name": short_name,
+            "colab_status": self.colab_status(),
+        }
+
+    def colab_exec_cell(
+        self,
+        *,
+        code: str,
+        execution_mode: str = "",
+        runtime_spec: str = "",
+        timeout_s: int = 120,
+        reset_runtime: bool = False,
+    ) -> dict[str, Any]:
+        """Execute an interactive Python scratchpad cell on warm Colab runtime or local Python."""
+        if not isinstance(code, str) or "\x00" in code or not code.strip() or len(code) > 65536:
+            raise StudioError("DF618", "code must be a non-empty Python snippet up to 65536 chars")
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, int)
+            or timeout_s < 5
+            or timeout_s > 600
+        ):
+            raise StudioError("DF618", "timeout_s must be an integer between 5 and 600")
+        cfg = self.get_config()
+        mode_clean = (execution_mode or "").strip()
+        if mode_clean and mode_clean not in {"colab_api", "notebook_fallback", "local"}:
+            raise StudioError("DF618", "execution_mode must be colab_api, notebook_fallback, or local")
+        effective_mode = mode_clean or cfg.execution_mode
+        resolved_spec = (runtime_spec or "").strip() or cfg.default_spec
+
+        redacted = self._redacted_active_runtime(cfg)
+        if reset_runtime or (redacted.get("active") and redacted.get("expired")):
+            self.colab_disconnect(suppress_errors=True)
+        elif effective_mode == "colab_api" and redacted.get("active") and redacted.get("spec_id") != resolved_spec:
+            self.colab_disconnect(suppress_errors=True)
+
+        started_ms = time.monotonic()
+        if effective_mode == "colab_api":
+            res = self._exec_scratchpad_colab(
+                cfg=cfg,
+                code=code,
+                spec_id=resolved_spec,
+                timeout_s=timeout_s,
+            )
+            elapsed_ms = max(1, int((time.monotonic() - started_ms) * 1000))
+            return {
+                "ok": bool(res["ok"]),
+                "execution_mode": effective_mode,
+                "runtime_spec": res["spec_id"],
+                "reused_runtime": bool(res["reused"]),
+                "stdout": res["stdout"],
+                "stderr": res["stderr"],
+                "events": res["events"],
+                "duration_ms": elapsed_ms,
+                "active_runtime": self._redacted_active_runtime(cfg),
+            }
+
+        res = self._exec_scratchpad_local(cfg=cfg, code=code, timeout_s=timeout_s)
+        elapsed_ms = max(1, int((time.monotonic() - started_ms) * 1000))
+        return {
+            "ok": bool(res["ok"]),
+            "execution_mode": effective_mode,
+            "runtime_spec": f"local_{cfg.local_device}",
+            "reused_runtime": False,
+            "stdout": res["stdout"],
+            "stderr": res["stderr"],
+            "events": res["events"],
+            "duration_ms": elapsed_ms,
+            "active_runtime": self._redacted_active_runtime(cfg),
+        }
+
+    def _exec_scratchpad_colab(
+        self,
+        *,
+        cfg: ColabConfig,
+        code: str,
+        spec_id: str,
+        timeout_s: int = 120,
+    ) -> dict[str, Any]:
+        token = self.token_store.ensure_fresh_access_token(client_id=cfg.client_id)
+        if not token:
+            raise StudioError(
+                "DF618",
+                "Google Colab OAuth is not connected. Sign in with `dforge studio colab-login` or pass `--mode local`.",
+            )
+        client = self._colab_client_factory(token)
+        cached = self._load_active_runtime()
+        reused = False
+        res: dict[str, Any] | None = None
+        resolved_spec_id = spec_id
+
+        if (
+            cached
+            and str(cached.get("spec_id") or "") == spec_id
+            and isinstance(cached.get("connection_info"), Mapping)
+            and str(cached.get("runtime_name") or "").strip()
+        ):
+            try:
+                res = client.execute_code_on_jupyter(
+                    dict(cached["connection_info"]),
+                    code,
+                    job_tag="scratchpad_cell",
+                    timeout_s=float(timeout_s),
+                )
+                reused = True
+                self._save_active_runtime(
+                    {
+                        **cached,
+                        "last_used_at": utc_now_iso(),
+                    }
+                )
+            except StudioError:
+                self.colab_disconnect(suppress_errors=True)
+                cached = None
+
+        if res is None:
+            fallback_keys: list[dict[str, str]] | None = None
+            primary_key = to_colab_runtime_key(spec_id)
+            if cfg.allow_gpu_fallback and primary_key["variant"] == "VARIANT_GPU":
+                candidates = [cand for cand in GPU_FALLBACK_ORDER if cand != spec_id]
+                if candidates:
+                    fallback_keys = [to_colab_runtime_key(cand) for cand in candidates]
+            runtime = client.create_runtime(primary_key, fallback_specs=fallback_keys)
+            resolved_spec_id = str(runtime.get("_resolved_spec_id") or spec_id)
+            runtime_name = str(runtime.get("name") or "").strip()
+            conn_info = runtime.get("connectionInfo")
+            if not runtime_name or not isinstance(conn_info, Mapping):
+                if runtime_name:
+                    with contextlib.suppress(StudioError):
+                        client.delete_runtime(runtime_name)
+                raise StudioError("DF099", "Colab runtime missing connection info")
+            now_iso = utc_now_iso()
+            self._save_active_runtime(
+                {
+                    "runtime_name": runtime_name,
+                    "spec_id": resolved_spec_id,
+                    "started_at": now_iso,
+                    "last_used_at": now_iso,
+                    "connection_info": dict(conn_info),
+                }
+            )
+            res = client.execute_code_on_jupyter(
+                dict(conn_info),
+                code,
+                job_tag="scratchpad_cell",
+                timeout_s=float(timeout_s),
+            )
+            self._save_active_runtime(
+                {
+                    "runtime_name": runtime_name,
+                    "spec_id": resolved_spec_id,
+                    "started_at": now_iso,
+                    "last_used_at": utc_now_iso(),
+                    "connection_info": dict(conn_info),
+                }
+            )
+
+        stdout = str(res.get("stdout") or "").replace("\x00", "")[:65536]
+        ws_stderr = str(res.get("stderr") or "").replace("\x00", "").strip()
+        ws_err = str(res.get("error") or "").replace("\x00", "").strip()
+        raw_result = res.get("result")
+        result_err = ""
+        if isinstance(raw_result, Mapping):
+            err_name = str(raw_result.get("ename") or "").strip()
+            err_val = str(raw_result.get("evalue") or "").strip()
+            if err_name or err_val:
+                result_err = f"{err_name}: {err_val}".strip(": ")
+        kernel_err = ws_err or result_err
+        stderr_parts: list[str] = []
+        if ws_stderr:
+            stderr_parts.append(ws_stderr)
+        for part in (ws_err, result_err):
+            if part and not any(part in existing for existing in stderr_parts):
+                stderr_parts.append(part)
+        stderr = "\n".join(stderr_parts)[:65536]
+        events = list(res.get("events") or parse_dataforge_events(stdout))
+        status_ok = str(res.get("status") or "ok").lower() == "ok" and not kernel_err
+        return {
+            "ok": status_ok,
+            "spec_id": resolved_spec_id,
+            "reused": reused,
+            "stdout": stdout,
+            "stderr": stderr,
+            "events": events,
+        }
+
+    def _exec_scratchpad_local(
+        self,
+        *,
+        cfg: ColabConfig,
+        code: str,
+        timeout_s: int,
+    ) -> dict[str, Any]:
+        python_exe = resolve_local_python(cfg.local_python)
+        if not python_exe and not getattr(sys, "frozen", False) and sys.executable:
+            python_exe = sys.executable
+        if not python_exe:
+            raise StudioError(
+                "DF618",
+                "No local Python interpreter found. Configure Local Python or select Colab API mode.",
+            )
+        self.scratchpad_dir.mkdir(parents=True, exist_ok=True)
+        script_path = self.scratchpad_dir / "scratchpad_cell.py"
+        atomic_write_text(script_path, code.rstrip() + "\n")
+        try:
+            completed = subprocess.run(
+                [python_exe, str(script_path)],
+                cwd=str(self.workspace),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            return {
+                "ok": False,
+                "stdout": out_s.replace("\x00", "")[:65536],
+                "stderr": f"Scratchpad execution timed out after {timeout_s}s.",
+                "events": parse_dataforge_events(out_s),
+            }
+        except OSError as exc:
+            raise StudioError("DF099", f"Local scratchpad launch failed: {exc}") from None
+        stdout = (completed.stdout or "").replace("\x00", "")[:65536]
+        stderr = (completed.stderr or "").replace("\x00", "")[:65536]
+        return {
+            "ok": completed.returncode == 0,
+            "stdout": stdout,
+            "stderr": stderr,
+            "events": parse_dataforge_events(stdout),
+        }
+
+    def export_colab_notebook(
+        self,
+        *,
+        base_model: str,
+        manifest_artifact_id: str = "",
+        epochs: str = "1",
+        lora_r: str = "16",
+        learning_rate: str = "0.0002",
+        runtime_spec: str = "",
+        vaccine_vector_id: str = "",
+        lisa_layers: str = "",
+        scratchpad_code: str = "",
+    ) -> dict[str, Any]:
+        """Generate and save a standalone nbformat 4.5 Colab notebook for Studio fine-tuning."""
+        clean_model = require_text(base_model, "base_model", max_chars=256)
+        cfg = self.get_config()
+        resolved_spec = (runtime_spec or "").strip() or cfg.default_spec
+        try:
+            epochs_i = int((epochs or "1").strip() or "1")
+            lora_r_i = int((lora_r or "16").strip() or "16")
+            lr_f = float((learning_rate or "0.0002").strip() or "0.0002")
+            lisa_i = int((lisa_layers or "0").strip() or "0")
+        except ValueError:
+            raise StudioError("DF618", "epochs, lora_r, learning_rate, and lisa_layers must be numeric") from None
+        if epochs_i < 1 or lora_r_i < 1 or not math.isfinite(lr_f) or lr_f <= 0 or lisa_i < 0:
+            raise StudioError("DF618", "Notebook hyperparameters are out of valid range")
+
+        slug = safe_export_slug(clean_model.split("/")[-1], fallback="dataforge_colab")
+        dataset_name = "sft_dataset.jsonl"
+        if manifest_artifact_id.strip():
+            with contextlib.suppress(StudioError, DesktopDataError):
+                bundle = export_unsloth_sft_jsonl(
+                    self.workspace,
+                    manifest_artifact_id=manifest_artifact_id.strip(),
+                )
+                dataset_name = Path(bundle.sft_jsonl_path).name
+
+        vaccine_path: str | None = None
+        if vaccine_vector_id.strip():
+            with contextlib.suppress(StudioError):
+                vaccine_path = self._load_vector(vaccine_vector_id.strip()).vector_path
+
+        ft_cfg = FinetuneJobConfig(
+            base_model=clean_model,
+            sft_jsonl_path=dataset_name,
+            output_name=slug,
+            epochs=epochs_i,
+            lora_r=lora_r_i,
+            learning_rate=lr_f,
+            runtime_spec=resolved_spec,
+            vaccine_vector_path=vaccine_path,
+            lisa_layers=lisa_i,
+        )
+        script_text = render_unsloth_training_script(ft_cfg, remote_dataset_path=dataset_name)
+        is_seq2seq = is_seq2seq_translation_model(clean_model)
+        pip_pkgs = " ".join(_SEQ2SEQ_PACKAGES if is_seq2seq else (*_UNSLOTH_PACKAGES, "safetensors"))
+        cells: list[tuple[str, str]] = [
+            (
+                "markdown",
+                (
+                    f"# DataForge Studio: Colab Fine-Tune (`{slug}`)\n\n"
+                    f"- **Base model:** `{clean_model}`\n"
+                    f"- **Target runtime:** `{resolved_spec}` | **Epochs:** `{epochs_i}` | **LoRA r:** `{lora_r_i}` | **LR:** `{lr_f}`"
+                ),
+            ),
+            (
+                "code",
+                f"!nvidia-smi\n%pip install -q {pip_pkgs}\n",
+            ),
+            ("code", script_text),
+        ]
+        if scratchpad_code.strip():
+            cells.append(("code", scratchpad_code.rstrip() + "\n"))
+
+        filename = f"{slug}_colab.ipynb"
+        notebook = build_ipynb_notebook(filename, cells)
+        notebook_json = json.dumps(notebook, indent=2, ensure_ascii=False) + "\n"
+        self.notebooks_dir.mkdir(parents=True, exist_ok=True)
+        dest = self.notebooks_dir / filename
+        atomic_write_text(dest, notebook_json)
+        return {
+            "filename": filename,
+            "relative_path": f"studio/notebooks/{filename}",
+            "cell_count": len(cells),
+            "notebook_json": notebook_json,
+        }
 
     def colab_list_specs(self) -> dict[str, Any]:
         cfg = self.get_config()
@@ -466,6 +955,44 @@ class StudioService:
         runs.sort(key=lambda item: item["updated_at"], reverse=True)
         return {"runs": runs}
 
+    def cancel_run(self, *, run_id: str) -> dict[str, Any]:
+        """Cancel an active Studio run, terminate any local worker, and persist terminal state."""
+        clean_id = require_text(run_id, "run_id", max_chars=128)
+        run = self._load_run(clean_id)
+        if run.status in _TERMINAL_RUN_STATUSES:
+            return {"run": run.to_dict(), "already_terminal": True}
+
+        key = (str(self.workspace.resolve()), clean_id)
+        with _ACTIVE_RUN_LOCK:
+            handle = _ACTIVE_RUN_HANDLES.get(key)
+            proc = handle.get("proc") if handle is not None else None
+            if handle is not None:
+                handle["cancel_event"].set()
+        if proc is not None:
+            terminate_local_process_tree(proc)
+
+        events = list(run.events)
+        if not events or events[-1].get("stage") != "cancelled":
+            events.append({"stage": "cancelled", "message": "Cancelled by user"})
+            if len(events) > 50:
+                del events[:-50]
+        updated = StudioRunRecord(
+            run_id=run.run_id,
+            kind=run.kind,
+            status="cancelled",
+            execution_mode=run.execution_mode,
+            base_model=run.base_model,
+            runtime_spec=run.runtime_spec,
+            created_at=run.created_at,
+            updated_at=utc_now_iso(),
+            config_summary=dict(run.config_summary),
+            artifacts=dict(run.artifacts),
+            events=tuple(events),
+            error=run.error,
+        )
+        self._save_run(updated)
+        return {"run": updated.to_dict(), "already_terminal": False}
+
     def overview(self) -> dict[str, Any]:
         datasets: list[dict[str, Any]] = []
         state_db = self.workspace / "state" / "dataforge.sqlite"
@@ -522,20 +1049,34 @@ class StudioService:
         download_dir: Path | None = None,
         on_stage: Callable[[str], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_process_start: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         cfg = self.get_config()
         work_dir = self.studio_dir / "local_work" / job_tag
-        return self._local_runner(
-            script=script,
-            work_dir=work_dir,
-            uploads=uploads,
-            python_executable=cfg.local_python,
-            job_tag=job_tag,
-            device_preference=cfg.local_device,
-            download_dir=download_dir,
-            on_stage=on_stage,
-            on_event=on_event,
-        )
+        kwargs: dict[str, Any] = {
+            "script": script,
+            "work_dir": work_dir,
+            "uploads": uploads,
+            "python_executable": cfg.local_python,
+            "job_tag": job_tag,
+            "device_preference": cfg.local_device,
+            "download_dir": download_dir,
+            "on_stage": on_stage,
+            "on_event": on_event,
+        }
+        try:
+            params = inspect.signature(self._local_runner).parameters
+            accepts_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            )
+            if cancel_event is not None and (accepts_var_kw or "cancel_event" in params):
+                kwargs["cancel_event"] = cancel_event
+            if on_process_start is not None and (accepts_var_kw or "on_process_start" in params):
+                kwargs["on_process_start"] = on_process_start
+        except (TypeError, ValueError):
+            pass
+        return self._local_runner(**kwargs)
 
     def _run_remote_colab(
         self,
@@ -943,6 +1484,8 @@ class StudioService:
             def _execute_live(
                 on_stage_cb: Callable[[str], None] | None = None,
                 on_event_cb: Callable[[dict[str, Any]], None] | None = None,
+                cancel_event: threading.Event | None = None,
+                on_process_start: Callable[[Any], None] | None = None,
             ) -> dict[str, Any]:
                 if resolved_mode == "local":
                     return self._run_local_compute(
@@ -952,6 +1495,8 @@ class StudioService:
                         download_dir=download_dir,
                         on_stage=on_stage_cb,
                         on_event=on_event_cb,
+                        cancel_event=cancel_event,
+                        on_process_start=on_process_start,
                     )
                 return self._run_remote_colab(
                     token=str(token),
@@ -970,10 +1515,35 @@ class StudioService:
                 initial_stage = "running_training" if resolved_mode == "local" else "allocating_gpu"
                 stage_state = {"status": initial_stage}
                 live_lock = threading.Lock()
+                run_key = (str(self.workspace.resolve()), run_id)
+                cancel_event = threading.Event()
+                handle: dict[str, Any] = {"cancel_event": cancel_event, "proc": None}
+                with _ACTIVE_RUN_LOCK:
+                    _ACTIVE_RUN_HANDLES[run_key] = handle
                 initial_run = _make_record(initial_stage, local_compute=(resolved_mode == "local"))
+
+                def _on_process_start(proc: Any) -> None:
+                    terminate_now = False
+                    with _ACTIVE_RUN_LOCK:
+                        handle["proc"] = proc
+                        if cancel_event.is_set():
+                            terminate_now = True
+                    if terminate_now:
+                        terminate_local_process_tree(proc)
+
+                def _is_cancelled() -> bool:
+                    if cancel_event.is_set():
+                        return True
+                    with contextlib.suppress(StudioError, OSError, json.JSONDecodeError):
+                        if self._load_run(run_id).status == "cancelled":
+                            cancel_event.set()
+                            return True
+                    return False
 
                 def _on_stage(stage: str) -> None:
                     with live_lock:
+                        if _is_cancelled():
+                            return
                         stage_state["status"] = stage
                         _make_record(
                             stage,
@@ -983,6 +1553,8 @@ class StudioService:
 
                 def _on_event(ev: dict[str, Any]) -> None:
                     with live_lock:
+                        if _is_cancelled():
+                            return
                         live_events.append(dict(ev))
                         if len(live_events) > 50:
                             del live_events[:-50]
@@ -992,12 +1564,32 @@ class StudioService:
                             local_compute=(resolved_mode == "local"),
                         )
 
+                def _save_cancelled() -> None:
+                    cancelled_events = list(live_events)
+                    if not cancelled_events or cancelled_events[-1].get("stage") != "cancelled":
+                        cancelled_events.append({"stage": "cancelled", "message": "Cancelled by user"})
+                        if len(cancelled_events) > 50:
+                            del cancelled_events[:-50]
+                    _make_record(
+                        "cancelled",
+                        events=tuple(cancelled_events),
+                        local_compute=(resolved_mode == "local"),
+                    )
+
                 def _worker() -> None:
                     try:
-                        remote_res = _execute_live(on_stage_cb=_on_stage, on_event_cb=_on_event)
+                        remote_res = _execute_live(
+                            on_stage_cb=_on_stage,
+                            on_event_cb=_on_event,
+                            cancel_event=cancel_event,
+                            on_process_start=_on_process_start,
+                        )
                         events = tuple(remote_res.get("events") or live_events)
                         downloaded = remote_res.get("downloaded_artifacts")
                         with live_lock:
+                            if _is_cancelled():
+                                _save_cancelled()
+                                return
                             _make_record(
                                 "completed",
                                 events=events,
@@ -1006,14 +1598,23 @@ class StudioService:
                                 gpu_auto_shutdown=bool(remote_res.get("gpu_auto_shutdown")),
                                 local_compute=bool(remote_res.get("local_compute") or resolved_mode == "local"),
                             )
+                    except StudioRunCancelled:
+                        with live_lock:
+                            _save_cancelled()
                     except Exception as exc:  # noqa: BLE001 - sanitize remote/local error into run record.
                         with live_lock:
+                            if _is_cancelled():
+                                _save_cancelled()
+                                return
                             _make_record(
                                 "failed",
                                 events=tuple(live_events),
                                 error=_sanitize_studio_error(str(exc)),
                                 local_compute=(resolved_mode == "local"),
                             )
+                    finally:
+                        with _ACTIVE_RUN_LOCK:
+                            _ACTIVE_RUN_HANDLES.pop(run_key, None)
 
                 threading.Thread(
                     target=_worker,
@@ -2150,6 +2751,15 @@ class StudioService:
         slug = safe_export_slug(raw_slug)
         resolved_mode, token = self._resolve_execution(execution_mode)
         cfg = self.get_config()
+        if (
+            resolved_mode == "local"
+            and export_format != "hf_merged"
+            and (sys.platform == "darwin" or cfg.local_device in {"mps", "cpu"})
+        ):
+            raise StudioError(
+                "DF618",
+                "GGUF conversion requires NVIDIA CUDA + 'unsloth'. Use export_format='hf_merged' on Apple MPS/CPU, or run with execution_mode='colab_api'.",
+            )
         resolved_spec = (
             f"local_{cfg.local_device}"
             if resolved_mode == "local"

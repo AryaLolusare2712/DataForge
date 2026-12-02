@@ -125,7 +125,7 @@ class PublicHttpClient:
                         "Accept": "text/plain, text/markdown, text/html;q=0.9, */*;q=0.1",
                         "Accept-Encoding": "identity",
                         "Connection": "close",
-                        "User-Agent": "DataForge/0.1.0",
+                        "User-Agent": "DataForge/0.2.0",
                     },
                 )
                 self._set_timeout(connection, deadline)

@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from dataforge.desktop.protocol import DesktopRequest
 
-DATAFORGE_VERSION = "0.1.0"
+DATAFORGE_VERSION = "0.2.0"
 _MAX_PATH_CHARS = 4096
 _TEXT_SUFFIXES = frozenset({".txt", ".md"})
 _SUBTITLE_SUFFIXES = frozenset({".srt", ".vtt", ".ass", ".ssa"})
@@ -623,7 +623,7 @@ class DesktopAdapter:
             from dataforge.plugins.host import PluginHost
             from dataforge.plugins.registry import PluginRegistry
 
-            self._plugin_registry = PluginRegistry()
+            self._plugin_registry = PluginRegistry(dataforge_version=DATAFORGE_VERSION)
             self._plugin_host = PluginHost(self._plugin_registry)
         return self._plugin_registry, self._plugin_host
 
@@ -643,13 +643,40 @@ class DesktopAdapter:
                 raw_fb = payload.get("allow_gpu_fallback")
                 raw_local_py = payload.get("local_python")
                 raw_local_dev = str(payload.get("local_device") or "").strip()
+                raw_idle = str(payload.get("idle_timeout_minutes") or "").strip()
+                raw_exec = str(payload.get("execution_mode") or "").strip()
                 return service.colab_configure(
-                    client_id=str(payload["client_id"]),
-                    default_spec=str(payload["default_spec"]),
-                    execution_mode=str(payload["execution_mode"]),  # type: ignore[arg-type]
+                    client_id=str(payload["client_id"]) if "client_id" in payload else None,
+                    default_spec=str(payload["default_spec"]) if "default_spec" in payload else None,
+                    execution_mode=(raw_exec or None) if "execution_mode" in payload else None,  # type: ignore[arg-type]
                     allow_gpu_fallback=(str(raw_fb) == "true") if raw_fb is not None else None,
                     local_python=str(raw_local_py) if raw_local_py is not None else None,
                     local_device=raw_local_dev or None,  # type: ignore[arg-type]
+                    idle_timeout_minutes=int(raw_idle) if raw_idle else None,
+                )
+            if method == "studio.colab.exec_cell":
+                raw_timeout = str(payload.get("timeout_s") or "").strip()
+                return service.colab_exec_cell(
+                    code=str(payload["code"]),
+                    execution_mode=str(payload.get("execution_mode") or ""),
+                    runtime_spec=str(payload.get("runtime_spec") or ""),
+                    timeout_s=int(raw_timeout) if raw_timeout else 120,
+                    reset_runtime=str(payload.get("reset_runtime") or "").lower() == "true",
+                )
+            if method == "studio.colab.disconnect":
+                raw_suppress = str(payload.get("suppress_errors") or "true").strip().lower()
+                return service.colab_disconnect(suppress_errors=(raw_suppress != "false"))
+            if method == "studio.notebook.export":
+                return service.export_colab_notebook(
+                    base_model=str(payload["base_model"]),
+                    manifest_artifact_id=str(payload.get("manifest_artifact_id") or ""),
+                    epochs=str(payload.get("epochs") or "1"),
+                    lora_r=str(payload.get("lora_r") or "16"),
+                    learning_rate=str(payload.get("learning_rate") or "0.0002"),
+                    runtime_spec=str(payload.get("runtime_spec") or ""),
+                    vaccine_vector_id=str(payload.get("vaccine_vector_id") or ""),
+                    lisa_layers=str(payload.get("lisa_layers") or ""),
+                    scratchpad_code=str(payload.get("scratchpad_code") or ""),
                 )
             if method == "studio.local.probe":
                 return service.local_probe(
@@ -876,6 +903,8 @@ class DesktopAdapter:
                 )
             if method == "studio.runs.list":
                 return service.runs_list()
+            if method == "studio.runs.cancel":
+                return service.cancel_run(run_id=str(payload["run_id"]))
         except StudioError as exc:
             raise ProtocolFault(exc.code) from None
         raise ProtocolFault("DF619")
@@ -888,7 +917,7 @@ class DesktopAdapter:
         from dataforge.plugins.registry import PluginRegistry
 
         if self._plugin_registry is None:
-            self._plugin_registry = PluginRegistry()
+            self._plugin_registry = PluginRegistry(dataforge_version=DATAFORGE_VERSION)
             self._plugin_host = PluginHost(self._plugin_registry)
         registry = self._plugin_registry
         host = self._plugin_host

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Optional tag to create or update GitHub Release assets (e.g. v0.1.1)
+        description: Optional tag to create or update GitHub Release assets (e.g. v0.2.0)
         required: false
         default: ""
   push:

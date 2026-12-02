@@ -11,6 +11,7 @@ import {
   type WeightTensorSummary,
 } from "./desktopIpc";
 import { type TranslationKey, useI18n } from "./i18n";
+import { appendOutput, pushToast } from "./workbenchBus";
 
 export function formatLayerRanges(selected: string[], orderedAll: string[]): string {
   if (!selected.length || !orderedAll.length) return "";
@@ -326,6 +327,7 @@ function computeTotalEffectiveNorm(res: WeightInspectionResult): number {
 type WeightInspectorProps = {
   runs: StudioRun[];
   selectedAdapterRunId: string;
+  droppedWeightPath?: string | null;
   onOverviewChanged: () => Promise<void> | void;
   onAdapterEdited?: (newRunId: string) => void;
   busy?: boolean;
@@ -334,6 +336,7 @@ type WeightInspectorProps = {
 export function WeightInspectorSection({
   runs,
   selectedAdapterRunId,
+  droppedWeightPath = null,
   onOverviewChanged,
   onAdapterEdited,
   busy = false,
@@ -347,6 +350,11 @@ export function WeightInspectorSection({
   const [inspectRunId, setInspectRunId] = useState(selectedAdapterRunId);
   const lastPropRunIdRef = useRef(selectedAdapterRunId);
   const [customPath, setCustomPath] = useState("");
+  useEffect(() => {
+    if (droppedWeightPath) {
+      setCustomPath(droppedWeightPath);
+    }
+  }, [droppedWeightPath]);
   const [inspection, setInspection] = useState<StudioWeightsInspectResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -537,6 +545,12 @@ export function WeightInspectorSection({
           path: res.edit_summary.output_path,
         }),
       );
+      pushToast({ kind: "success", title: t("toast.weightsSaved"), detail: res.edit_summary.output_path });
+      appendOutput({
+        level: "success",
+        source: "weights",
+        message: `${res.edit_summary.modified_tensors} tensors -> ${res.edit_summary.output_path}`,
+      });
       if (res.run.artifacts.adapter_zip_path) {
         setCustomPath("");
         lastPropRunIdRef.current = res.run.run_id;
@@ -1139,6 +1153,12 @@ export function VectorInspectorSection({
         topLabel,
       });
       setStatusMsg(t("vector.editSaved", { id: res.vector.vector_id, trait: res.vector.trait }));
+      pushToast({ kind: "success", title: t("toast.vectorSaved"), detail: `${res.vector.trait} (${res.vector.vector_id})` });
+      appendOutput({
+        level: "success",
+        source: "vector",
+        message: `${res.vector.trait} (${res.vector.vector_id})`,
+      });
       await onOverviewChanged();
       onVectorCreated(res.vector.vector_id);
     } catch (err) {

@@ -76,7 +76,11 @@ _REQUEST_METHODS = frozenset(
         "studio.weights.stream_bake",
         "studio.vector.inspect",
         "studio.vector.edit",
+        "studio.colab.exec_cell",
+        "studio.colab.disconnect",
+        "studio.notebook.export",
         "studio.runs.list",
+        "studio.runs.cancel",
         "shutdown",
     }
 )
@@ -124,7 +128,7 @@ _PAYLOAD_KEYS = {
     "plugin.remove": frozenset({"plugin_id", "confirmation"}),
     "studio.overview": frozenset({"workspace"}),
     "studio.colab.status": frozenset({"workspace"}),
-    "studio.colab.configure": frozenset({"workspace", "client_id", "default_spec", "execution_mode"}),
+    "studio.colab.configure": frozenset({"workspace"}),
     "studio.colab.login": frozenset({"workspace", "client_id", "client_id_file"}),
     "studio.colab.specs": frozenset({"workspace"}),
     "studio.local.probe": frozenset({"workspace"}),
@@ -163,11 +167,39 @@ _PAYLOAD_KEYS = {
     "studio.weights.stream_bake": frozenset({"workspace", "source_path", "mode"}),
     "studio.vector.inspect": frozenset({"workspace", "vector_id"}),
     "studio.vector.edit": frozenset({"workspace", "vector_id", "scale", "normalize"}),
+    "studio.colab.exec_cell": frozenset({"workspace", "code"}),
+    "studio.colab.disconnect": frozenset({"workspace"}),
+    "studio.notebook.export": frozenset({"workspace", "base_model"}),
     "studio.runs.list": frozenset({"workspace"}),
+    "studio.runs.cancel": frozenset({"workspace", "run_id"}),
     "shutdown": frozenset(),
 }
 _OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
-    "studio.colab.configure": frozenset({"allow_gpu_fallback", "local_python", "local_device"}),
+    "studio.colab.configure": frozenset(
+        {
+            "client_id",
+            "default_spec",
+            "execution_mode",
+            "allow_gpu_fallback",
+            "local_python",
+            "local_device",
+            "idle_timeout_minutes",
+        }
+    ),
+    "studio.colab.exec_cell": frozenset({"execution_mode", "runtime_spec", "timeout_s", "reset_runtime"}),
+    "studio.colab.disconnect": frozenset({"suppress_errors"}),
+    "studio.notebook.export": frozenset(
+        {
+            "manifest_artifact_id",
+            "epochs",
+            "lora_r",
+            "learning_rate",
+            "runtime_spec",
+            "vaccine_vector_id",
+            "lisa_layers",
+            "scratchpad_code",
+        }
+    ),
     "studio.local.probe": frozenset({"python_executable"}),
     "studio.finetune.launch": frozenset({"lisa_layers"}),
     "studio.steering.compare": frozenset({"prompts"}),
@@ -315,7 +347,24 @@ def parse_request(payload: bytes) -> DesktopRequest:
             or (key == "display_name" and method == "dataset.rename")
             or (
                 method == "studio.colab.configure"
-                and key in {"client_id", "local_python", "local_device"}
+                and key in {"client_id", "local_python", "local_device", "idle_timeout_minutes"}
+            )
+            or (
+                method == "studio.colab.exec_cell"
+                and key in {"execution_mode", "runtime_spec", "timeout_s", "reset_runtime"}
+            )
+            or (method == "studio.colab.disconnect" and key == "suppress_errors")
+            or (
+                method == "studio.notebook.export"
+                and key
+                in {
+                    "manifest_artifact_id",
+                    "epochs",
+                    "lora_r",
+                    "learning_rate",
+                    "lisa_layers",
+                    "scratchpad_code",
+                }
             )
             or (method == "studio.local.probe" and key == "python_executable")
             or (method == "studio.finetune.launch" and key == "lisa_layers")
@@ -337,7 +386,10 @@ def parse_request(payload: bytes) -> DesktopRequest:
             )
             or (
                 method in {"studio.steering.compare", "studio.adapter.compare"}
-                and key == "prompts"
+                and (
+                    key == "prompts"
+                    or (key == "prompt" and bool(request_payload.get("prompts")))
+                )
             )
             or (
                 method == "studio.model.export"
@@ -348,10 +400,11 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 and key in {"vaccine_vector_id", "runtime_spec", "execution_mode"}
             )
         )
+        max_item_len = 65536 if key in {"code", "scratchpad_code"} else 16384
         if (
             not isinstance(item, str)
             or (not item and not optional_empty)
-            or len(item) > 16384
+            or len(item) > max_item_len
             or "\x00" in item
         ):
             raise ProtocolFault("DF618")
@@ -434,13 +487,19 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 raise ProtocolFault("DF618")
             if key == "lisa_layers" and item and (not item.isdecimal() or not 0 <= int(item) <= 64):
                 raise ProtocolFault("DF618")
+            if key == "idle_timeout_minutes" and item and (not item.isdecimal() or not 0 <= int(item) <= 240):
+                raise ProtocolFault("DF618")
+            if key == "timeout_s" and item and (not item.isdecimal() or not 5 <= int(item) <= 600):
+                raise ProtocolFault("DF618")
+            if key in {"reset_runtime", "suppress_errors"} and item and item not in {"true", "false"}:
+                raise ProtocolFault("DF618")
             if key == "bake_mode" and item not in {"none", "orthogonalize", "bias_shift"}:
                 raise ProtocolFault("DF618")
             if method == "studio.weights.stream_bake" and key == "mode" and item not in {"orthogonalize", "bias_shift", "layer_scale"}:
                 raise ProtocolFault("DF618")
-            if key == "epochs" and (not item.isdecimal() or not 1 <= int(item) <= 20):
+            if key == "epochs" and (item or method != "studio.notebook.export") and (not item.isdecimal() or not 1 <= int(item) <= 20):
                 raise ProtocolFault("DF618")
-            if key == "lora_r" and (not item.isdecimal() or int(item) not in {4, 8, 16, 32, 64, 128}):
+            if key == "lora_r" and (item or method != "studio.notebook.export") and (not item.isdecimal() or int(item) not in {4, 8, 16, 32, 64, 128}):
                 raise ProtocolFault("DF618")
             if key in {"learning_rate", "layer_fraction", "alpha", "global_scale", "scale", "layer_scale"} and item:
                 try:

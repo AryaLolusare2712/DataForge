@@ -1,5 +1,13 @@
 :root, :root[data-theme="light"] {
   color-scheme: light;
+  --sidebar-width: 216px;
+  --panel-height: 220px;
+  --diff-ins-bg: rgba(19, 115, 51, 0.14);
+  --diff-ins-fg: #0d652d;
+  --diff-del-bg: rgba(197, 34, 31, 0.14);
+  --diff-del-fg: #a50e0e;
+  --overlay-bg: rgba(15, 23, 42, 0.36);
+  --sash-hover: rgba(26, 115, 232, 0.55);
   --canvas: #f3f4f6;
   --sidebar: #f3f3f3;
   --tabbar: #e8eaed;
@@ -42,6 +50,12 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
+  --diff-ins-bg: rgba(129, 201, 149, 0.18);
+  --diff-ins-fg: #a8dab5;
+  --diff-del-bg: rgba(242, 139, 130, 0.2);
+  --diff-del-fg: #f6aea9;
+  --overlay-bg: rgba(0, 0, 0, 0.54);
+  --sash-hover: rgba(138, 180, 248, 0.6);
   --canvas: #1a1b1e;
   --sidebar: #181818;
   --tabbar: #141517;
@@ -85,6 +99,12 @@
 @media (prefers-color-scheme: dark) {
   :root[data-theme="system"] {
     color-scheme: dark;
+    --diff-ins-bg: rgba(129, 201, 149, 0.18);
+    --diff-ins-fg: #a8dab5;
+    --diff-del-bg: rgba(242, 139, 130, 0.2);
+    --diff-del-fg: #f6aea9;
+    --overlay-bg: rgba(0, 0, 0, 0.54);
+    --sash-hover: rgba(138, 180, 248, 0.6);
     --canvas: #1a1b1e;
     --sidebar: #181818;
     --tabbar: #141517;

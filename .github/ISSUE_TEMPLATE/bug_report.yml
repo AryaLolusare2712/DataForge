@@ -40,7 +40,7 @@ body:
     attributes:
       label: DataForge Version
       description: Release tag or git commit SHA
-      placeholder: "v0.1.0"
+      placeholder: "v0.2.0"
     validations:
       required: true
   - type: textarea

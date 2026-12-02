@@ -14,7 +14,7 @@ export type DesktopDiagnosticCode =
   | "DF906" | "DF907" | "DF908" | "DF909" | "DF910" | "DF911"
   | "DF614" | "DF615" | "DF616" | "DF617" | "DF618" | "DF619"
   | "DF620" | "DF621" | "DF622" | "DF623" | "DF624" | "DF625"
-  | "DF626" | "DF627" | "DF628" | "DF629";
+  | "DF626" | "DF627" | "DF628" | "DF629" | "DF630" | "DF631" | "DF632";
 
 export type DesktopDiagnostic = {
   code: DesktopDiagnosticCode;
@@ -297,6 +297,24 @@ export type StudioLocalDevicePreference = "auto" | "cuda" | "mps" | "cpu";
 export type StudioBakeMode = "none" | "orthogonalize" | "bias_shift";
 export type StudioStreamSurgeryMode = "orthogonalize" | "bias_shift" | "layer_scale";
 
+export type StudioActiveRuntime = {
+  active: boolean;
+  runtime_name: string;
+  spec_id: string;
+  started_at: string | null;
+  last_used_at: string | null;
+  idle_timeout_minutes: number;
+  idle_seconds: number;
+  expires_in_seconds: number | null;
+  expired: boolean;
+};
+
+export type StudioOauthCheckItem = {
+  id: "client_id" | "sign_in" | "runtime_ready" | string;
+  ok: boolean;
+  detail: string;
+};
+
 export type StudioColabStatus = {
   client_id: string;
   default_spec: string;
@@ -306,12 +324,40 @@ export type StudioColabStatus = {
   allow_gpu_fallback?: boolean;
   local_python?: string;
   local_device?: StudioLocalDevicePreference;
+  idle_timeout_minutes?: number;
   connected: boolean;
   has_refresh_token: boolean;
   expires_at: string | null;
   scopes: string[];
   oauth_ready: boolean;
   specs_count: number;
+  active_runtime?: StudioActiveRuntime;
+  oauth_checklist?: StudioOauthCheckItem[];
+};
+
+export type StudioColabExecCellResult = {
+  ok: boolean;
+  execution_mode: StudioExecutionMode | string;
+  runtime_spec: string;
+  reused_runtime: boolean;
+  stdout: string;
+  stderr: string;
+  events: Record<string, unknown>[];
+  duration_ms: number;
+  active_runtime?: StudioActiveRuntime;
+};
+
+export type StudioColabDisconnectResult = {
+  disconnected: boolean;
+  runtime_name: string;
+  colab_status: StudioColabStatus;
+};
+
+export type StudioNotebookExportResult = {
+  filename: string;
+  relative_path: string;
+  cell_count: number;
+  notebook_json: string;
 };
 
 export type StudioLocalTierRecommendation = {
@@ -709,6 +755,33 @@ export type VectorEditResult = {
   vector: StudioVector;
   inspection: VectorInspectionResult;
 };
+
+export type RecentWorkspaceItem = {
+  id: string;
+  displayName: string;
+  active: boolean;
+};
+
+export type RecentWorkspacesResult = {
+  workspaces: RecentWorkspaceItem[];
+};
+
+export type StudioRunCancelResult = {
+  run: StudioRun;
+  already_terminal?: boolean;
+};
+
+export type DroppedWeightsResult = {
+  displayName: string;
+  sourcePath: string;
+};
+
+export type DroppedFileEventPayload = {
+  displayName: string;
+  suffix: string;
+  sizeBytes: number;
+  kind: "source" | "pairs" | "weights" | "unsupported";
+};
 export type PluginInstallOperation = {
   install_id: string;
   state: "PREPARING" | "DOWNLOADING" | "INSTALLING" | "VERIFYING" | "READY" | "FAILED";
@@ -883,6 +956,9 @@ const summaries: Record<DesktopDiagnosticCode, string> = {
   DF627: "DESKTOP_RESPONSE_INVALID",
   DF628: "DESKTOP_SHUTDOWN_FAILED",
   DF629: "DESKTOP_INTERNAL_ERROR",
+  DF630: "DESKTOP_UPDATE_CHECK_FAILED",
+  DF631: "DESKTOP_UPDATE_INSTALL_FAILED",
+  DF632: "DESKTOP_UPDATE_CHECKSUM_MISMATCH",
 };
 
 const diagnosticCodes = new Set<string>(Object.keys(summaries));
@@ -950,8 +1026,12 @@ type CommandPayloads = {
   health_ping: undefined;
   workspace_check: undefined;
   workspace_select: undefined;
+  workspace_recent: undefined;
+  workspace_select_recent: { id: string };
   workspace_init: undefined;
+  workspace_clear: undefined;
   source_select_file: undefined;
+  source_accept_dropped: undefined;
   profile_list: undefined;
   profile_list_for_suffix: { suffix: string };
   source_url_inspect: { url: string };
@@ -1001,11 +1081,33 @@ type CommandPayloads = {
     allowGpuFallback?: boolean;
     localPython?: string;
     localDevice?: StudioLocalDevicePreference;
+    idleTimeoutMinutes?: number;
   };
   studio_colab_login: { clientId: string; pickClientFile: boolean };
   studio_colab_specs: undefined;
+  studio_colab_exec_cell: {
+    code: string;
+    executionMode?: StudioExecutionMode | string;
+    runtimeSpec?: string;
+    timeoutS?: number;
+    resetRuntime?: boolean;
+  };
+  studio_colab_disconnect: { suppressErrors?: boolean };
+  studio_notebook_export: {
+    baseModel: string;
+    manifestArtifactId?: string;
+    epochs?: string;
+    loraR?: string;
+    learningRate?: string;
+    runtimeSpec?: string;
+    vaccineVectorId?: string;
+    lisaLayers?: string;
+    scratchpadCode?: string;
+  };
   studio_local_probe: { pythonExecutable?: string };
   studio_import_pairs_file: undefined;
+  studio_import_dropped_pairs: undefined;
+  studio_accept_dropped_weights: undefined;
   studio_pairs_list: { traitName: string };
   studio_pairs_add: { traitName: string; prompt: string; positiveResponse: string; negativeResponse: string };
   studio_pairs_delete: { pairId: string };
@@ -1088,7 +1190,66 @@ type CommandPayloads = {
     normalize: boolean;
   };
   studio_runs_list: undefined;
+  studio_run_cancel: { runId: string };
+  app_update_check: undefined;
+  app_update_install: undefined;
+  app_relaunch: undefined;
+  live_ipc_status: undefined;
+  live_report_ui_state: { activeRoute: string; splitRoute: string | null; autoFollow: boolean };
+  live_set_auto_follow: { enabled: boolean };
+  cli_install_status: undefined;
+  cli_install_link: { dir?: string };
+  cli_run_command: { command: string; mode?: "single" | "batch"; follow?: boolean };
   shutdown_backend: undefined;
+};
+
+export type CliCommandRunResult = {
+  ok: boolean;
+  command: string;
+  exitCode: number;
+  mode: string;
+  method: string;
+  durationMs: number;
+  output: string;
+  data: unknown;
+};
+
+export type LiveIpcStatus = {
+  active: boolean;
+  protocol: string;
+  host: string;
+  port: number;
+  discoveryPath?: string;
+  autoFollow: boolean;
+  activeRoute: string;
+  splitRoute?: string | null;
+  recentCount: number;
+};
+
+export type CliInstallStatus = {
+  installDir: string;
+  targetExecutable: string;
+  dataforgeInstalled: boolean;
+  dforgeInstalled: boolean;
+  inPath: boolean;
+  conflict?: string | null;
+};
+
+export type AppUpdateInfo = {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  assetName: string | null;
+  publishedAt: string | null;
+  canInstallInApp: boolean;
+};
+
+export type AppUpdateInstallResult = {
+  status: "installed" | "downloaded" | "up_to_date";
+  version: string;
+  assetName: string;
+  relaunchRequired: boolean;
 };
 
 async function call<K extends keyof CommandPayloads, T>(
@@ -1127,8 +1288,12 @@ export const desktopIpc = {
   healthPing: () => call<"health_ping", { state: "healthy"; dataforgeVersion: string }>("health_ping", undefined),
   workspaceCheck: () => call<"workspace_check", WorkspaceResult>("workspace_check", undefined),
   selectWorkspace: () => call<"workspace_select", WorkspaceResult>("workspace_select", undefined),
+  workspaceRecent: () => call<"workspace_recent", RecentWorkspacesResult>("workspace_recent", undefined),
+  workspaceSelectRecent: (id: string) => call<"workspace_select_recent", WorkspaceResult>("workspace_select_recent", { id }),
   initializeWorkspace: () => call<"workspace_init", WorkspaceResult>("workspace_init", undefined),
+  clearWorkspace: () => call<"workspace_clear", WorkspaceResult>("workspace_clear", undefined),
   selectSourceFile: () => call<"source_select_file", SelectedFile | null>("source_select_file", undefined),
+  acceptDroppedSource: () => call<"source_accept_dropped", SelectedFile | null>("source_accept_dropped", undefined),
   listProfiles: () => call<"profile_list", { profiles: ProfileCapability[] }>("profile_list", undefined),
   listProfilesForSuffix: (suffix: string) => call<"profile_list_for_suffix", { profiles: ProfileCapability[] }>("profile_list_for_suffix", { suffix }),
   inspectUrl: (url: string) => call<"source_url_inspect", UrlInspection>("source_url_inspect", { url }),
@@ -1189,6 +1354,7 @@ export const desktopIpc = {
     allowGpuFallback?: boolean,
     localPython?: string,
     localDevice?: StudioLocalDevicePreference,
+    idleTimeoutMinutes?: number,
   ) => {
     const payload: CommandPayloads["studio_colab_configure"] = {
       clientId,
@@ -1197,12 +1363,19 @@ export const desktopIpc = {
       ...(allowGpuFallback !== undefined ? { allowGpuFallback } : {}),
       ...(localPython !== undefined ? { localPython } : {}),
       ...(localDevice !== undefined ? { localDevice } : {}),
+      ...(idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
     };
     return call<"studio_colab_configure", StudioColabStatus>("studio_colab_configure", payload);
   },
   studioColabLogin: (clientId: string, pickClientFile: boolean) =>
     call<"studio_colab_login", StudioColabStatus | null>("studio_colab_login", { clientId, pickClientFile }),
   studioColabSpecs: () => call<"studio_colab_specs", { specs: StudioColabSpec[]; source: string; warning?: string }>("studio_colab_specs", undefined),
+  studioColabExecCell: (payload: CommandPayloads["studio_colab_exec_cell"]) =>
+    call<"studio_colab_exec_cell", StudioColabExecCellResult>("studio_colab_exec_cell", payload),
+  studioColabDisconnect: (suppressErrors = true) =>
+    call<"studio_colab_disconnect", StudioColabDisconnectResult>("studio_colab_disconnect", { suppressErrors }),
+  studioNotebookExport: (payload: CommandPayloads["studio_notebook_export"]) =>
+    call<"studio_notebook_export", StudioNotebookExportResult>("studio_notebook_export", payload),
   studioLocalProbe: (pythonExecutable?: string) =>
     call<"studio_local_probe", StudioLocalProbeResult>(
       "studio_local_probe",
@@ -1210,6 +1383,10 @@ export const desktopIpc = {
     ),
   studioImportPairsFile: () =>
     call<"studio_import_pairs_file", StudioSftImportResult | null>("studio_import_pairs_file", undefined),
+  importDroppedPairs: () =>
+    call<"studio_import_dropped_pairs", StudioSftImportResult | null>("studio_import_dropped_pairs", undefined),
+  acceptDroppedWeights: () =>
+    call<"studio_accept_dropped_weights", DroppedWeightsResult | null>("studio_accept_dropped_weights", undefined),
   studioPairsList: (traitName = "") => call<"studio_pairs_list", { pairs: StudioPair[]; traits: string[]; total: number }>("studio_pairs_list", { traitName }),
   studioPairsAdd: (traitName: string, prompt: string, positiveResponse: string, negativeResponse: string) =>
     call<"studio_pairs_add", { pair: StudioPair; created: boolean }>("studio_pairs_add", { traitName, prompt, positiveResponse, negativeResponse }),
@@ -1237,5 +1414,44 @@ export const desktopIpc = {
   studioVectorEdit: (payload: CommandPayloads["studio_vector_edit"]) =>
     call<"studio_vector_edit", VectorEditResult>("studio_vector_edit", payload),
   studioRunsList: () => call<"studio_runs_list", { runs: StudioRun[] }>("studio_runs_list", undefined),
+  studioRunCancel: (runId: string) => call<"studio_run_cancel", StudioRunCancelResult>("studio_run_cancel", { runId }),
+  appUpdateCheck: () => call<"app_update_check", AppUpdateInfo>("app_update_check", undefined),
+  appUpdateInstall: () => call<"app_update_install", AppUpdateInstallResult>("app_update_install", undefined),
+  appRelaunch: () => call<"app_relaunch", void>("app_relaunch", undefined),
+  liveIpcStatus: () => call<"live_ipc_status", LiveIpcStatus>("live_ipc_status", undefined),
+  liveReportUiState: (activeRoute: string, splitRoute: string | null, autoFollow: boolean) =>
+    call<"live_report_ui_state", LiveIpcStatus>("live_report_ui_state", { activeRoute, splitRoute, autoFollow }),
+  liveSetAutoFollow: (enabled: boolean) =>
+    call<"live_set_auto_follow", LiveIpcStatus>("live_set_auto_follow", { enabled }),
+  cliInstallStatus: () => call<"cli_install_status", CliInstallStatus>("cli_install_status", undefined),
+  cliInstallLink: (dir?: string) => call<"cli_install_link", CliInstallStatus>("cli_install_link", dir ? { dir } : {}),
+  cliRunCommand: async (
+    command: string,
+    mode: "single" | "batch" = "single",
+    follow = true,
+  ): Promise<CliCommandRunResult> => {
+    try {
+      return await invoke<CliCommandRunResult>("cli_run_command", { command, mode, follow });
+    } catch (error) {
+      const msg =
+        typeof error === "string"
+          ? error
+          : error instanceof Error
+            ? error.message
+            : typeof error === "object" && error !== null && "summary" in error
+              ? String((error as { summary?: unknown }).summary ?? "CLI command failed")
+              : "CLI execution requires the DataForge Desktop runtime.";
+      return {
+        ok: false,
+        command,
+        exitCode: 1,
+        mode,
+        method: "cli",
+        durationMs: 0,
+        output: msg,
+        data: null,
+      };
+    }
+  },
   shutdownBackend: () => call<"shutdown_backend", void>("shutdown_backend", undefined),
 };

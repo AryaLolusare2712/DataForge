@@ -15,6 +15,7 @@ from .render import render_human
 
 def _add_output_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="emit stable JSON")
+    parser.add_argument("--no-live", action="store_true", help="skip notifying the running Desktop App")
 
 
 def _add_config_options(parser: argparse.ArgumentParser) -> None:
@@ -289,6 +290,55 @@ def _build_parser() -> argparse.ArgumentParser:
     studio_steer_cmp.add_argument("--bake-mode", choices=("none", "orthogonalize", "bias_shift"), default="none")
     studio_steer_cmp.add_argument("--execution-mode", choices=("colab_api", "notebook_fallback"), default=None)
     _add_output_options(studio_steer_cmp)
+
+    live = commands.add_parser("live", help="synchronize and control the running DataForge Desktop App")
+    live_commands = live.add_subparsers(dest="live_command", required=True)
+
+    live_status = live_commands.add_parser("status", help="inspect active Desktop Live IPC status")
+    live_status.add_argument("--compact", action="store_true")
+
+    live_go = live_commands.add_parser("go", help="focus a view inside the running Desktop App")
+    live_go.add_argument("route")
+    live_go.add_argument("--query", default=None)
+    live_go.add_argument("--split", default=None)
+    live_go.add_argument("--actor", default="agent")
+    live_go.add_argument("--compact", action="store_true")
+
+    live_gpu = live_commands.add_parser("gpu", help="toggle or configure GPU power live inside Studio")
+    live_gpu.add_argument("power", choices=("on", "off", "toggle"), nargs="?", default="toggle")
+    live_gpu.add_argument("--target", default=None)
+    live_gpu.add_argument("--no-follow", action="store_true")
+    live_gpu.add_argument("--actor", default="agent")
+    live_gpu.add_argument("--compact", action="store_true")
+
+    live_rpc = live_commands.add_parser("rpc", help="call any desktop sidecar RPC method through Live IPC")
+    live_rpc.add_argument("method")
+    live_rpc.add_argument("payload_json", nargs="?", default="{}")
+    live_rpc.add_argument("--ws", type=Path, default=None)
+    live_rpc.add_argument("--no-follow", action="store_true")
+    live_rpc.add_argument("--dry-run", action="store_true")
+    live_rpc.add_argument("-y", "--yes", action="store_true")
+    live_rpc.add_argument("--actor", default="agent")
+    live_rpc.add_argument("--compact", action="store_true")
+
+    live_batch = live_commands.add_parser("batch", help="execute multiple Live IPC ops in one round-trip")
+    live_batch.add_argument("--file", type=Path, default=None)
+    live_batch.add_argument("--ws", type=Path, default=None)
+    live_batch.add_argument("--stop-on-error", action="store_true")
+    live_batch.add_argument("--dry-run", action="store_true")
+    live_batch.add_argument("-y", "--yes", action="store_true")
+    live_batch.add_argument("--actor", default="agent")
+    live_batch.add_argument("--compact", action="store_true")
+
+    live_schema = live_commands.add_parser("schema", help="fetch live schema of routes, aliases, and RPC methods")
+    live_schema.add_argument("filter", nargs="?", default=None)
+    live_schema.add_argument("--full", action="store_true")
+    live_schema.add_argument("--compact", action="store_true")
+
+    live_commands.add_parser("watch", help="stream real-time desktop & agent events as NDJSON")
+
+    live_comp = live_commands.add_parser("completions", help="print shell completion script")
+    live_comp.add_argument("shell", choices=("zsh", "bash", "fish"), default="zsh", nargs="?")
     return parser
 
 
@@ -349,6 +399,23 @@ def _workflow_command(args: argparse.Namespace, json_output: bool) -> int:
         else:
             data = export_workspace(**paths, run_id=args.run_id, output=args.output)
         report = DiagnosticReport.build(command, data=data)
+        from .live_client import notify_live_best_effort
+
+        route_map = {
+            "init": ("home", ["workspace", "jobs", "datasets", "review", "studio", "eval"]),
+            "run": ("jobs", ["jobs", "sources", "datasets", "review"]),
+            "resume": ("jobs", ["jobs", "datasets", "review"]),
+            "retry": ("jobs", ["jobs", "datasets", "review"]),
+            "export": ("export", ["export", "datasets"]),
+        }
+        route, scopes = route_map.get(command, ("home", ["workspace"]))
+        notify_live_best_effort(
+            f"cli.{command}",
+            route=route,
+            scopes=scopes,
+            summary=f"CLI {command}",
+            enabled=not bool(getattr(args, "no_live", False)),
+        )
     except Exception as exc:  # noqa: BLE001 - workflow errors are reported without payload/path text
         code = getattr(exc, "diagnostic_code", None) or getattr(exc, "code", None) or "DF099"
         try:
@@ -546,6 +613,16 @@ def _studio_command(args: argparse.Namespace, json_output: bool) -> int:
                 bake_mode=args.bake_mode,
                 execution_mode=args.execution_mode,
             )
+        from .live_client import notify_live_best_effort
+
+        eval_ops = {"steer-compare"}
+        notify_live_best_effort(
+            f"studio.{operation}",
+            route="eval" if operation in eval_ops else "studio",
+            scopes=["eval", "studio"] if operation in eval_ops else ["studio"],
+            summary=f"CLI studio {operation}",
+            enabled=not bool(getattr(args, "no_live", False)),
+        )
         return _render(DiagnosticReport.build(f"studio {operation}", data=data), json_output)
     except StudioError as exc:
         report = DiagnosticReport.build(
@@ -561,10 +638,141 @@ def _studio_command(args: argparse.Namespace, json_output: bool) -> int:
         return _render(report, json_output)
 
 
+def _live_command(args: argparse.Namespace) -> int:
+    from .live_client import LiveClient, LiveSyncError
+
+    op = args.live_command
+    compact = bool(getattr(args, "compact", False))
+
+    def dump(val: object) -> None:
+        if compact:
+            print(json.dumps(val, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(json.dumps(val, ensure_ascii=False, indent=2))
+
+    if op == "completions":
+        shell = args.shell
+        if shell == "zsh":
+            print(
+                "#compdef dataforge dforge\n"
+                "_arguments '*:arg:(status go gpu rpc batch watch schema completions)'"
+            )
+        elif shell == "bash":
+            print("complete -W 'status go gpu rpc batch watch schema completions' dataforge dforge")
+        else:
+            print("complete -c dataforge -f -a 'status go gpu rpc batch watch schema completions'")
+        return 0
+
+    try:
+        client = LiveClient()
+        if op == "status":
+            dump(client.status())
+            return 0
+        if op == "go":
+            dump(
+                client.navigate(
+                    args.route,
+                    query=args.query,
+                    split=args.split,
+                    actor=args.actor,
+                )
+            )
+            return 0
+        if op == "gpu":
+            dump(
+                client.gpu(
+                    args.power,
+                    target=args.target,
+                    follow=not args.no_follow,
+                    actor=args.actor,
+                )
+            )
+            return 0
+        if op == "rpc":
+            raw_json = sys.stdin.read() if args.payload_json == "-" else args.payload_json
+            payload = json.loads(raw_json) if raw_json.strip() else {}
+            if not isinstance(payload, dict):
+                raise LiveSyncError("rpc payload must be a JSON object")
+            ws_str = str(args.ws.expanduser().resolve()) if args.ws is not None else None
+            dump(
+                client.rpc(
+                    args.method,
+                    payload,
+                    workspace=ws_str,
+                    follow=not args.no_follow,
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                    confirm=bool(getattr(args, "yes", False)),
+                    enforce_confirm=True,
+                    actor=args.actor,
+                )
+            )
+            return 0
+        if op == "batch":
+            raw_batch = (
+                args.file.read_text(encoding="utf-8")
+                if args.file is not None
+                else sys.stdin.read()
+            ).strip()
+            if not raw_batch:
+                raise LiveSyncError("batch input is empty")
+            if raw_batch.startswith("["):
+                ops = json.loads(raw_batch)
+            else:
+                ops = [json.loads(line) for line in raw_batch.splitlines() if line.strip()]
+            if not isinstance(ops, list):
+                raise LiveSyncError("batch ops must be a JSON array or NDJSON")
+            ws_arg = getattr(args, "ws", None)
+            ws_str = str(ws_arg.expanduser().resolve()) if ws_arg is not None else None
+            res = client.batch(
+                ops,
+                workspace=ws_str,
+                stop_on_error=args.stop_on_error,
+                dry_run=bool(getattr(args, "dry_run", False)),
+                confirm=bool(getattr(args, "yes", False)),
+                enforce_confirm=True,
+                actor=args.actor,
+            )
+            dump(res)
+            if res.get("allOk") is False:
+                for step in res.get("results") or ():
+                    if isinstance(step, dict) and step.get("ok") is False:
+                        detail = step.get("errorDetail")
+                        if isinstance(detail, dict):
+                            raw_exit = detail.get("exitCode")
+                            if isinstance(raw_exit, int) and not isinstance(raw_exit, bool):
+                                return raw_exit
+                        return 1
+                return 1
+            return 0
+        if op == "schema":
+            dump(
+                client.schema(
+                    filter=getattr(args, "filter", None),
+                    include_params=bool(getattr(args, "full", False)),
+                )
+            )
+            return 0
+        if op == "watch":
+            for event in client.watch():
+                print(json.dumps(event, ensure_ascii=False, separators=(",", ":")), flush=True)
+            return 0
+    except (LiveSyncError, ValueError, OSError) as exc:
+        err_body: dict[str, object] = {"ok": False, "error": str(exc)}
+        exit_code = 1
+        if isinstance(exc, LiveSyncError) and exc.code is not None:
+            err_body["errorDetail"] = exc.to_detail()
+            exit_code = exc.exit_code
+        print(json.dumps(err_body, ensure_ascii=False))
+        return exit_code
+    return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     json_output = bool(getattr(args, "json", False))
+    if args.command == "live":
+        return _live_command(args)
     if args.command == "studio":
         return _studio_command(args, json_output)
     if args.command == "tool":

@@ -1,0 +1,4596 @@
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+use crate::live_ipc::{
+    classify_error, default_home_dir, dispatch_live_op_inprocess, find_method_spec, is_valid_route,
+    live_discovery_path, normalize_rpc_payload, schema_document_filtered, validate_required_params,
+    ErrorDetail, LiveDiscoveryFile, LiveState, RpcTarget, LIVE_CAPABILITIES, LIVE_PROTOCOL,
+};
+use crate::{
+    encode_frame, parse_response, read_frame, sidecar_forwarded_env_keys, validate_ready,
+    PROTOCOL, SIDE_CAR_DIR, SIDE_CAR_EXECUTABLE, SidecarResponse,
+};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliInstallStatus {
+    pub install_dir: String,
+    pub target_executable: String,
+    pub dataforge_installed: bool,
+    pub dforge_installed: bool,
+    pub in_path: bool,
+    pub conflict: Option<String>,
+}
+
+#[derive(Clone)]
+struct CliGlobalOpts {
+    json_output: bool,
+    compact: bool,
+    no_follow: bool,
+    headless: bool,
+    launch: bool,
+    workspace: Option<String>,
+    actor: String,
+    fields: Vec<String>,
+    limit: Option<usize>,
+    max_bytes: Option<usize>,
+    summary: bool,
+    dry_run: bool,
+    yes: bool,
+    wait: bool,
+    interval_ms: u64,
+    timeout_s: Option<u64>,
+}
+
+impl Default for CliGlobalOpts {
+    fn default() -> Self {
+        let actor = std::env::var("DATAFORGE_ACTOR")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "agent".to_owned());
+        Self {
+            json_output: false,
+            compact: false,
+            no_follow: false,
+            headless: false,
+            launch: false,
+            workspace: None,
+            actor,
+            fields: Vec::new(),
+            limit: None,
+            max_bytes: None,
+            summary: false,
+            dry_run: false,
+            yes: false,
+            wait: false,
+            interval_ms: 1500,
+            timeout_s: None,
+        }
+    }
+}
+
+pub fn maybe_run_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.is_empty() {
+        return None;
+    }
+    let invoked_name = Path::new(&args[0])
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let sub_args: &[String] = if matches!(
+        invoked_name.as_str(),
+        "dataforge" | "dforge" | "dataforge-cli" | "df-cli" | "df"
+    ) {
+        &args[1..]
+    } else if matches!(args.get(1).map(String::as_str), Some("--cli" | "cli")) {
+        &args[2..]
+    } else {
+        return None;
+    };
+
+    Some(run_cli_args(sub_args))
+}
+
+fn run_cli_args(raw_args: &[String]) -> i32 {
+    let (opts, rest) = match parse_global_opts(raw_args) {
+        Ok(v) => v,
+        Err(msg) => {
+            let wants_json = raw_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-j" | "--json" | "-c" | "--compact"));
+            let wants_compact = raw_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-c" | "--compact"));
+            let detail = classify_error(&msg);
+            emit_error_detail(wants_json, wants_compact, &detail);
+            return detail.exit_code;
+        }
+    };
+
+    if rest.is_empty() {
+        print_help();
+        return 0;
+    }
+
+    let cmd = rest[0].as_str();
+    let args = &rest[1..];
+
+    match cmd {
+        "help" | "-h" | "--help" => {
+            print_help();
+            0
+        }
+        "version" | "-V" | "--version" => {
+            if opts.json_output || opts.compact {
+                emit_value(
+                    &opts,
+                    &serde_json::json!({
+                        "ok": true,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "protocol": LIVE_PROTOCOL,
+                        "capabilities": LIVE_CAPABILITIES,
+                    }),
+                );
+            } else {
+                println!("dataforge {} ({})", env!("CARGO_PKG_VERSION"), LIVE_PROTOCOL);
+            }
+            0
+        }
+        "agent-brief" => {
+            if opts.json_output || opts.compact {
+                emit_value(
+                    &opts,
+                    &serde_json::json!({
+                        "ok": true,
+                        "protocol": LIVE_PROTOCOL,
+                        "capabilities": LIVE_CAPABILITIES,
+                        "brief": agent_brief_text(),
+                        "exitCodes": {
+                            "0": "ok",
+                            "1": "backend_error",
+                            "2": "validation_or_usage",
+                            "3": "workspace_or_state",
+                            "4": "auth_or_ipc_offline",
+                            "5": "timeout_or_cancelled",
+                            "10": "confirmation_required",
+                        },
+                    }),
+                );
+            } else {
+                println!("{}", agent_brief_text());
+            }
+            0
+        }
+        "schema" => {
+            let full = args.iter().any(|a| a == "--full");
+            let filter = args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .cloned();
+            if !opts.headless {
+                if let Ok(mut client) = LiveConn::connect(&opts, false) {
+                    let mut p = Map::new();
+                    if let Some(ref f) = filter {
+                        p.insert("filter".to_owned(), Value::String(f.clone()));
+                    }
+                    if full {
+                        p.insert("includeParams".to_owned(), Value::Bool(true));
+                    }
+                    return match client.request("live.schema", Value::Object(p)) {
+                        Ok(res) => {
+                            emit_value(&opts, &res);
+                            0
+                        }
+                        Err(detail) => {
+                            emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+                            detail.exit_code
+                        }
+                    };
+                }
+            }
+            match schema_document_filtered(filter.as_deref(), full) {
+                Ok(doc) => {
+                    emit_value(&opts, &doc);
+                    0
+                }
+                Err(detail) => {
+                    emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+                    detail.exit_code
+                }
+            }
+        }
+        "completions" => handle_completions(args),
+        "install-cli" => handle_install_cli(args, &opts),
+        "watch" | "w" => handle_watch(&opts),
+        "batch" | "b" => handle_batch(args, &opts),
+        "rpc" => handle_rpc(args, &opts),
+        _ => match build_command_dispatch(cmd, args, &opts) {
+            Ok(DispatchPlan::LiveOp { op, payload }) => execute_live_op(&opts, &op, payload),
+            Ok(DispatchPlan::Rpc { method, payload }) => execute_rpc(&opts, &method, payload),
+            Ok(DispatchPlan::Wait { kind, id }) => execute_wait(&opts, kind, &id),
+            Err(msg) => {
+                let detail = classify_error(&msg);
+                emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+                detail.exit_code
+            }
+        },
+    }
+}
+
+fn parse_fields_arg(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+    let mut added = false;
+    for part in raw.split(',') {
+        let t = part.trim();
+        if !t.is_empty() {
+            out.push(t.to_owned());
+            added = true;
+        }
+    }
+    if !added {
+        return Err("invalid --fields value: expected comma-separated field paths".to_owned());
+    }
+    Ok(())
+}
+
+fn parse_positive_usize(raw: &str, flag: &str, min_val: usize) -> Result<usize, String> {
+    let val: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {flag} value '{raw}': expected integer >= {min_val}"))?;
+    if val < min_val {
+        return Err(format!("invalid {flag} value '{raw}': must be >= {min_val}"));
+    }
+    Ok(val)
+}
+
+fn parse_global_opts(raw_args: &[String]) -> Result<(CliGlobalOpts, Vec<String>), String> {
+    let mut opts = CliGlobalOpts::default();
+    let mut rest = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    let mut after_passthrough = false;
+
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if after_passthrough {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_passthrough = true;
+            i += 1;
+            continue;
+        }
+        if rest.first().is_some_and(|c| c == "rpc") && (arg.starts_with('{') || arg == "-") {
+            after_passthrough = true;
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--fields=") {
+            parse_fields_arg(val, &mut opts.fields)?;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--limit=") {
+            opts.limit = Some(parse_positive_usize(val, "--limit", 1)?);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--max-bytes=") {
+            opts.max_bytes = Some(parse_positive_usize(val, "--max-bytes", 64)?);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--interval-ms=") {
+            opts.interval_ms = parse_positive_usize(val, "--interval-ms", 10)? as u64;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--timeout=") {
+            opts.timeout_s = Some(parse_positive_usize(val, "--timeout", 1)? as u64);
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--json" | "-j" => opts.json_output = true,
+            "--compact" | "-c" => {
+                opts.json_output = true;
+                opts.compact = true;
+            }
+            "--no-follow" => opts.no_follow = true,
+            "--headless" => opts.headless = true,
+            "--launch" => opts.launch = true,
+            "--summary" => opts.summary = true,
+            "--dry-run" => opts.dry_run = true,
+            "--yes" | "-y" => opts.yes = true,
+            "--wait" => opts.wait = true,
+            "--ws" | "--workspace" | "-w" => {
+                i += 1;
+                let Some(val) = raw_args.get(i) else {
+                    return Err(format!("{arg} requires a workspace directory path"));
+                };
+                opts.workspace = Some(resolve_abs_path_str(val));
+            }
+            "--actor" => {
+                i += 1;
+                let Some(val) = raw_args.get(i) else {
+                    return Err("--actor requires a name".to_owned());
+                };
+                opts.actor = val.clone();
+            }
+            "--fields" => {
+                i += 1;
+                let Some(val) = raw_args.get(i) else {
+                    return Err("--fields requires a comma-separated list of fields".to_owned());
+                };
+                parse_fields_arg(val, &mut opts.fields)?;
+            }
+            "--limit" => {
+                i += 1;
+                let Some(val) = raw_args.get(i) else {
+                    return Err("--limit requires a positive integer".to_owned());
+                };
+                opts.limit = Some(parse_positive_usize(val, "--limit", 1)?);
+            }
+            "--max-bytes" => {
+                i += 1;
+                let Some(val) = raw_args.get(i) else {
+                    return Err("--max-bytes requires an integer >= 64".to_owned());
+                };
+                opts.max_bytes = Some(parse_positive_usize(val, "--max-bytes", 64)?);
+            }
+            "--interval-ms" => {
+                i += 1;
+                let Some(val) = raw_args.get(i) else {
+                    return Err("--interval-ms requires an integer >= 10".to_owned());
+                };
+                opts.interval_ms = parse_positive_usize(val, "--interval-ms", 10)? as u64;
+            }
+            "--timeout" => {
+                i += 1;
+                let Some(val) = raw_args.get(i) else {
+                    return Err("--timeout requires an integer >= 1".to_owned());
+                };
+                opts.timeout_s = Some(parse_positive_usize(val, "--timeout", 1)? as u64);
+            }
+            _ => rest.push(arg.clone()),
+        }
+        i += 1;
+    }
+    Ok((opts, rest))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitKind {
+    Job,
+    StudioRun,
+    PluginInstall,
+}
+
+impl WaitKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            WaitKind::Job => "job",
+            WaitKind::StudioRun => "studio_run",
+            WaitKind::PluginInstall => "plugin_install",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Pending(String),
+    Done { exit_code: i32, status: String },
+}
+
+enum DispatchPlan {
+    LiveOp { op: String, payload: Value },
+    Rpc { method: String, payload: Value },
+    Wait { kind: WaitKind, id: String },
+}
+
+fn is_json_or_stdin(arg: Option<&String>) -> bool {
+    matches!(
+        arg.map(String::as_str),
+        Some(s) if s == "-" || s.trim_start().starts_with('{')
+    )
+}
+
+fn parse_bool_str(raw: &str, usage: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => Err(usage.to_owned()),
+    }
+}
+
+fn classify_job_state(state: &str) -> WaitOutcome {
+    let norm = state.trim().to_ascii_uppercase();
+    match norm.as_str() {
+        "COMPLETE" | "SUCCEEDED" | "COMPLETED" | "PARTIAL" => {
+            WaitOutcome::Done { exit_code: 0, status: norm }
+        }
+        "FAILED" | "ERROR" => WaitOutcome::Done { exit_code: 1, status: norm },
+        "CANCELLED" | "CANCELED" | "ABORTED" => WaitOutcome::Done { exit_code: 5, status: norm },
+        _ => WaitOutcome::Pending(norm),
+    }
+}
+
+fn classify_studio_run_status(status: &str) -> WaitOutcome {
+    let norm = status.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "completed" | "succeeded" | "ready_for_colab_notebook" | "pending_colab_execution" => {
+            WaitOutcome::Done { exit_code: 0, status: norm }
+        }
+        "failed" | "error" => WaitOutcome::Done { exit_code: 1, status: norm },
+        "cancelled" | "canceled" => WaitOutcome::Done { exit_code: 5, status: norm },
+        _ => WaitOutcome::Pending(norm),
+    }
+}
+
+fn classify_plugin_install_state(state: &str) -> WaitOutcome {
+    let norm = state.trim().to_ascii_uppercase();
+    match norm.as_str() {
+        "READY" | "INSTALLED" | "COMPLETED" | "SUCCEEDED" => {
+            WaitOutcome::Done { exit_code: 0, status: norm }
+        }
+        "FAILED" | "ERROR" => WaitOutcome::Done { exit_code: 1, status: norm },
+        "CANCELLED" | "CANCELED" => WaitOutcome::Done { exit_code: 5, status: norm },
+        _ => WaitOutcome::Pending(norm),
+    }
+}
+
+fn wait_poll_request(kind: WaitKind, id: &str, workspace: Option<&str>) -> (&'static str, Value) {
+    let mut obj = Map::new();
+    if let Some(ws) = workspace.filter(|s| !s.trim().is_empty()) {
+        if !matches!(kind, WaitKind::PluginInstall) {
+            obj.insert("workspace".to_owned(), Value::String(ws.to_owned()));
+        }
+    }
+    match kind {
+        WaitKind::Job => {
+            obj.insert("job_id".to_owned(), Value::String(id.to_owned()));
+            ("job.status", Value::Object(obj))
+        }
+        WaitKind::StudioRun => ("studio.runs.list", Value::Object(obj)),
+        WaitKind::PluginInstall => {
+            obj.insert("install_id".to_owned(), Value::String(id.to_owned()));
+            ("plugin.install.status", Value::Object(obj))
+        }
+    }
+}
+
+fn evaluate_wait_poll(
+    kind: WaitKind,
+    id: &str,
+    response: &Value,
+) -> Result<(WaitOutcome, Value), ErrorDetail> {
+    match kind {
+        WaitKind::Job => {
+            let state = response
+                .get("state")
+                .or_else(|| response.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("UNKNOWN");
+            Ok((classify_job_state(state), response.clone()))
+        }
+        WaitKind::StudioRun => {
+            let runs = response
+                .get("runs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ErrorDetail {
+                    code: "DF_NOT_FOUND".to_owned(),
+                    category: "state".to_owned(),
+                    message: format!("DF_NOT_FOUND: studio run '{id}' not found (missing runs list)"),
+                    hint: Some("Run `dforge studio runs` to list run IDs.".to_owned()),
+                    retryable: false,
+                    exit_code: 3,
+                })?;
+            let found = runs
+                .iter()
+                .find(|item| item.get("run_id").and_then(Value::as_str) == Some(id))
+                .cloned()
+                .ok_or_else(|| ErrorDetail {
+                    code: "DF_NOT_FOUND".to_owned(),
+                    category: "state".to_owned(),
+                    message: format!("DF_NOT_FOUND: studio run '{id}' not found"),
+                    hint: Some("Run `dforge studio runs` to list run IDs.".to_owned()),
+                    retryable: false,
+                    exit_code: 3,
+                })?;
+            let status = found
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            Ok((classify_studio_run_status(status), found))
+        }
+        WaitKind::PluginInstall => {
+            let state = response
+                .get("state")
+                .or_else(|| response.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("UNKNOWN");
+            Ok((classify_plugin_install_state(state), response.clone()))
+        }
+    }
+}
+
+fn extract_wait_target(method: &str, result: &Value) -> Option<(WaitKind, String)> {
+    match method {
+        "job.submit" => result
+            .get("job_id")
+            .or_else(|| result.get("job").and_then(|j| j.get("job_id")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|id| (WaitKind::Job, id.to_owned())),
+        "studio.finetune.launch" | "studio.steering.extract" | "studio.weights.stream_bake" => result
+            .get("run_id")
+            .or_else(|| result.get("run").and_then(|r| r.get("run_id")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|id| (WaitKind::StudioRun, id.to_owned())),
+        "plugin.repository.install" | "plugin.capability.install" => result
+            .get("install_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|id| (WaitKind::PluginInstall, id.to_owned())),
+        _ => None,
+    }
+}
+
+fn maybe_inject_workspace(method: &str, payload: &mut Value, workspace: Option<&str>) {
+    let Some(ws) = workspace.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    if !find_method_spec(method).map_or(true, |s| s.needs_workspace) {
+        return;
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.entry("workspace").or_insert_with(|| Value::String(ws.to_owned()));
+    }
+}
+
+fn build_steering_compare_payload(rest_args: &[String]) -> Result<Value, String> {
+    if is_json_or_stdin(rest_args.first()) || rest_args.is_empty() {
+        return parse_json_arg(rest_args.first().map(String::as_str));
+    }
+    let mut obj = Map::new();
+    if let Some(v) = flag_value(rest_args, "--vector") {
+        obj.insert("vector_id".to_owned(), Value::String(v));
+    }
+    if let Some(p) = flag_value(rest_args, "--prompt") {
+        obj.insert("prompt".to_owned(), Value::String(p));
+    }
+    if let Some(ps) = flag_value(rest_args, "--prompts") {
+        obj.insert("prompts".to_owned(), Value::String(ps));
+    }
+    if let Some(a) = flag_value(rest_args, "--alpha") {
+        obj.insert("alpha".to_owned(), Value::String(a));
+    }
+    if let Some(b) = flag_value(rest_args, "--bake-mode") {
+        obj.insert("bake_mode".to_owned(), Value::String(b));
+    }
+    if let Some(m) = flag_value(rest_args, "--mode") {
+        obj.insert("execution_mode".to_owned(), Value::String(m));
+    }
+    Ok(Value::Object(obj))
+}
+
+fn build_command_dispatch(
+    cmd: &str,
+    args: &[String],
+    opts: &CliGlobalOpts,
+) -> Result<DispatchPlan, String> {
+    let mut plan = match cmd {
+        "ping" | "status" | "st" => {
+            if opts.headless {
+                DispatchPlan::Rpc {
+                    method: "health.ping".to_owned(),
+                    payload: serde_json::json!({}),
+                }
+            } else {
+                DispatchPlan::LiveOp {
+                    op: "live.status".to_owned(),
+                    payload: serde_json::json!({}),
+                }
+            }
+        }
+        "ws" | "workspace" => {
+            let sub = args.first().map(String::as_str).unwrap_or("check");
+            match sub {
+                "open" | "init" => {
+                    let raw_dir = args
+                        .get(1)
+                        .map(String::as_str)
+                        .or(opts.workspace.as_deref())
+                        .ok_or_else(|| "usage: dataforge ws open <dir> [--init]".to_owned())?;
+                    if sub == "init" && opts.headless {
+                        DispatchPlan::Rpc {
+                            method: "workspace.init".to_owned(),
+                            payload: serde_json::json!({
+                                "workspace": resolve_abs_path_str(raw_dir),
+                            }),
+                        }
+                    } else {
+                        let init = sub == "init" || args.iter().any(|a| a == "--init");
+                        DispatchPlan::LiveOp {
+                            op: "live.workspace.open".to_owned(),
+                            payload: serde_json::json!({
+                                "workspace": resolve_abs_path_str(raw_dir),
+                                "init": init,
+                                "actor": opts.actor,
+                            }),
+                        }
+                    }
+                }
+                "check" => {
+                    let ws = args
+                        .get(1)
+                        .map(|p| resolve_abs_path_str(p))
+                        .or_else(|| opts.workspace.clone());
+                    DispatchPlan::Rpc {
+                        method: "workspace.check".to_owned(),
+                        payload: match ws {
+                            Some(p) => serde_json::json!({ "workspace": p }),
+                            None => serde_json::json!({}),
+                        },
+                    }
+                }
+                _ => return Err(format!("unknown ws subcommand: {sub}")),
+            }
+        }
+        "go" => {
+            let route = args
+                .first()
+                .ok_or_else(|| "usage: dataforge go <route> [--query k=v] [--split <route|off>]".to_owned())?;
+            if !is_valid_route(route) {
+                return Err(format!("unknown route '{route}'. Run `dataforge schema` to see routes."));
+            }
+            let query = flag_value(&args[1..], "--query");
+            let split = flag_value(&args[1..], "--split");
+            let mut payload = serde_json::json!({
+                "route": route,
+                "actor": opts.actor,
+            });
+            if let Some(q) = query {
+                payload["query"] = Value::String(q);
+            }
+            if let Some(s) = split {
+                payload["split"] = Value::String(s);
+            }
+            DispatchPlan::LiveOp {
+                op: "live.ui.navigate".to_owned(),
+                payload,
+            }
+        }
+        "ui" => {
+            let sub = args.first().map(String::as_str).unwrap_or("state");
+            match sub {
+                "state" => DispatchPlan::LiveOp {
+                    op: "live.ui.state".to_owned(),
+                    payload: serde_json::json!({}),
+                },
+                "go" => return build_command_dispatch("go", &args[1..], opts),
+                "split" => {
+                    let target = args
+                        .get(1)
+                        .ok_or_else(|| "usage: dataforge ui split <route|off>".to_owned())?;
+                    DispatchPlan::LiveOp {
+                        op: "live.ui.navigate".to_owned(),
+                        payload: serde_json::json!({
+                            "split": target,
+                            "actor": opts.actor,
+                        }),
+                    }
+                }
+                "follow" => {
+                    let state = args
+                        .get(1)
+                        .ok_or_else(|| "usage: dataforge ui follow <on|off>".to_owned())?;
+                    let enabled = match state.as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err("usage: dataforge ui follow <on|off>".to_owned()),
+                    };
+                    DispatchPlan::LiveOp {
+                        op: "live.ui.follow".to_owned(),
+                        payload: serde_json::json!({
+                            "enabled": enabled,
+                            "actor": opts.actor,
+                        }),
+                    }
+                }
+                "toast" => {
+                    let title = args
+                        .get(1)
+                        .ok_or_else(|| "usage: dataforge ui toast <title> [--kind info|success|warning|error] [--detail ...]".to_owned())?;
+                    let kind = flag_value(&args[2..], "--kind").unwrap_or_else(|| "info".to_owned());
+                    let detail = flag_value(&args[2..], "--detail");
+                    let mut p = serde_json::json!({
+                        "title": title,
+                        "kind": kind,
+                        "actor": opts.actor,
+                    });
+                    if let Some(d) = detail {
+                        p["detail"] = Value::String(d);
+                    }
+                    DispatchPlan::LiveOp {
+                        op: "live.ui.toast".to_owned(),
+                        payload: p,
+                    }
+                }
+                _ => return Err(format!("unknown ui subcommand: {sub}")),
+            }
+        }
+        "gpu" => {
+            let power = args.first().map(String::as_str).unwrap_or("toggle");
+            if !matches!(power, "on" | "off" | "toggle") {
+                return Err("usage: dataforge gpu <on|off|toggle> [--target <key>]".to_owned());
+            }
+            let target = flag_value(&args[1..], "--target");
+            let mut payload = serde_json::json!({
+                "power": power,
+                "follow": !opts.no_follow,
+                "actor": opts.actor,
+            });
+            if let Some(t) = target {
+                payload["target"] = Value::String(t);
+            }
+            DispatchPlan::LiveOp {
+                op: "live.ui.gpu".to_owned(),
+                payload,
+            }
+        }
+        "src" | "source" => {
+            let sub = args.first().map(String::as_str).unwrap_or("");
+            match sub {
+                "ingest" => {
+                    let file = args
+                        .get(1)
+                        .ok_or_else(|| "usage: dataforge src ingest <file_path>".to_owned())?;
+                    DispatchPlan::Rpc {
+                        method: "source.ingest_file".to_owned(),
+                        payload: serde_json::json!({ "source": resolve_abs_path_str(file) }),
+                    }
+                }
+                "url-inspect" => {
+                    let url = args
+                        .get(1)
+                        .ok_or_else(|| "usage: dataforge src url-inspect <url>".to_owned())?;
+                    DispatchPlan::Rpc {
+                        method: "source.url.inspect".to_owned(),
+                        payload: serde_json::json!({ "url": url }),
+                    }
+                }
+                "url-ingest" => {
+                    let url = args
+                        .get(1)
+                        .ok_or_else(|| "usage: dataforge src url-ingest <url>".to_owned())?;
+                    DispatchPlan::Rpc {
+                        method: "source.url.ingest".to_owned(),
+                        payload: serde_json::json!({ "url": url }),
+                    }
+                }
+                "profiles" => {
+                    let suffix = args.get(1).cloned().unwrap_or_else(|| ".txt".to_owned());
+                    DispatchPlan::Rpc {
+                        method: "profile.list".to_owned(),
+                        payload: serde_json::json!({ "suffix": suffix }),
+                    }
+                }
+                _ => return Err("usage: dataforge src <ingest|url-inspect|url-ingest|profiles> ...".to_owned()),
+            }
+        }
+        "job" | "jobs" => {
+            let sub = args.first().map(String::as_str).unwrap_or("ls");
+            match sub {
+                "ls" | "list" => DispatchPlan::Rpc {
+                    method: "job.list_recent".to_owned(),
+                    payload: serde_json::json!({}),
+                },
+                "submit" => {
+                    let mat = args.get(1).ok_or("usage: dataforge job submit <materialization_id> <profile>")?;
+                    let profile = args.get(2).ok_or("usage: dataforge job submit <materialization_id> <profile>")?;
+                    DispatchPlan::Rpc {
+                        method: "job.submit".to_owned(),
+                        payload: serde_json::json!({ "materialization_id": mat, "profile": profile }),
+                    }
+                }
+                "status" | "cancel" | "resume" | "retry" => {
+                    let job_id = args.get(1).ok_or_else(|| format!("usage: dataforge job {sub} <job_id>"))?;
+                    DispatchPlan::Rpc {
+                        method: format!("job.{sub}"),
+                        payload: serde_json::json!({ "job_id": job_id }),
+                    }
+                }
+                "wait" => {
+                    let job_id = args
+                        .get(1)
+                        .ok_or_else(|| "usage: dataforge job wait <job_id> [--interval-ms N] [--timeout S]".to_owned())?;
+                    DispatchPlan::Wait {
+                        kind: WaitKind::Job,
+                        id: job_id.clone(),
+                    }
+                }
+                _ => return Err(format!("unknown job subcommand: {sub}")),
+            }
+        }
+        "ds" | "dataset" => {
+            let sub = args.first().map(String::as_str).unwrap_or("ls");
+            match sub {
+                "ls" | "list" => {
+                    let mut p = serde_json::json!({});
+                    if let Some(limit) = flag_value(&args[1..], "--limit").or_else(|| opts.limit.map(|n| n.to_string())) {
+                        p["limit"] = Value::String(limit);
+                    }
+                    if let Some(cursor) = flag_value(&args[1..], "--cursor") {
+                        p["cursor"] = Value::String(cursor);
+                    }
+                    DispatchPlan::Rpc {
+                        method: "dataset.list".to_owned(),
+                        payload: p,
+                    }
+                }
+                "search" => {
+                    let q = args.get(1).ok_or("usage: dataforge ds search <query>")?;
+                    let mut p = serde_json::json!({ "query": q });
+                    if let Some(limit) = flag_value(&args[2..], "--limit").or_else(|| opts.limit.map(|n| n.to_string())) {
+                        p["limit"] = Value::String(limit);
+                    }
+                    DispatchPlan::Rpc {
+                        method: "dataset.search_names".to_owned(),
+                        payload: p,
+                    }
+                }
+                "get" => {
+                    let id = args.get(1).ok_or("usage: dataforge ds get <manifest_artifact_id>")?;
+                    DispatchPlan::Rpc {
+                        method: "dataset.get".to_owned(),
+                        payload: serde_json::json!({ "manifest_artifact_id": id }),
+                    }
+                }
+                "rename" => {
+                    let id = args.get(1).ok_or("usage: dataforge ds rename <manifest_artifact_id> <display_name>")?;
+                    let name = args.get(2).ok_or("usage: dataforge ds rename <manifest_artifact_id> <display_name>")?;
+                    DispatchPlan::Rpc {
+                        method: "dataset.rename".to_owned(),
+                        payload: serde_json::json!({ "manifest_artifact_id": id, "display_name": name }),
+                    }
+                }
+                "page" => {
+                    let id = args.get(1).ok_or("usage: dataforge ds page <manifest_artifact_id> [--split train] [--limit 20]")?;
+                    let mut p = serde_json::json!({ "manifest_artifact_id": id });
+                    if let Some(split) = flag_value(&args[2..], "--split") {
+                        p["split"] = Value::String(split);
+                    }
+                    if let Some(limit) = flag_value(&args[2..], "--limit").or_else(|| opts.limit.map(|n| n.to_string())) {
+                        p["limit"] = Value::String(limit);
+                    }
+                    if let Some(cursor) = flag_value(&args[2..], "--cursor") {
+                        p["cursor"] = Value::String(cursor);
+                    }
+                    DispatchPlan::Rpc {
+                        method: "dataset.page".to_owned(),
+                        payload: p,
+                    }
+                }
+                _ => return Err(format!("unknown dataset subcommand: {sub}")),
+            }
+        }
+        "rev" | "review" => {
+            let sub = args.first().map(String::as_str).unwrap_or("ls");
+            match sub {
+                "ls" | "list" => {
+                    let mut p = serde_json::json!({});
+                    if let Some(state) = flag_value(&args[1..], "--state") {
+                        p["state"] = Value::String(state);
+                    }
+                    if let Some(limit) = flag_value(&args[1..], "--limit").or_else(|| opts.limit.map(|n| n.to_string())) {
+                        p["limit"] = Value::String(limit);
+                    }
+                    if let Some(cursor) = flag_value(&args[1..], "--cursor") {
+                        p["cursor"] = Value::String(cursor);
+                    }
+                    DispatchPlan::Rpc {
+                        method: "review.list".to_owned(),
+                        payload: p,
+                    }
+                }
+                "get" => {
+                    let id = args.get(1).ok_or("usage: dataforge rev get <review_id>")?;
+                    DispatchPlan::Rpc {
+                        method: "review.get".to_owned(),
+                        payload: serde_json::json!({ "review_id": id }),
+                    }
+                }
+                "accept" => {
+                    let id = args.get(1).ok_or("usage: dataforge rev accept <review_id> <expected_version>")?;
+                    let ver = args.get(2).ok_or("usage: dataforge rev accept <review_id> <expected_version>")?;
+                    DispatchPlan::Rpc {
+                        method: "review.accept".to_owned(),
+                        payload: serde_json::json!({ "review_id": id, "expected_version": ver }),
+                    }
+                }
+                "reject" => {
+                    let id = args.get(1).ok_or("usage: dataforge rev reject <review_id> <expected_version> [--reason CODE]")?;
+                    let ver = args.get(2).ok_or("usage: dataforge rev reject <review_id> <expected_version> [--reason CODE]")?;
+                    let reason = flag_value(&args[3..], "--reason").unwrap_or_else(|| "NOT_USABLE".to_owned());
+                    DispatchPlan::Rpc {
+                        method: "review.reject".to_owned(),
+                        payload: serde_json::json!({
+                            "review_id": id,
+                            "expected_version": ver,
+                            "reason_code": reason,
+                        }),
+                    }
+                }
+                "edit" => {
+                    let id = args.get(1).ok_or("usage: dataforge rev edit <review_id> <expected_version> <new_input>")?;
+                    let ver = args.get(2).ok_or("usage: dataforge rev edit <review_id> <expected_version> <new_input>")?;
+                    let input = args.get(3).ok_or("usage: dataforge rev edit <review_id> <expected_version> <new_input>")?;
+                    DispatchPlan::Rpc {
+                        method: "review.edit".to_owned(),
+                        payload: serde_json::json!({
+                            "review_id": id,
+                            "expected_version": ver,
+                            "input": input,
+                        }),
+                    }
+                }
+                _ => return Err(format!("unknown review subcommand: {sub}")),
+            }
+        }
+        "find" | "search" => {
+            let manifest = args.first().ok_or("usage: dataforge find <manifest_id> <content_hash> <query>")?;
+            let hash = args.get(1).ok_or("usage: dataforge find <manifest_id> <content_hash> <query>")?;
+            let q = args.get(2).ok_or("usage: dataforge find <manifest_id> <content_hash> <query>")?;
+            let mut p = serde_json::json!({
+                "manifest_artifact_id": manifest,
+                "manifest_content_hash": hash,
+                "query": q,
+            });
+            if let Some(limit) = flag_value(&args[3..], "--limit").or_else(|| opts.limit.map(|n| n.to_string())) {
+                p["limit"] = Value::String(limit);
+            }
+            DispatchPlan::Rpc {
+                method: "search.query".to_owned(),
+                payload: p,
+            }
+        }
+        "exp" | "export" => {
+            let sub = args.first().map(String::as_str).unwrap_or("");
+            match sub {
+                "prepare" => {
+                    let manifest = args.get(1).ok_or("usage: dataforge exp prepare <manifest_id> <content_hash>")?;
+                    let hash = args.get(2).ok_or("usage: dataforge exp prepare <manifest_id> <content_hash>")?;
+                    DispatchPlan::Rpc {
+                        method: "export.prepare".to_owned(),
+                        payload: serde_json::json!({ "manifest_artifact_id": manifest, "manifest_content_hash": hash }),
+                    }
+                }
+                "run" => {
+                    let manifest = args.get(1).ok_or("usage: dataforge exp run <manifest_id> <content_hash> <dest_dir>")?;
+                    let hash = args.get(2).ok_or("usage: dataforge exp run <manifest_id> <content_hash> <dest_dir>")?;
+                    let dest = args.get(3).ok_or("usage: dataforge exp run <manifest_id> <content_hash> <dest_dir>")?;
+                    DispatchPlan::Rpc {
+                        method: "export.run".to_owned(),
+                        payload: serde_json::json!({
+                            "manifest_artifact_id": manifest,
+                            "manifest_content_hash": hash,
+                            "destination_root": resolve_abs_path_str(dest),
+                        }),
+                    }
+                }
+                _ => return Err("usage: dataforge exp <prepare|run> <manifest_id> <content_hash> [dest_dir]".to_owned()),
+            }
+        }
+        "studio" | "s" => {
+            let sub = args.first().map(String::as_str).unwrap_or("overview");
+            match sub {
+                "overview" => DispatchPlan::Rpc { method: "studio.overview".to_owned(), payload: serde_json::json!({}) },
+                "local" => DispatchPlan::Rpc { method: "studio.local.probe".to_owned(), payload: serde_json::json!({}) },
+                "colab" => DispatchPlan::Rpc { method: "studio.colab.status".to_owned(), payload: serde_json::json!({}) },
+                "specs" => DispatchPlan::Rpc { method: "studio.colab.specs".to_owned(), payload: serde_json::json!({}) },
+                "runs" => DispatchPlan::Rpc { method: "studio.runs.list".to_owned(), payload: serde_json::json!({}) },
+                "cancel" => {
+                    let run_id = args.get(1).ok_or("usage: dataforge studio cancel <run_id>")?;
+                    DispatchPlan::Rpc { method: "studio.runs.cancel".to_owned(), payload: serde_json::json!({ "run_id": run_id }) }
+                }
+                "pairs" => {
+                    let trait_name = args.get(1).cloned().unwrap_or_default();
+                    DispatchPlan::Rpc { method: "studio.pairs.list".to_owned(), payload: serde_json::json!({ "trait": trait_name }) }
+                }
+                "pairs-add" => {
+                    let trait_name = flag_value(&args[1..], "--trait").ok_or("--trait required")?;
+                    let prompt = flag_value(&args[1..], "--prompt").ok_or("--prompt required")?;
+                    let pos = flag_value(&args[1..], "--pos").ok_or("--pos required")?;
+                    let neg = flag_value(&args[1..], "--neg").ok_or("--neg required")?;
+                    DispatchPlan::Rpc {
+                        method: "studio.pairs.add".to_owned(),
+                        payload: serde_json::json!({
+                            "trait": trait_name,
+                            "prompt": prompt,
+                            "positive_response": pos,
+                            "negative_response": neg,
+                        }),
+                    }
+                }
+                "pairs-del" => {
+                    let pair_id = args.get(1).ok_or("usage: dataforge studio pairs-del <pair_id>")?;
+                    DispatchPlan::Rpc { method: "studio.pairs.delete".to_owned(), payload: serde_json::json!({ "pair_id": pair_id }) }
+                }
+                "pairs-from-ds" => {
+                    let manifest_id = args.get(1).ok_or("usage: dataforge studio pairs-from-ds <manifest_id> [--trait T]")?;
+                    let trait_name = flag_value(&args[2..], "--trait").unwrap_or_else(|| "preferred_style".to_owned());
+                    DispatchPlan::Rpc {
+                        method: "studio.pairs.from_dataset".to_owned(),
+                        payload: serde_json::json!({ "manifest_artifact_id": manifest_id, "trait": trait_name }),
+                    }
+                }
+                "ft" | "finetune" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--model") {
+                            obj.insert("base_model".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--manifest") {
+                            obj.insert("manifest_artifact_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--epochs") {
+                            obj.insert("epochs".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--lora-r") {
+                            obj.insert("lora_r".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--lr")
+                            .or_else(|| flag_value(rest, "--learning-rate"))
+                        {
+                            obj.insert("learning_rate".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--spec")
+                            .or_else(|| flag_value(rest, "--runtime-spec"))
+                        {
+                            obj.insert("runtime_spec".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--mode")
+                            .or_else(|| flag_value(rest, "--execution-mode"))
+                        {
+                            obj.insert("execution_mode".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--vaccine")
+                            .or_else(|| flag_value(rest, "--vaccine-vector-id"))
+                        {
+                            obj.insert("vaccine_vector_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--lisa-layers") {
+                            obj.insert("lisa_layers".to_owned(), Value::String(v));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.finetune.launch".to_owned(),
+                        payload,
+                    }
+                }
+                "extract" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--model") {
+                            obj.insert("base_model".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--trait") {
+                            obj.insert("trait".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--layer-fraction") {
+                            obj.insert("layer_fraction".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--spec")
+                            .or_else(|| flag_value(rest, "--runtime-spec"))
+                        {
+                            obj.insert("runtime_spec".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--mode")
+                            .or_else(|| flag_value(rest, "--execution-mode"))
+                        {
+                            obj.insert("execution_mode".to_owned(), Value::String(v));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.steering.extract".to_owned(),
+                        payload,
+                    }
+                }
+                "steer" | "compare" => DispatchPlan::Rpc {
+                    method: "studio.steering.compare".to_owned(),
+                    payload: build_steering_compare_payload(&args[1..])?,
+                },
+                "wait" => {
+                    let run_id = args
+                        .get(1)
+                        .ok_or("usage: dataforge studio wait <run_id> [--interval-ms N] [--timeout S]")?;
+                    DispatchPlan::Wait {
+                        kind: WaitKind::StudioRun,
+                        id: run_id.clone(),
+                    }
+                }
+                "colab-config" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--client-id") {
+                            obj.insert("client_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--spec") {
+                            obj.insert("default_spec".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--mode") {
+                            obj.insert("execution_mode".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--local-device") {
+                            obj.insert("local_device".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--local-python") {
+                            obj.insert("local_python".to_owned(), Value::String(resolve_abs_path_str(&v)));
+                        }
+                        if let Some(v) = flag_value(rest, "--idle-timeout") {
+                            obj.insert("idle_timeout_minutes".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--gpu-fallback") {
+                            let b = parse_bool_str(&v, "usage: --gpu-fallback <on|off|true|false>")?;
+                            obj.insert("allow_gpu_fallback".to_owned(), Value::Bool(b));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.colab.configure".to_owned(),
+                        payload,
+                    }
+                }
+                "colab-login" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--client-id") {
+                            obj.insert("client_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--client-id-file") {
+                            obj.insert("client_id_file".to_owned(), Value::String(resolve_abs_path_str(&v)));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.colab.login".to_owned(),
+                        payload,
+                    }
+                }
+                "pairs-import" => {
+                    let src = args
+                        .get(1)
+                        .ok_or("usage: dataforge studio pairs-import <jsonl_path> [--name LABEL]")?;
+                    let mut obj = Map::new();
+                    obj.insert("source".to_owned(), Value::String(resolve_abs_path_str(src)));
+                    if let Some(name) = flag_value(&args[2..], "--name") {
+                        obj.insert("display_name".to_owned(), Value::String(name));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.dataset.import_pairs".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                "compare-adapter" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--run") {
+                            obj.insert("run_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--prompt") {
+                            obj.insert("prompt".to_owned(), Value::String(v));
+                        }
+                        if let Some(ps) = flag_value(rest, "--prompts") {
+                            obj.insert("prompts".to_owned(), Value::String(ps));
+                        }
+                        if let Some(v) = flag_value(rest, "--mode") {
+                            obj.insert("execution_mode".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--spec") {
+                            obj.insert("runtime_spec".to_owned(), Value::String(v));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.adapter.compare".to_owned(),
+                        payload,
+                    }
+                }
+                "export" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--run") {
+                            obj.insert("run_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--vector") {
+                            obj.insert("vector_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--format") {
+                            obj.insert("export_format".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--bake-mode") {
+                            obj.insert("bake_mode".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--alpha") {
+                            obj.insert("alpha".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--name") {
+                            obj.insert("output_name".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--mode") {
+                            obj.insert("execution_mode".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--spec") {
+                            obj.insert("runtime_spec".to_owned(), Value::String(v));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.model.export".to_owned(),
+                        payload,
+                    }
+                }
+                "weights-edit" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--name") {
+                            obj.insert("output_name".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--run") {
+                            obj.insert("run_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--path") {
+                            obj.insert("path".to_owned(), Value::String(resolve_abs_path_str(&v)));
+                        }
+                        if let Some(v) = flag_value(rest, "--scale") {
+                            obj.insert("global_scale".to_owned(), Value::String(v));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.weights.edit".to_owned(),
+                        payload,
+                    }
+                }
+                "bake" | "stream-bake" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--source") {
+                            obj.insert("source_path".to_owned(), Value::String(resolve_abs_path_str(&v)));
+                        }
+                        if let Some(v) = flag_value(rest, "--vector") {
+                            obj.insert("vector_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--mode") {
+                            obj.insert("mode".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--alpha") {
+                            obj.insert("alpha".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--name") {
+                            obj.insert("output_name".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--layer-scale") {
+                            obj.insert("layer_scale".to_owned(), Value::String(v));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.weights.stream_bake".to_owned(),
+                        payload,
+                    }
+                }
+                "vector-edit" => {
+                    let rest = &args[1..];
+                    let payload = if is_json_or_stdin(args.get(1)) || rest.is_empty() {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let mut obj = Map::new();
+                        if let Some(v) = flag_value(rest, "--vector")
+                            .or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned())
+                        {
+                            obj.insert("vector_id".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--scale") {
+                            obj.insert("scale".to_owned(), Value::String(v));
+                        }
+                        if rest.iter().any(|a| a == "--normalize") {
+                            obj.insert("normalize".to_owned(), Value::Bool(true));
+                        }
+                        if let Some(v) = flag_value(rest, "--clamp") {
+                            obj.insert("clamp_abs".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--top-k") {
+                            obj.insert("keep_top_k".to_owned(), Value::String(v));
+                        }
+                        if let Some(v) = flag_value(rest, "--name") {
+                            obj.insert("new_trait_name".to_owned(), Value::String(v));
+                        }
+                        Value::Object(obj)
+                    };
+                    DispatchPlan::Rpc {
+                        method: "studio.vector.edit".to_owned(),
+                        payload,
+                    }
+                }
+                "weights" => {
+                    let target = args.get(1).cloned().unwrap_or_default();
+                    let payload = if target.ends_with(".safetensors") || target.ends_with(".zip") || target.contains('/') {
+                        serde_json::json!({ "path": resolve_abs_path_str(&target) })
+                    } else if !target.is_empty() {
+                        serde_json::json!({ "run_id": target })
+                    } else {
+                        serde_json::json!({})
+                    };
+                    DispatchPlan::Rpc { method: "studio.weights.inspect".to_owned(), payload }
+                }
+                "vector" => {
+                    let vector_id = args.get(1).ok_or("usage: dataforge studio vector <vector_id>")?;
+                    DispatchPlan::Rpc { method: "studio.vector.inspect".to_owned(), payload: serde_json::json!({ "vector_id": vector_id }) }
+                }
+                "cell" | "exec" => {
+                    let rest_args = &args[1..];
+                    let code = flag_value(rest_args, "--code")
+                        .or_else(|| {
+                            args.get(1)
+                                .filter(|a| !a.starts_with("--"))
+                                .cloned()
+                        })
+                        .ok_or("usage: dataforge studio cell <code> [--mode local|colab_api] [--spec gpu_t4] [--timeout 120] [--reset]")?;
+                    let mut obj = Map::new();
+                    obj.insert("code".to_owned(), Value::String(code));
+                    if let Some(m) = flag_value(rest_args, "--mode") {
+                        obj.insert("execution_mode".to_owned(), Value::String(m));
+                    }
+                    if let Some(s) = flag_value(rest_args, "--spec") {
+                        obj.insert("runtime_spec".to_owned(), Value::String(s));
+                    }
+                    if let Some(t) = flag_value(rest_args, "--timeout").or_else(|| opts.timeout_s.map(|n| n.to_string())) {
+                        obj.insert("timeout_s".to_owned(), Value::String(t));
+                    }
+                    if rest_args.iter().any(|a| a == "--reset") {
+                        obj.insert("reset_runtime".to_owned(), Value::String("true".to_owned()));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.colab.exec_cell".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                "disconnect" | "stop-runtime" => DispatchPlan::Rpc {
+                    method: "studio.colab.disconnect".to_owned(),
+                    payload: serde_json::json!({}),
+                },
+                "nb" | "notebook" => {
+                    let rest_args = &args[1..];
+                    let base_model = flag_value(rest_args, "--model")
+                        .or_else(|| {
+                            args.get(1)
+                                .filter(|a| !a.starts_with("--"))
+                                .cloned()
+                        })
+                        .ok_or("usage: dataforge studio nb --model <BASE_MODEL> [--manifest ID] [--epochs 1] [--lora-r 16] [--lr 0.0002] [--spec gpu_t4]")?;
+                    let mut obj = Map::new();
+                    obj.insert("base_model".to_owned(), Value::String(base_model));
+                    if let Some(m) = flag_value(rest_args, "--manifest") {
+                        obj.insert("manifest_artifact_id".to_owned(), Value::String(m));
+                    }
+                    if let Some(e) = flag_value(rest_args, "--epochs") {
+                        obj.insert("epochs".to_owned(), Value::String(e));
+                    }
+                    if let Some(r) = flag_value(rest_args, "--lora-r") {
+                        obj.insert("lora_r".to_owned(), Value::String(r));
+                    }
+                    if let Some(lr) = flag_value(rest_args, "--lr") {
+                        obj.insert("learning_rate".to_owned(), Value::String(lr));
+                    }
+                    if let Some(s) = flag_value(rest_args, "--spec") {
+                        obj.insert("runtime_spec".to_owned(), Value::String(s));
+                    }
+                    if let Some(c) = flag_value(rest_args, "--code") {
+                        obj.insert("scratchpad_code".to_owned(), Value::String(c));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.notebook.export".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                _ => return Err(format!("unknown studio subcommand: {sub}")),
+            }
+        }
+        "diag" | "doctor" => {
+            let sub = if cmd == "doctor" && args.is_empty() {
+                "doctor"
+            } else {
+                args.first().map(String::as_str).unwrap_or("status")
+            };
+            match sub {
+                "status" => DispatchPlan::Rpc { method: "diagnostics.status".to_owned(), payload: serde_json::json!({}) },
+                "doctor" => DispatchPlan::Rpc { method: "diagnostics.doctor".to_owned(), payload: serde_json::json!({}) },
+                "verify" => {
+                    let kind = args.get(1).ok_or("usage: dataforge diag verify <run|artifact> <id>")?;
+                    let id = args.get(2).ok_or("usage: dataforge diag verify <run|artifact> <id>")?;
+                    DispatchPlan::Rpc {
+                        method: "diagnostics.verify".to_owned(),
+                        payload: serde_json::json!({ "kind": kind, "identifier": id }),
+                    }
+                }
+                "fix" => {
+                    let rest = &args[1..];
+                    let phrase = flag_value(rest, "--confirm")
+                        .or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned())
+                        .ok_or("usage: dataforge --yes diag fix --confirm REVALIDATE_STALE_CACHE_MAPPINGS --expected <N>")?;
+                    let expected_raw = flag_value(rest, "--expected")
+                        .or_else(|| args.get(2).filter(|a| !a.starts_with("--")).cloned())
+                        .ok_or("usage: dataforge --yes diag fix --confirm REVALIDATE_STALE_CACHE_MAPPINGS --expected <N>")?;
+                    let expected_count: usize = expected_raw
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid --expected count '{expected_raw}': expected non-negative integer"))?;
+                    DispatchPlan::Rpc {
+                        method: "diagnostics.fix_safe".to_owned(),
+                        payload: serde_json::json!({
+                            "confirmation": phrase,
+                            "expected_count": expected_count,
+                        }),
+                    }
+                }
+                _ => return Err(format!("unknown diag subcommand: {sub}")),
+            }
+        }
+        "eval" => {
+            let sub = args.first().map(String::as_str).unwrap_or("runs");
+            match sub {
+                "runs" | "wait" | "export" | "weights" | "vector" | "adapter" => {
+                    let mapped = if sub == "adapter" { "compare-adapter" } else { sub };
+                    let mut delegated = Vec::with_capacity(args.len().max(1));
+                    delegated.push(mapped.to_owned());
+                    if args.len() > 1 {
+                        delegated.extend_from_slice(&args[1..]);
+                    }
+                    return build_command_dispatch("studio", &delegated, opts);
+                }
+                "steer" => DispatchPlan::Rpc {
+                    method: "studio.steering.compare".to_owned(),
+                    payload: build_steering_compare_payload(args.get(1..).unwrap_or(&[]))?,
+                },
+                _ => return Err(format!("unknown eval subcommand: {sub}")),
+            }
+        }
+        "plugin" | "plugins" => {
+            let sub = args.first().map(String::as_str).unwrap_or("ls");
+            match sub {
+                "ls" | "list" => DispatchPlan::Rpc { method: "plugin.list".to_owned(), payload: serde_json::json!({}) },
+                "dev" => {
+                    let raw = args.get(1).ok_or("usage: dataforge --yes plugin dev <on|off>")?;
+                    let enabled = parse_bool_str(raw, "usage: dataforge --yes plugin dev <on|off>")?;
+                    DispatchPlan::Rpc {
+                        method: "plugin.developer_mode.set".to_owned(),
+                        payload: serde_json::json!({ "enabled": enabled }),
+                    }
+                }
+                "invoke" => {
+                    let plugin_id = args.get(1).ok_or("usage: dataforge plugin invoke <plugin_id> [json_payload]")?;
+                    let payload = parse_json_arg(args.get(2).map(String::as_str))?;
+                    DispatchPlan::Rpc {
+                        method: "plugin.invoke".to_owned(),
+                        payload: serde_json::json!({ "plugin_id": plugin_id, "payload": payload }),
+                    }
+                }
+                "repo-inspect" => {
+                    let url = args.get(1).ok_or("usage: dataforge plugin repo-inspect <repository_url>")?;
+                    DispatchPlan::Rpc {
+                        method: "plugin.repository.inspect".to_owned(),
+                        payload: serde_json::json!({ "repository_url": url }),
+                    }
+                }
+                "repo-install" => {
+                    let payload = if is_json_or_stdin(args.get(1)) {
+                        parse_json_arg(args.get(1).map(String::as_str))?
+                    } else {
+                        let rest = &args[1..];
+                        let url = flag_value(rest, "--url")
+                            .or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned())
+                            .ok_or("usage: dataforge --yes plugin repo-install <url> --rev <sha> --manifest-sha <sha256> --tree-sha <sha256>")?;
+                        let rev = flag_value(rest, "--rev")
+                            .or_else(|| flag_value(rest, "--revision"))
+                            .ok_or("--rev <sha> required for plugin repo-install")?;
+                        let manifest_sha = flag_value(rest, "--manifest-sha")
+                            .or_else(|| flag_value(rest, "--manifest-sha256"))
+                            .ok_or("--manifest-sha <sha256> required for plugin repo-install")?;
+                        let tree_sha = flag_value(rest, "--tree-sha")
+                            .or_else(|| flag_value(rest, "--tree-sha256"))
+                            .ok_or("--tree-sha <sha256> required for plugin repo-install")?;
+                        serde_json::json!({
+                            "repository_url": url,
+                            "revision": rev,
+                            "manifest_sha256": manifest_sha,
+                            "tree_sha256": tree_sha,
+                        })
+                    };
+                    DispatchPlan::Rpc {
+                        method: "plugin.repository.install".to_owned(),
+                        payload,
+                    }
+                }
+                "cap-install" => {
+                    let cap = args.get(1).ok_or("usage: dataforge --yes plugin cap-install <documents|asr> [--consent]")?;
+                    let consent = args[2..]
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "--consent" | "--network-consent"));
+                    DispatchPlan::Rpc {
+                        method: "plugin.capability.install".to_owned(),
+                        payload: serde_json::json!({
+                            "capability": cap,
+                            "network_consent": consent,
+                        }),
+                    }
+                }
+                "install-status" => {
+                    let id = args.get(1).ok_or("usage: dataforge plugin install-status <install_id>")?;
+                    DispatchPlan::Rpc {
+                        method: "plugin.install.status".to_owned(),
+                        payload: serde_json::json!({ "install_id": id }),
+                    }
+                }
+                "install-wait" => {
+                    let id = args.get(1).ok_or("usage: dataforge plugin install-wait <install_id>")?;
+                    DispatchPlan::Wait {
+                        kind: WaitKind::PluginInstall,
+                        id: id.clone(),
+                    }
+                }
+                "cap-path" => {
+                    let key = args.get(1).ok_or("usage: dataforge plugin cap-path <docling_artifacts|asr_model> <path>")?;
+                    let path = args.get(2).ok_or("usage: dataforge plugin cap-path <docling_artifacts|asr_model> <path>")?;
+                    DispatchPlan::Rpc {
+                        method: "capability.path.set".to_owned(),
+                        payload: serde_json::json!({
+                            "key": key,
+                            "path": resolve_abs_path_str(path),
+                        }),
+                    }
+                }
+                "trust" => {
+                    let id = args.get(1).ok_or("usage: dataforge --yes plugin trust <plugin_id> <repository_url> <revision>")?;
+                    let url = args.get(2).ok_or("usage: dataforge --yes plugin trust <plugin_id> <repository_url> <revision>")?;
+                    let rev = args.get(3).ok_or("usage: dataforge --yes plugin trust <plugin_id> <repository_url> <revision>")?;
+                    DispatchPlan::Rpc {
+                        method: "plugin.trust_revision".to_owned(),
+                        payload: serde_json::json!({
+                            "plugin_id": id,
+                            "repository_url": url,
+                            "revision": rev,
+                        }),
+                    }
+                }
+                "enable" => {
+                    let id = args.get(1).ok_or("usage: dataforge plugin enable <plugin_id>")?;
+                    DispatchPlan::Rpc {
+                        method: "plugin.set_enabled".to_owned(),
+                        payload: serde_json::json!({ "plugin_id": id, "enabled": true }),
+                    }
+                }
+                "disable" => {
+                    let id = args.get(1).ok_or("usage: dataforge plugin disable <plugin_id>")?;
+                    DispatchPlan::Rpc {
+                        method: "plugin.set_enabled".to_owned(),
+                        payload: serde_json::json!({ "plugin_id": id, "enabled": false }),
+                    }
+                }
+                "rm" | "remove" => {
+                    let id = args.get(1).ok_or("usage: dataforge --yes plugin rm <plugin_id>")?;
+                    DispatchPlan::Rpc {
+                        method: "plugin.remove".to_owned(),
+                        payload: serde_json::json!({ "plugin_id": id }),
+                    }
+                }
+                _ => return Err(format!("unknown plugin subcommand: {sub}")),
+            }
+        }
+        other => return Err(format!("unknown command '{other}'. Run `dataforge --help` or `dataforge schema`.")),
+    };
+
+    if let DispatchPlan::Rpc {
+        ref method,
+        ref mut payload,
+    } = plan
+    {
+        maybe_inject_workspace(method, payload, opts.workspace.as_deref());
+    }
+    Ok(plan)
+}
+
+fn handle_rpc(args: &[String], opts: &CliGlobalOpts) -> i32 {
+    let Some(method) = args.first().map(String::as_str) else {
+        let detail = classify_error("usage: dataforge rpc <method> [json_payload | -]");
+        emit_error_detail(true, opts.compact, &detail);
+        return detail.exit_code;
+    };
+    let payload = match parse_json_arg(args.get(1).map(String::as_str)) {
+        Ok(mut val) => {
+            maybe_inject_workspace(method, &mut val, opts.workspace.as_deref());
+            val
+        }
+        Err(msg) => {
+            let detail = classify_error(&msg);
+            emit_error_detail(true, opts.compact, &detail);
+            return detail.exit_code;
+        }
+    };
+    let mut rpc_opts = opts.clone();
+    rpc_opts.json_output = true;
+    if rpc_opts.workspace.is_none() {
+        rpc_opts.workspace = payload
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    execute_rpc(&rpc_opts, method, payload)
+}
+
+fn first_batch_failure_exit_code(val: &Value) -> i32 {
+    if let Some(results) = val.get("results").and_then(Value::as_array) {
+        for step in results {
+            if step.get("ok").and_then(Value::as_bool) == Some(false) {
+                return step
+                    .get("errorDetail")
+                    .and_then(|d| d.get("exitCode"))
+                    .and_then(Value::as_i64)
+                    .map(|c| c as i32)
+                    .unwrap_or(1);
+            }
+        }
+    }
+    1
+}
+
+fn handle_batch(args: &[String], opts: &CliGlobalOpts) -> i32 {
+    let stop_on_error = args.iter().any(|a| a == "--stop-on-error");
+    let raw_input = if let Some(file_path) = flag_value(args, "--file") {
+        match fs::read_to_string(&file_path) {
+            Ok(s) => s,
+            Err(e) => {
+                let detail = classify_error(&format!("could not read {file_path}: {e}"));
+                emit_error_detail(true, opts.compact, &detail);
+                return detail.exit_code;
+            }
+        }
+    } else if let Some(inline) = args
+        .iter()
+        .find(|a| *a != "--stop-on-error" && *a != "-" && !a.starts_with('-'))
+    {
+        inline.clone()
+    } else {
+        let mut buf = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+            let detail = classify_error(&format!("failed reading stdin: {e}"));
+            emit_error_detail(true, opts.compact, &detail);
+            return detail.exit_code;
+        }
+        buf
+    };
+
+    let ops: Vec<Value> = match parse_batch_ops(&raw_input) {
+        Ok(v) => v,
+        Err(e) => {
+            let detail = classify_error(&e);
+            emit_error_detail(true, opts.compact, &detail);
+            return detail.exit_code;
+        }
+    };
+
+    let mut batch_opts = opts.clone();
+    batch_opts.json_output = true;
+    if batch_opts.headless {
+        let detail = ErrorDetail {
+            code: "DF_IPC_OFFLINE".to_owned(),
+            category: "ipc".to_owned(),
+            message: "live.batch requires the running DataForge Desktop app (omit --headless or pass --launch)".to_owned(),
+            hint: Some("Start DataForge.app or pass --launch.".to_owned()),
+            retryable: true,
+            exit_code: 4,
+        };
+        emit_error_detail(true, batch_opts.compact, &detail);
+        return detail.exit_code;
+    }
+    let mut client = match LiveConn::connect(&batch_opts, batch_opts.launch) {
+        Ok(c) => c,
+        Err(detail) => {
+            emit_error_detail(true, batch_opts.compact, &detail);
+            return detail.exit_code;
+        }
+    };
+    let mut payload = serde_json::json!({
+        "ops": ops,
+        "stopOnError": stop_on_error,
+        "dryRun": batch_opts.dry_run,
+        "confirm": batch_opts.yes,
+        "enforceConfirm": true,
+        "actor": batch_opts.actor,
+    });
+    if let Some(ws) = batch_opts.workspace.as_deref() {
+        payload["workspace"] = Value::String(ws.to_owned());
+    }
+    match client.request("live.batch", payload) {
+        Ok(val) => {
+            emit_value(&batch_opts, &val);
+            if val.get("allOk").and_then(Value::as_bool) == Some(false) {
+                first_batch_failure_exit_code(&val)
+            } else {
+                0
+            }
+        }
+        Err(detail) => {
+            emit_error_detail(true, batch_opts.compact, &detail);
+            detail.exit_code
+        }
+    }
+}
+
+pub fn parse_batch_ops(raw: &str) -> Result<Vec<Value>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("batch input is empty (expected JSON array or NDJSON lines)".to_owned());
+    }
+    if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<Value>>(trimmed)
+            .map_err(|e| format!("invalid JSON array for batch: {e}"))
+    } else {
+        let mut ops = Vec::new();
+        for (idx, line) in trimmed.lines().enumerate() {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(l)
+                .map_err(|e| format!("invalid NDJSON at line {}: {e}", idx + 1))?;
+            ops.push(v);
+        }
+        if ops.is_empty() {
+            return Err("batch contained zero operations".to_owned());
+        }
+        Ok(ops)
+    }
+}
+
+fn handle_watch(opts: &CliGlobalOpts) -> i32 {
+    let mut client = match LiveConn::connect(opts, opts.launch) {
+        Ok(c) => c,
+        Err(detail) => {
+            emit_error_detail(true, opts.compact, &detail);
+            return detail.exit_code;
+        }
+    };
+    if let Err(msg) = client.subscribe_loop(opts.compact) {
+        let detail = classify_error(&msg);
+        emit_error_detail(true, opts.compact, &detail);
+        return detail.exit_code;
+    }
+    0
+}
+
+fn execute_live_op(opts: &CliGlobalOpts, op: &str, payload: Value) -> i32 {
+    if opts.headless {
+        let detail = ErrorDetail {
+            code: "DF_IPC_OFFLINE".to_owned(),
+            category: "ipc".to_owned(),
+            message: format!("{op} requires the running DataForge Desktop app (omit --headless or pass --launch)"),
+            hint: Some("Open DataForge.app or pass --launch.".to_owned()),
+            retryable: true,
+            exit_code: 4,
+        };
+        emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+        return detail.exit_code;
+    }
+    let mut client = match LiveConn::connect(opts, opts.launch) {
+        Ok(c) => c,
+        Err(detail) => {
+            emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+            return detail.exit_code;
+        }
+    };
+    match client.request(op, payload) {
+        Ok(val) => {
+            emit_value(opts, &val);
+            0
+        }
+        Err(detail) => {
+            emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+            detail.exit_code
+        }
+    }
+}
+
+fn call_rpc_value(
+    opts: &CliGlobalOpts,
+    method: &str,
+    payload: Value,
+    follow_override: Option<bool>,
+    allow_launch: bool,
+) -> Result<Value, ErrorDetail> {
+    if !opts.headless {
+        if let Ok(mut client) = LiveConn::connect(opts, allow_launch) {
+            let rpc_payload = serde_json::json!({
+                "method": method,
+                "payload": payload,
+                "follow": follow_override.unwrap_or(!opts.no_follow),
+                "dryRun": opts.dry_run,
+                "confirm": opts.yes,
+                "enforceConfirm": true,
+                "actor": opts.actor,
+            });
+            return client.request("live.rpc", rpc_payload);
+        }
+    }
+
+    // Headless fallback: talk directly to bundled dataforge-sidecar.
+    let spec = find_method_spec(method)
+        .ok_or_else(|| classify_error(&format!("DF619: unsupported method {method}")))?;
+    let active_ws = opts.workspace.as_deref().map(PathBuf::from);
+    let normalized = normalize_rpc_payload(spec, &payload, active_ws.as_deref())
+        .map_err(|msg| classify_error(&msg))?;
+    validate_required_params(spec, &normalized)?;
+    if opts.dry_run {
+        return Ok(serde_json::json!({
+            "dryRun": true,
+            "headless": true,
+            "method": spec.canonical,
+            "mutates": spec.mutates,
+            "destructive": spec.destructive,
+            "needsConfirmation": spec.destructive,
+            "route": spec.route,
+            "refreshScopes": spec.refresh_scopes,
+            "normalizedPayload": normalized,
+        }));
+    }
+    if spec.destructive && !opts.yes {
+        return Err(ErrorDetail {
+            code: "DF_CONFIRM_REQUIRED".to_owned(),
+            category: "policy".to_owned(),
+            message: format!(
+                "DF_CONFIRM_REQUIRED: destructive method '{}' requires explicit confirmation",
+                spec.canonical
+            ),
+            hint: Some("Re-run with --yes (or confirm: true), or preview first with --dry-run.".to_owned()),
+            retryable: false,
+            exit_code: 10,
+        });
+    }
+    run_headless_sidecar(spec.canonical, &normalized).map_err(|msg| classify_error(&msg))
+}
+
+fn execute_wait(opts: &CliGlobalOpts, kind: WaitKind, id: &str) -> i32 {
+    let timeout_secs = opts.timeout_s.unwrap_or(600);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let start = Instant::now();
+    let mut poll_opts = opts.clone();
+    poll_opts.dry_run = false;
+    poll_opts.wait = false;
+    let mut poll_num: u64 = 0;
+
+    loop {
+        poll_num += 1;
+        let (poll_method, poll_payload) = wait_poll_request(kind, id, opts.workspace.as_deref());
+        let resp = match call_rpc_value(&poll_opts, poll_method, poll_payload, Some(false), poll_num == 1 && opts.launch) {
+            Ok(v) => v,
+            Err(detail) => {
+                emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+                return detail.exit_code;
+            }
+        };
+        let (outcome, item_val) = match evaluate_wait_poll(kind, id, &resp) {
+            Ok(v) => v,
+            Err(detail) => {
+                emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+                return detail.exit_code;
+            }
+        };
+        match outcome {
+            WaitOutcome::Done { exit_code, .. } => {
+                emit_value(opts, &item_val);
+                return exit_code;
+            }
+            WaitOutcome::Pending(status) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "wait.tick",
+                        "kind": kind.as_str(),
+                        "id": id,
+                        "status": status,
+                        "poll": poll_num,
+                        "elapsedMs": start.elapsed().as_millis() as u64,
+                    })
+                );
+                let now = Instant::now();
+                if now >= deadline {
+                    let detail = ErrorDetail {
+                        code: "DF_WAIT_TIMEOUT".to_owned(),
+                        category: "timeout".to_owned(),
+                        message: format!(
+                            "DF_WAIT_TIMEOUT: timed out after {}s waiting for {} '{}' (last status: {})",
+                            timeout_secs,
+                            kind.as_str(),
+                            id,
+                            status
+                        ),
+                        hint: Some("Increase --timeout or inspect current status before retrying.".to_owned()),
+                        retryable: true,
+                        exit_code: 5,
+                    };
+                    emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+                    return detail.exit_code;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(Duration::from_millis(opts.interval_ms).min(remaining));
+            }
+        }
+    }
+}
+
+fn execute_rpc(opts: &CliGlobalOpts, method: &str, payload: Value) -> i32 {
+    let payload_ws = payload
+        .get("workspace")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    match call_rpc_value(opts, method, payload, None, opts.launch) {
+        Ok(val) => {
+            if opts.wait && !opts.dry_run {
+                if let Some((kind, id)) = extract_wait_target(method, &val) {
+                    if kind == WaitKind::StudioRun {
+                        if let Some(status) = val
+                            .get("run")
+                            .and_then(|r| r.get("status"))
+                            .or_else(|| val.get("status"))
+                            .and_then(Value::as_str)
+                        {
+                            if let WaitOutcome::Done { exit_code, .. } = classify_studio_run_status(status) {
+                                emit_value(opts, &val);
+                                return exit_code;
+                            }
+                        }
+                    }
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "wait.started",
+                            "kind": kind.as_str(),
+                            "id": id,
+                            "method": method,
+                        })
+                    );
+                    let mut wait_opts = opts.clone();
+                    if wait_opts.workspace.is_none() {
+                        wait_opts.workspace = payload_ws;
+                    }
+                    return execute_wait(&wait_opts, kind, &id);
+                }
+            }
+            emit_value(opts, &val);
+            0
+        }
+        Err(detail) => {
+            emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
+            detail.exit_code
+        }
+    }
+}
+
+struct LiveConn {
+    stream: TcpStream,
+    token: String,
+}
+
+impl LiveConn {
+    fn connect(opts: &CliGlobalOpts, allow_launch: bool) -> Result<Self, ErrorDetail> {
+        if let Ok(conn) = Self::try_connect_once() {
+            return Ok(conn);
+        }
+        if allow_launch && try_launch_desktop_app() {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(80));
+                if let Ok(conn) = Self::try_connect_once() {
+                    return Ok(conn);
+                }
+            }
+        }
+        let _ = opts;
+        Err(ErrorDetail {
+            code: "DF_IPC_OFFLINE".to_owned(),
+            category: "ipc".to_owned(),
+            message: "DataForge Desktop Live IPC is not reachable. Open DataForge.app (or pass --headless / --launch).".to_owned(),
+            hint: Some("Open DataForge.app, pass --launch, or pass --headless.".to_owned()),
+            retryable: true,
+            exit_code: 4,
+        })
+    }
+
+    fn try_connect_once() -> Result<Self, ErrorDetail> {
+        let Some(path) = live_discovery_path() else {
+            return Err(classify_error("live discovery path unavailable"));
+        };
+        let bytes = fs::read(&path).map_err(|_| classify_error("live.json not found"))?;
+        let info: LiveDiscoveryFile =
+            serde_json::from_slice(&bytes).map_err(|_| classify_error("invalid live.json"))?;
+        if info.protocol != LIVE_PROTOCOL {
+            return Err(classify_error("unsupported live.json protocol"));
+        }
+        let addr = format!("{}:{}", info.host, info.port);
+        let stream = TcpStream::connect_timeout(
+            &addr.parse().map_err(|_| classify_error("invalid live endpoint address"))?,
+            Duration::from_millis(400),
+        )
+        .map_err(|e| classify_error(&format!("live IPC connect failed: {e}")))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(910)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        Ok(Self {
+            stream,
+            token: info.token,
+        })
+    }
+
+    fn request(&mut self, op: &str, payload: Value) -> Result<Value, ErrorDetail> {
+        let req = serde_json::json!({
+            "protocol": LIVE_PROTOCOL,
+            "id": Uuid::new_v4().to_string(),
+            "token": self.token,
+            "op": op,
+            "payload": payload,
+        });
+        let encoded = serde_json::to_vec(&req).map_err(|e| classify_error(&format!("encode error: {e}")))?;
+        self.stream
+            .write_all(&encoded)
+            .and_then(|_| self.stream.write_all(b"\n"))
+            .and_then(|_| self.stream.flush())
+            .map_err(|e| classify_error(&format!("socket write failed: {e}")))?;
+
+        let mut reader = BufReader::new(&self.stream);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|e| classify_error(&format!("socket read failed: {e}")))?;
+        if line.trim().is_empty() {
+            return Err(classify_error("empty response from DataForge Live IPC"));
+        }
+        let resp: Value =
+            serde_json::from_str(line.trim()).map_err(|e| classify_error(&format!("invalid JSON response: {e}")))?;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+        } else {
+            if let Some(detail_val) = resp.get("errorDetail") {
+                if let Ok(detail) = serde_json::from_value::<ErrorDetail>(detail_val.clone()) {
+                    return Err(detail);
+                }
+            }
+            let msg = resp
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("request failed");
+            Err(classify_error(msg))
+        }
+    }
+
+    fn subscribe_loop(&mut self, _compact: bool) -> Result<(), String> {
+        let req = serde_json::json!({
+            "protocol": LIVE_PROTOCOL,
+            "id": Uuid::new_v4().to_string(),
+            "token": self.token,
+            "op": "live.subscribe",
+        });
+        let encoded = serde_json::to_vec(&req).map_err(|e| format!("encode error: {e}"))?;
+        self.stream
+            .write_all(&encoded)
+            .and_then(|_| self.stream.write_all(b"\n"))
+            .and_then(|_| self.stream.flush())
+            .map_err(|e| format!("socket write failed: {e}"))?;
+        let _ = self.stream.set_read_timeout(None);
+
+        let reader = BufReader::new(&self.stream);
+        let mut stdout = std::io::stdout().lock();
+        for line in reader.lines() {
+            let Ok(text) = line else {
+                break;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if writeln!(stdout, "{trimmed}").is_err() || stdout.flush().is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find_bundled_sidecar() -> Option<PathBuf> {
+    if let Some(override_bin) = std::env::var_os("DATAFORGE_SIDECAR_BIN") {
+        let p = PathBuf::from(override_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let exe_dir = exe.parent()?;
+    let candidates = [
+        exe_dir
+            .parent()
+            .map(|p| {
+                p.join("Resources")
+                    .join(SIDE_CAR_DIR)
+                    .join("dist")
+                    .join(SIDE_CAR_DIR)
+                    .join(SIDE_CAR_EXECUTABLE)
+            }),
+        Some(
+            exe_dir
+                .join(SIDE_CAR_DIR)
+                .join("dist")
+                .join(SIDE_CAR_DIR)
+                .join(SIDE_CAR_EXECUTABLE),
+        ),
+        Some(exe_dir.join("sidecar").join("dist").join(SIDE_CAR_DIR).join(SIDE_CAR_EXECUTABLE)),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    // Check cargo target ancestor directories during local development (`cargo run`).
+    for ancestor in exe_dir.ancestors().take(5) {
+        let dev = ancestor
+            .join("sidecar")
+            .join("dist")
+            .join(SIDE_CAR_DIR)
+            .join(SIDE_CAR_EXECUTABLE);
+        if dev.is_file() {
+            return Some(dev);
+        }
+    }
+    None
+}
+
+fn run_headless_sidecar(method: &str, payload: &Value) -> Result<Value, String> {
+    let executable = find_bundled_sidecar().ok_or_else(|| {
+        "headless sidecar executable not found (set DATAFORGE_SIDECAR_BIN or run from installed DataForge.app)".to_owned()
+    })?;
+    let mut cmd = Command::new(&executable);
+    cmd.env_clear()
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONUTF8", "1");
+    for key in sidecar_forwarded_env_keys() {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed spawning sidecar: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("missing sidecar stdin")?;
+    let mut stdout = child.stdout.take().ok_or("missing sidecar stdout")?;
+
+    let hello = serde_json::json!({ "protocol": PROTOCOL, "type": "hello" });
+    write_sidecar_frame(&mut stdin, &hello)?;
+    let ready_bytes = read_frame(&mut stdout)
+        .map_err(|code| format!("{code}: sidecar handshake frame error"))?
+        .ok_or_else(|| "DF622: sidecar closed during handshake".to_owned())?;
+    validate_ready(&ready_bytes).map_err(|f| format!("{}: handshake failed", f.0))?;
+
+    let req_id = Uuid::new_v4().to_string();
+    let req = serde_json::json!({
+        "protocol": PROTOCOL,
+        "type": "request",
+        "id": req_id,
+        "method": method,
+        "payload": payload,
+    });
+    write_sidecar_frame(&mut stdin, &req)?;
+    let resp_bytes = read_frame(&mut stdout)
+        .map_err(|code| format!("{code}: sidecar response frame error"))?
+        .ok_or_else(|| "DF625: sidecar closed before responding".to_owned())?;
+    let parsed = parse_response(&resp_bytes, &req_id)
+        .map_err(|f| format!("{}: invalid sidecar response", f.0))?;
+
+    let shutdown = serde_json::json!({
+        "protocol": PROTOCOL,
+        "type": "request",
+        "id": Uuid::new_v4().to_string(),
+        "method": "shutdown",
+        "payload": {},
+    });
+    let _ = write_sidecar_frame(&mut stdin, &shutdown);
+    drop(stdin);
+    let _ = child.wait();
+
+    match parsed {
+        SidecarResponse::Success(v) => Ok(v),
+        SidecarResponse::Diagnostic(fault, _) => {
+            let diag = fault.diagnostic();
+            Err(format!("{}: {}", diag.code, diag.summary))
+        }
+    }
+}
+
+fn write_sidecar_frame<W: Write>(writer: &mut W, value: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| format!("json encode error: {e}"))?;
+    let frame = encode_frame(&bytes).map_err(|code| format!("{code}: frame too large"))?;
+    writer
+        .write_all(&frame)
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("DF625: write error: {e}"))
+}
+
+fn try_launch_desktop_app() -> bool {
+    let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(app_bundle) = exe
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .filter(|p| p.extension().is_some_and(|e| e == "app"))
+        {
+            return Command::new("open")
+                .arg("-a")
+                .arg(app_bundle)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok();
+        }
+    }
+    Command::new(exe)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+pub fn default_cli_install_dir() -> Option<PathBuf> {
+    default_home_dir().map(|h| h.join(".local").join("bin"))
+}
+
+pub fn cli_install_status_sync(custom_dir: Option<&Path>) -> Result<CliInstallStatus, String> {
+    let target = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let install_dir = custom_dir
+        .map(PathBuf::from)
+        .or_else(default_cli_install_dir)
+        .ok_or_else(|| "cannot resolve ~/.local/bin directory".to_owned())?;
+
+    let df_bin = install_dir.join("dataforge");
+    let df_alias = install_dir.join("dforge");
+    let dataforge_installed = link_points_to(&df_bin, &target);
+    let dforge_installed = link_points_to(&df_alias, &target);
+
+    let conflict = check_conflict(&df_bin, &target).or_else(|| check_conflict(&df_alias, &target));
+    let in_path = is_dir_in_path(&install_dir);
+
+    Ok(CliInstallStatus {
+        install_dir: install_dir.display().to_string(),
+        target_executable: target.display().to_string(),
+        dataforge_installed,
+        dforge_installed,
+        in_path,
+        conflict,
+    })
+}
+
+pub fn cli_install_link_sync(custom_dir: Option<&Path>) -> Result<CliInstallStatus, String> {
+    let target = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let install_dir = custom_dir
+        .map(PathBuf::from)
+        .or_else(default_cli_install_dir)
+        .ok_or_else(|| "cannot resolve ~/.local/bin directory".to_owned())?;
+
+    fs::create_dir_all(&install_dir)
+        .map_err(|e| format!("failed creating {}: {e}", install_dir.display()))?;
+
+    for name in ["dataforge", "dforge"] {
+        let link_path = install_dir.join(name);
+        if let Some(c) = check_conflict(&link_path, &target) {
+            return Err(c);
+        }
+        create_or_replace_link(&target, &link_path)?;
+    }
+
+    cli_install_status_sync(Some(&install_dir))
+}
+
+fn link_points_to(link_path: &Path, target: &Path) -> bool {
+    let Ok(resolved) = fs::canonicalize(link_path) else {
+        return false;
+    };
+    resolved == *target
+}
+
+fn check_conflict(link_path: &Path, target: &Path) -> Option<String> {
+    let Ok(meta) = fs::symlink_metadata(link_path) else {
+        return None;
+    };
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if link_points_to(link_path, target) {
+        return None;
+    }
+    Some(format!("existing non-symlink file at {}", link_path.display()))
+}
+
+fn create_or_replace_link(target: &Path, link_path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(link_path) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(link_path)
+                .map_err(|e| format!("failed replacing symlink {}: {e}", link_path.display()))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path)
+            .map_err(|e| format!("failed linking {}: {e}", link_path.display()))
+    }
+    #[cfg(windows)]
+    {
+        fs::hard_link(target, link_path)
+            .map_err(|e| format!("failed linking {}: {e}", link_path.display()))
+    }
+}
+
+fn is_dir_in_path(dir: &Path) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let target = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    std::env::split_paths(&path_var).any(|entry| {
+        fs::canonicalize(&entry).unwrap_or(entry) == target
+    })
+}
+
+fn handle_install_cli(args: &[String], opts: &CliGlobalOpts) -> i32 {
+    let dir = flag_value(args, "--dir").map(PathBuf::from);
+    match cli_install_link_sync(dir.as_deref()) {
+        Ok(status) => {
+            if opts.json_output || opts.compact {
+                emit_json(&serde_json::to_value(&status).unwrap_or(Value::Null), opts.compact);
+            } else {
+                println!(
+                    "Installed CLI symlinks in {} -> {}\n  dataforge: {}\n  dforge: {}\n  in PATH: {}",
+                    status.install_dir,
+                    status.target_executable,
+                    status.dataforge_installed,
+                    status.dforge_installed,
+                    status.in_path
+                );
+                if !status.in_path {
+                    println!("Add to your shell profile: export PATH=\"{}:$PATH\"", status.install_dir);
+                }
+            }
+            0
+        }
+        Err(msg) => {
+            emit_error(opts.json_output || opts.compact, opts.compact, &msg);
+            1
+        }
+    }
+}
+
+fn handle_completions(args: &[String]) -> i32 {
+    let shell = args.first().map(String::as_str).unwrap_or("zsh");
+    match shell {
+        "zsh" => {
+            print!("{}", zsh_completions());
+            0
+        }
+        "bash" => {
+            print!("{}", bash_completions());
+            0
+        }
+        "fish" => {
+            print!("{}", fish_completions());
+            0
+        }
+        _ => {
+            eprintln!("usage: dataforge completions <zsh|bash|fish>");
+            2
+        }
+    }
+}
+
+pub fn zsh_completions() -> &'static str {
+    r#"#compdef dataforge dforge dataforge-cli
+_dataforge() {
+  local -a cmds
+  cmds=(
+    'status:Show running DataForge Desktop live status & workspace'
+    'st:Alias for status'
+    'ws:Manage workspace (open, init, check)'
+    'go:Focus a view in the running Desktop App'
+    'ui:Inspect or control Desktop UI (state, go, split, follow, toast)'
+    'gpu:Toggle GPU power live (on, off, toggle)'
+    'src:Ingest local source files or URLs'
+    'job:Inspect, control, and wait on background pipeline jobs'
+    'ds:List, search, inspect, rename, and page datasets'
+    'rev:List, inspect, accept, reject, and edit review items'
+    'find:Search records in a verified dataset'
+    'exp:Prepare and export verified datasets'
+    'studio:Control Model Studio workflows & runs'
+    'eval:Run and inspect Eval Lab comparisons, exports, weights, and vectors'
+    'diag:Run workspace status, doctor, verify, and safe fixes'
+    'plugin:Inspect, install, trust, configure, and remove plugins'
+    'rpc:Call any raw DataForge sidecar RPC method'
+    'batch:Run multiple ops/RPCs in a single round-trip'
+    'watch:Stream real-time agent sync events as NDJSON'
+    'schema:Print machine-readable commands and RPC schema JSON'
+    'agent-brief:Print compact AI agent quick-reference'
+    'install-cli:Install dataforge and dforge symlinks into ~/.local/bin'
+    'completions:Print shell completion script (zsh|bash|fish)'
+  )
+  _arguments -C \
+    '--json[Structured JSON output]' \
+    '-j[Structured JSON output]' \
+    '--compact[Compact single-line JSON]' \
+    '-c[Compact single-line JSON]' \
+    '--no-follow[Do not switch Desktop UI route]' \
+    '--headless[Bypass Desktop IPC and use sidecar directly]' \
+    '--launch[Launch DataForge.app if not running]' \
+    '--fields[Project comma-separated field paths]:fields:' \
+    '--limit[Cap list/array lengths]:limit:' \
+    '--max-bytes[Bound serialized JSON byte length]:bytes:' \
+    '--summary[Collapse arrays into counts and 3-item previews]' \
+    '--dry-run[Validate params and preview RPC without mutating]' \
+    '--yes[Confirm destructive operations]' \
+    '-y[Confirm destructive operations]' \
+    '--wait[Poll async job/run/install to terminal state]' \
+    '--interval-ms[Polling interval in milliseconds]:ms:' \
+    '--timeout[Wait or execution timeout in seconds]:sec:' \
+    '--ws[Workspace path]:directory:_files -/' \
+    '--actor[Actor label recorded in live timeline]:name:' \
+    '1: :->cmds' \
+    '*::arg:->args'
+  case "$state" in
+    cmds)
+      _describe 'command' cmds
+      ;;
+    args)
+      case "$line[1]" in
+        go)
+          _values 'route' home sources jobs datasets review search export studio eval diagnostics settings
+          ;;
+        gpu)
+          _values 'power' on off toggle
+          ;;
+        job|jobs)
+          _values 'subcommand' ls submit status cancel resume retry wait
+          ;;
+        studio|s)
+          _values 'subcommand' overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel
+          ;;
+        eval)
+          _values 'subcommand' runs wait steer adapter export weights vector
+          ;;
+        diag|doctor)
+          _values 'subcommand' status doctor verify fix
+          ;;
+        plugin|plugins)
+          _values 'subcommand' ls dev invoke repo-inspect repo-install cap-install install-status install-wait cap-path trust enable disable rm
+          ;;
+        completions)
+          _values 'shell' zsh bash fish
+          ;;
+      esac
+      ;;
+  esac
+}
+compdef _dataforge dataforge dforge dataforge-cli
+"#
+}
+
+pub fn bash_completions() -> &'static str {
+    r#"_dataforge_complete() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local prev="${COMP_WORDS[COMP_CWORD-1]}"
+  if [[ $COMP_CWORD -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "status st ws go ui gpu src job ds rev find exp studio eval diag plugin rpc batch watch schema agent-brief install-cli completions --json --compact --fields --limit --max-bytes --summary --dry-run --yes --wait --interval-ms --timeout --ws --actor --no-follow --headless --launch" -- "$cur") )
+    return 0
+  fi
+  case "$prev" in
+    go|split)
+      COMPREPLY=( $(compgen -W "home sources jobs datasets review search export studio eval diagnostics settings" -- "$cur") )
+      ;;
+    gpu)
+      COMPREPLY=( $(compgen -W "on off toggle" -- "$cur") )
+      ;;
+    job|jobs)
+      COMPREPLY=( $(compgen -W "ls submit status cancel resume retry wait" -- "$cur") )
+      ;;
+    studio|s)
+      COMPREPLY=( $(compgen -W "overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel" -- "$cur") )
+      ;;
+    eval)
+      COMPREPLY=( $(compgen -W "runs wait steer adapter export weights vector" -- "$cur") )
+      ;;
+    diag|doctor)
+      COMPREPLY=( $(compgen -W "status doctor verify fix" -- "$cur") )
+      ;;
+    plugin|plugins)
+      COMPREPLY=( $(compgen -W "ls dev invoke repo-inspect repo-install cap-install install-status install-wait cap-path trust enable disable rm" -- "$cur") )
+      ;;
+    completions)
+      COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
+      ;;
+  esac
+}
+complete -F _dataforge_complete dataforge dforge dataforge-cli
+"#
+}
+
+pub fn fish_completions() -> &'static str {
+    r#"set -l df_cmds status st ws go ui gpu src job ds rev find exp studio eval diag plugin rpc batch watch schema agent-brief install-cli completions
+for bin in dataforge dforge dataforge-cli
+  complete -c $bin -f -n "not __fish_seen_subcommand_from $df_cmds" -a "$df_cmds"
+  complete -c $bin -f -n "__fish_seen_subcommand_from go" -a "home sources jobs datasets review search export studio eval diagnostics settings"
+  complete -c $bin -f -n "__fish_seen_subcommand_from gpu" -a "on off toggle"
+  complete -c $bin -f -n "__fish_seen_subcommand_from job jobs" -a "ls submit status cancel resume retry wait"
+  complete -c $bin -f -n "__fish_seen_subcommand_from studio s" -a "overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel"
+  complete -c $bin -f -n "__fish_seen_subcommand_from eval" -a "runs wait steer adapter export weights vector"
+  complete -c $bin -f -n "__fish_seen_subcommand_from diag doctor" -a "status doctor verify fix"
+  complete -c $bin -f -n "__fish_seen_subcommand_from plugin plugins" -a "ls dev invoke repo-inspect repo-install cap-install install-status install-wait cap-path trust enable disable rm"
+  complete -c $bin -f -n "__fish_seen_subcommand_from completions" -a "zsh bash fish"
+end
+"#
+}
+
+fn parse_json_arg(raw: Option<&str>) -> Result<Value, String> {
+    let Some(s) = raw else {
+        return Ok(Value::Object(Map::new()));
+    };
+    let text = if s == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed reading stdin JSON: {e}"))?;
+        buf
+    } else {
+        s.to_owned()
+    };
+    let val: Value = serde_json::from_str(text.trim())
+        .map_err(|e| format!("invalid JSON payload: {e}"))?;
+    if !val.is_object() {
+        return Err("JSON payload must be an object".to_owned());
+    }
+    Ok(val)
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_owned());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn resolve_abs_path_str(raw: &str) -> String {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return p.display().to_string();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(p).display().to_string())
+        .unwrap_or_else(|_| raw.to_owned())
+}
+
+fn summarize_preview_item(item: &Value) -> Value {
+    match item {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for key in [
+                "id",
+                "manifest_artifact_id",
+                "review_id",
+                "job_id",
+                "run_id",
+                "vector_id",
+                "pair_id",
+                "plugin_id",
+                "method",
+                "display_name",
+                "name",
+                "trait",
+                "state",
+                "title",
+            ] {
+                if let Some(v) = map.get(key) {
+                    if !v.is_null() && v != "" {
+                        out.insert(key.to_owned(), v.clone());
+                    }
+                }
+            }
+            if out.is_empty() {
+                for (k, v) in map.iter().take(3) {
+                    if !v.is_object() && !v.is_array() {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        _ => item.clone(),
+    }
+}
+
+fn summarize_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                match v {
+                    Value::Array(arr) => {
+                        out.insert(format!("{k}Count"), Value::Number((arr.len() as u64).into()));
+                        let preview: Vec<Value> = arr.iter().take(3).map(summarize_preview_item).collect();
+                        out.insert(format!("{k}Preview"), Value::Array(preview));
+                    }
+                    Value::Object(sub) => {
+                        let mut sub_out = Map::new();
+                        for (sk, sv) in sub {
+                            match sv {
+                                Value::Array(arr) => {
+                                    sub_out.insert(
+                                        format!("{sk}Count"),
+                                        Value::Number((arr.len() as u64).into()),
+                                    );
+                                }
+                                Value::Object(_) => {
+                                    sub_out.insert(sk.clone(), Value::String("{...}".to_owned()));
+                                }
+                                _ => {
+                                    sub_out.insert(sk.clone(), sv.clone());
+                                }
+                            }
+                        }
+                        out.insert(k.clone(), Value::Object(sub_out));
+                    }
+                    _ => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            let preview: Vec<Value> = arr.iter().take(3).map(summarize_preview_item).collect();
+            serde_json::json!({
+                "count": arr.len(),
+                "preview": preview,
+            })
+        }
+        _ => val.clone(),
+    }
+}
+
+fn apply_limit_to_value(val: &Value, lim: usize) -> Value {
+    match val {
+        Value::Array(arr) => Value::Array(arr.iter().take(lim).cloned().collect()),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len() + 1);
+            let mut truncated = Map::new();
+            for (k, v) in map {
+                if let Value::Array(arr) = v {
+                    if arr.len() > lim {
+                        truncated.insert(
+                            k.clone(),
+                            serde_json::json!({ "shown": lim, "total": arr.len() }),
+                        );
+                        out.insert(k.clone(), Value::Array(arr.iter().take(lim).cloned().collect()));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), v.clone());
+            }
+            if !truncated.is_empty() {
+                out.insert("_truncated".to_owned(), Value::Object(truncated));
+            }
+            Value::Object(out)
+        }
+        _ => val.clone(),
+    }
+}
+
+fn merge_projected_value(target: &mut Value, addition: Value) {
+    match (target, addition) {
+        (Value::Object(dst), Value::Object(src)) => {
+            for (k, v) in src {
+                if let Some(existing) = dst.get_mut(&k) {
+                    merge_projected_value(existing, v);
+                } else {
+                    dst.insert(k, v);
+                }
+            }
+        }
+        (Value::Array(dst), Value::Array(src)) => {
+            for (i, item) in src.into_iter().enumerate() {
+                if let Some(existing) = dst.get_mut(i) {
+                    merge_projected_value(existing, item);
+                } else {
+                    dst.push(item);
+                }
+            }
+        }
+        (dst, src) => *dst = src,
+    }
+}
+
+fn project_path(val: &Value, segs: &[&str]) -> Option<Value> {
+    if segs.is_empty() {
+        return Some(val.clone());
+    }
+    match val {
+        Value::Array(arr) => {
+            let projected: Vec<Value> = arr
+                .iter()
+                .map(|item| project_path(item, segs).unwrap_or(Value::Null))
+                .collect();
+            Some(Value::Array(projected))
+        }
+        Value::Object(map) => {
+            let key = segs[0];
+            let child = map.get(key)?;
+            let projected_child = project_path(child, &segs[1..])?;
+            let mut out = Map::new();
+            out.insert(key.to_owned(), projected_child);
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+fn apply_fields_projection(val: &Value, fields: &[String]) -> Value {
+    let mut acc = match val {
+        Value::Array(_) => Value::Array(Vec::new()),
+        Value::Object(_) => Value::Object(Map::new()),
+        _ => return val.clone(),
+    };
+    for spec in fields {
+        let segs: Vec<&str> = spec.split('.').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if let Some(fragment) = project_path(val, &segs) {
+            merge_projected_value(&mut acc, fragment);
+        }
+    }
+    acc
+}
+
+fn utf8_prefix_str(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn bound_value_to_max_bytes(val: Value, max_b: usize) -> Value {
+    let rendered = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
+    let orig_len = rendered.len();
+    if orig_len <= max_b {
+        return val;
+    }
+
+    let make_envelope = |prefix_cap: usize| -> Value {
+        let preview = utf8_prefix_str(&rendered, prefix_cap);
+        serde_json::json!({
+            "_truncated": true,
+            "_originalBytes": orig_len,
+            "_maxBytes": max_b,
+            "_hint": "Narrow output with --fields, --limit, or --summary.",
+            "preview": preview,
+        })
+    };
+
+    let empty_env = make_envelope(0);
+    if serde_json::to_string(&empty_env).map(|s| s.len()).unwrap_or(usize::MAX) > max_b {
+        return serde_json::json!({
+            "_truncated": true,
+            "_originalBytes": orig_len,
+            "_maxBytes": max_b,
+        });
+    }
+
+    let mut lo = 0_usize;
+    let mut hi = orig_len.min(max_b);
+    let mut best = empty_env;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = make_envelope(mid);
+        let size = serde_json::to_string(&candidate).map(|s| s.len()).unwrap_or(usize::MAX);
+        if size <= max_b {
+            best = candidate;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn apply_output_filters(val: &Value, opts: &CliGlobalOpts) -> Value {
+    let mut cur = if opts.summary {
+        summarize_value(val)
+    } else {
+        val.clone()
+    };
+
+    if let Some(lim) = opts.limit {
+        cur = apply_limit_to_value(&cur, lim);
+    }
+
+    if !opts.fields.is_empty() {
+        cur = apply_fields_projection(&cur, &opts.fields);
+    }
+
+    if let Some(max_b) = opts.max_bytes {
+        cur = bound_value_to_max_bytes(cur, max_b);
+    }
+
+    cur
+}
+
+fn emit_value(opts: &CliGlobalOpts, val: &Value) {
+    let filtered = apply_output_filters(val, opts);
+    if opts.compact {
+        emit_json(&filtered, true);
+    } else if let Some(max_b) = opts.max_bytes {
+        let pretty = serde_json::to_string_pretty(&filtered).unwrap_or_else(|_| "null".to_owned());
+        if pretty.len() <= max_b {
+            println!("{pretty}");
+        } else {
+            emit_json(&filtered, true);
+        }
+    } else if opts.json_output {
+        emit_json(&filtered, false);
+    } else {
+        // Clean human-readable formatting with compact JSON fallback
+        emit_json(&filtered, false);
+    }
+}
+
+fn emit_json(val: &Value, compact: bool) {
+    let text = if compact {
+        serde_json::to_string(val)
+    } else {
+        serde_json::to_string_pretty(val)
+    }
+    .unwrap_or_else(|_| "null".to_owned());
+    println!("{text}");
+}
+
+fn emit_error_detail(json_mode: bool, compact: bool, detail: &ErrorDetail) {
+    if json_mode {
+        emit_json(
+            &serde_json::json!({
+                "ok": false,
+                "error": detail.message,
+                "errorDetail": detail,
+            }),
+            compact,
+        );
+    } else {
+        eprintln!("error [{}]: {}", detail.code, detail.message);
+        if let Some(ref hint) = detail.hint {
+            eprintln!("hint: {hint}");
+        }
+    }
+}
+
+fn emit_error(json_mode: bool, compact: bool, message: &str) {
+    let detail = classify_error(message);
+    emit_error_detail(json_mode, compact, &detail);
+}
+
+pub fn agent_brief_text() -> &'static str {
+    "DataForge Pure-CLI Agent v2 (dataforge.live.v1)
+- Prefer: `dforge -c <cmd>` for single-line compact JSON across 67 RPC methods (`studio`, `eval`, `plugin`, `diag`, `job`, `ds`, `rev`).
+- Inspect 1 method schema before guessing payload: `dforge -c schema <method|ns>` (use `schema` for index).
+- Shrink LLM context: `--fields a,b.c`, `--limit N`, `--max-bytes N`, `--summary`.
+- Async wait: `job wait <id>`, `studio wait <run_id>`, `plugin install-wait <id>`, or `--wait [--interval-ms N] [--timeout S]`.
+- Safety guardrails: preview mutations with `--dry-run`; destructive/owner-confirmed ops (`plugin.remove`, `plugin.developer_mode.set`, `plugin.repository.install`, `plugin.capability.install`, `plugin.trust_revision`, `studio.weights.stream_bake`, `studio.colab.disconnect`, `studio.pairs.delete`, `diagnostics.fix_safe`) require `--yes` (`-y`).
+- Pipeline chaining: `dforge -c batch --stop-on-error` supports `$steps[i].result.<path>` (or `$steps[i].<field>`).
+- Exit codes: 0=ok, 1=backend, 2=validation/usage, 3=workspace/missing, 4=auth/ipc-offline, 5=timeout/cancel, 10=confirm-required."
+}
+
+pub fn help_text() -> String {
+    format!(
+        "DataForge Fast Synchronized CLI ({LIVE_PROTOCOL})
+
+USAGE:
+  dataforge [GLOBAL FLAGS] <COMMAND> ...
+  dforge    [GLOBAL FLAGS] <COMMAND> ...   (collision-free short binary)
+
+GLOBAL FLAGS:
+  -j, --json            Emit JSON output
+  -c, --compact         Emit single-line compact JSON (optimal for AI agents)
+  -w, --ws <DIR>        Workspace override path
+      --no-follow       Keep Desktop UI on current route during RPC
+      --actor <NAME>    Tag live timeline events (default: $DATAFORGE_ACTOR or agent)
+      --launch          Launch DataForge.app if not already running
+      --headless        Bypass Desktop Live IPC and run bundled sidecar directly
+      --fields <A,B>    Project comma-separated dot paths in JSON output
+      --limit <N>       Cap list/array lengths in queries & output (N >= 1)
+      --max-bytes <N>   Bound serialized JSON output size (N >= 64)
+      --summary         Collapse arrays into counts and 3-item previews
+      --dry-run         Validate params and preview RPC without mutating state
+  -y, --yes             Confirm destructive operations explicitly
+      --wait            Poll async job/run/install until terminal state (NDJSON ticks on stderr)
+      --interval-ms <N> Wait polling interval in milliseconds (default: 1500, >= 10)
+      --timeout <S>     Wait timeout seconds (or `studio cell` timeout_s)
+
+LIVE SYNC & UI CONTROL:
+  status | st           Show active workspace, route, split view, backend, and recent events
+  ws open|init|check    Switch, create, or verify workspace across CLI & Desktop App
+  go <ROUTE> [--query k=v] [--split <ROUTE|off>]
+  ui state | split <ROUTE|off> | follow <on|off> | toast <TITLE>
+  gpu <on|off|toggle> [--target <KEY>]
+  watch | w             Stream real-time Desktop + Agent events as NDJSON
+  schema [M|NS] [--full] Print schema index or detailed params/example for 67 RPC methods
+  agent-brief           Print compact AI agent quick-reference (~350 tokens)
+
+DATA, STUDIO, EVAL & PLUGIN SHORTCUTS:
+  src ingest <FILE> | url-inspect <URL> | url-ingest <URL> | profiles [EXT]
+  job ls | submit <MAT_ID> <PROFILE> | status|cancel|resume|retry|wait <JOB_ID>
+  ds ls | search <Q> | get <ID> | rename <ID> <NAME> | page <ID> [--split train]
+  rev ls [--state OPEN] | get <ID> | accept <ID> <VER> | reject <ID> <VER> | edit <ID> <VER> <TEXT>
+  find <MANIFEST_ID> <HASH> <QUERY>
+  exp prepare <ID> <HASH> | run <ID> <HASH> <DEST_DIR>
+  studio|s overview|local|colab|colab-config|colab-login|specs|cell|disconnect|nb|pairs|pairs-add|pairs-del|pairs-from-ds|pairs-import|ft|extract|steer|compare-adapter|export|weights|weights-edit|bake|vector|vector-edit|runs|wait|cancel
+  eval runs|wait|steer|adapter|export|weights|vector
+  diag status | doctor | verify <run|artifact> <ID> | fix --confirm PHRASE --expected N
+  plugin ls|dev|invoke|repo-inspect|repo-install|cap-install|install-status|install-wait|cap-path|trust|enable|disable|rm
+  rpc <METHOD> [JSON|-] Execute any of 67 sidecar methods directly
+  batch | b [--file F]  Execute multiple ops/RPCs in 1 round-trip (JSON array or NDJSON)
+  install-cli           Create dataforge & dforge symlinks in ~/.local/bin
+  completions <SHELL>   Print zsh | bash | fish completions"
+    )
+}
+
+fn print_help() {
+    println!("{}", help_text());
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliCommandRunResult {
+    pub ok: bool,
+    pub command: String,
+    pub exit_code: i32,
+    pub mode: String,
+    pub method: String,
+    pub duration_ms: u64,
+    pub output: String,
+    pub data: Value,
+}
+
+pub fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in input.chars() {
+        if escaped {
+            match ch {
+                'n' if in_double => current.push('\n'),
+                't' if in_double => current.push('\t'),
+                _ => current.push(ch),
+            }
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                has_token = true;
+            }
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    words.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+
+    if escaped || in_single || in_double {
+        return Err("unterminated quote or escape sequence in command".to_owned());
+    }
+    if has_token {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+fn format_embedded_json(val: &Value, compact: bool) -> String {
+    if compact {
+        serde_json::to_string(val)
+    } else {
+        serde_json::to_string_pretty(val)
+    }
+    .unwrap_or_else(|_| "null".to_owned())
+}
+
+fn extract_reply_exit_code(reply: &Value) -> i32 {
+    reply
+        .get("errorDetail")
+        .and_then(|d| d.get("exitCode"))
+        .and_then(Value::as_i64)
+        .map(|c| c as i32)
+        .unwrap_or(1)
+}
+
+fn execute_wait_embedded(
+    kind: WaitKind,
+    id: &str,
+    opts: &CliGlobalOpts,
+    actor: &str,
+    live: &LiveState,
+    target: &RpcTarget<'_>,
+    start: Instant,
+    trimmed_cmd: &str,
+) -> CliCommandRunResult {
+    let timeout_secs = opts.timeout_s.unwrap_or(120);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+
+    loop {
+        let (poll_method, poll_payload) = wait_poll_request(kind, id, opts.workspace.as_deref());
+        let wrapped = serde_json::json!({
+            "method": poll_method,
+            "payload": poll_payload,
+            "follow": false,
+            "actor": actor,
+        });
+        let reply = dispatch_live_op_inprocess("live.rpc", &wrapped, live, target);
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            let code = extract_reply_exit_code(&reply);
+            let output = reply
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format_embedded_json(&reply, true));
+            return CliCommandRunResult {
+                ok: false,
+                command: trimmed_cmd.to_owned(),
+                exit_code: code,
+                mode: "single".to_owned(),
+                method: poll_method.to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                output,
+                data: reply,
+            };
+        }
+        let resp_val = reply.get("result").cloned().unwrap_or(Value::Null);
+        match evaluate_wait_poll(kind, id, &resp_val) {
+            Ok((WaitOutcome::Done { exit_code, .. }, item_val)) => {
+                let filtered = apply_output_filters(&item_val, opts);
+                let output = format_embedded_json(&filtered, opts.compact);
+                return CliCommandRunResult {
+                    ok: exit_code == 0,
+                    command: trimmed_cmd.to_owned(),
+                    exit_code,
+                    mode: "single".to_owned(),
+                    method: poll_method.to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output,
+                    data: filtered,
+                };
+            }
+            Ok((WaitOutcome::Pending(status), _)) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let detail = ErrorDetail {
+                        code: "DF_WAIT_TIMEOUT".to_owned(),
+                        category: "timeout".to_owned(),
+                        message: format!(
+                            "DF_WAIT_TIMEOUT: timed out after {}s waiting for {} '{}' (last status: {})",
+                            timeout_secs,
+                            kind.as_str(),
+                            id,
+                            status
+                        ),
+                        hint: Some("Increase --timeout or inspect current status before retrying.".to_owned()),
+                        retryable: true,
+                        exit_code: 5,
+                    };
+                    let err_json = serde_json::json!({
+                        "ok": false,
+                        "error": detail.message,
+                        "errorDetail": detail,
+                    });
+                    return CliCommandRunResult {
+                        ok: false,
+                        command: trimmed_cmd.to_owned(),
+                        exit_code: 5,
+                        mode: "single".to_owned(),
+                        method: poll_method.to_owned(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        output: err_json
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("wait timed out")
+                            .to_owned(),
+                        data: err_json,
+                    };
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(Duration::from_millis(opts.interval_ms).min(remaining));
+            }
+            Err(detail) => {
+                let exit_code = detail.exit_code;
+                let msg = detail.message.clone();
+                let err_json = serde_json::json!({
+                    "ok": false,
+                    "error": detail.message,
+                    "errorDetail": detail,
+                });
+                return CliCommandRunResult {
+                    ok: false,
+                    command: trimmed_cmd.to_owned(),
+                    exit_code,
+                    mode: "single".to_owned(),
+                    method: poll_method.to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: msg,
+                    data: err_json,
+                };
+            }
+        }
+    }
+}
+
+fn maybe_complete_embedded_rpc_wait(
+    method: &str,
+    rpc_payload: &Value,
+    reply: &Value,
+    opts: &CliGlobalOpts,
+    actor: &str,
+    live: &LiveState,
+    target: &RpcTarget<'_>,
+    start: Instant,
+    trimmed_cmd: &str,
+) -> Option<CliCommandRunResult> {
+    if !opts.wait || opts.dry_run || reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let result = reply.get("result").unwrap_or(&Value::Null);
+    let (kind, id) = extract_wait_target(method, result)?;
+    if kind == WaitKind::StudioRun {
+        if let Some(status) = result
+            .get("run")
+            .and_then(|r| r.get("status"))
+            .or_else(|| result.get("status"))
+            .and_then(Value::as_str)
+        {
+            if let WaitOutcome::Done { exit_code, .. } = classify_studio_run_status(status) {
+                let filtered = apply_output_filters(result, opts);
+                return Some(CliCommandRunResult {
+                    ok: exit_code == 0,
+                    command: trimmed_cmd.to_owned(),
+                    exit_code,
+                    mode: "single".to_owned(),
+                    method: method.to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: format_embedded_json(&filtered, opts.compact),
+                    data: filtered,
+                });
+            }
+        }
+    }
+    let mut wait_opts = opts.clone();
+    if wait_opts.workspace.is_none() {
+        wait_opts.workspace = rpc_payload
+            .get("workspace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+    }
+    Some(execute_wait_embedded(
+        kind,
+        &id,
+        &wait_opts,
+        actor,
+        live,
+        target,
+        start,
+        trimmed_cmd,
+    ))
+}
+
+fn run_embedded_single(
+    raw_cmd: &str,
+    default_actor: &str,
+    default_follow: bool,
+    live: &LiveState,
+    target: &RpcTarget<'_>,
+) -> CliCommandRunResult {
+    let start = Instant::now();
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return CliCommandRunResult {
+            ok: false,
+            command: String::new(),
+            exit_code: 2,
+            mode: "single".to_owned(),
+            method: String::new(),
+            duration_ms: 0,
+            output: "Enter a DataForge CLI command (type `help` for commands).".to_owned(),
+            data: Value::Null,
+        };
+    }
+
+    let tokens = match split_shell_words(trimmed) {
+        Ok(v) => v,
+        Err(err) => {
+            return CliCommandRunResult {
+                ok: false,
+                command: trimmed.to_owned(),
+                exit_code: 2,
+                mode: "single".to_owned(),
+                method: "parse".to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                output: err,
+                data: Value::Null,
+            };
+        }
+    };
+
+    let sliced: &[String] = if matches!(
+        tokens.first().map(String::as_str),
+        Some("dforge" | "dataforge" | "df")
+    ) {
+        &tokens[1..]
+    } else {
+        &tokens
+    };
+
+    let (opts, rest) = match parse_global_opts(sliced) {
+        Ok(v) => v,
+        Err(err) => {
+            let detail = classify_error(&err);
+            return CliCommandRunResult {
+                ok: false,
+                command: trimmed.to_owned(),
+                exit_code: detail.exit_code,
+                mode: "single".to_owned(),
+                method: "parse".to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                output: err,
+                data: Value::Null,
+            };
+        }
+    };
+
+    if rest.is_empty() {
+        return CliCommandRunResult {
+            ok: true,
+            command: trimmed.to_owned(),
+            exit_code: 0,
+            mode: "single".to_owned(),
+            method: "help".to_owned(),
+            duration_ms: start.elapsed().as_millis() as u64,
+            output: help_text(),
+            data: Value::Null,
+        };
+    }
+
+    let cmd = rest[0].as_str();
+    let args = &rest[1..];
+    let actor = if sliced.iter().any(|t| t == "--actor") {
+        opts.actor.clone()
+    } else {
+        default_actor.to_owned()
+    };
+    let effective_follow = default_follow && !opts.no_follow;
+
+    let (method_label, reply) = match cmd {
+        "help" | "-h" | "--help" => {
+            return CliCommandRunResult {
+                ok: true,
+                command: trimmed.to_owned(),
+                exit_code: 0,
+                mode: "single".to_owned(),
+                method: "help".to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                output: help_text(),
+                data: Value::Null,
+            };
+        }
+        "version" | "-V" | "--version" => {
+            let ver = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": LIVE_PROTOCOL,
+                "capabilities": LIVE_CAPABILITIES,
+            });
+            let filtered = apply_output_filters(&ver, &opts);
+            return CliCommandRunResult {
+                ok: true,
+                command: trimmed.to_owned(),
+                exit_code: 0,
+                mode: "single".to_owned(),
+                method: "version".to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                output: if opts.json_output || opts.compact {
+                    format_embedded_json(&filtered, opts.compact)
+                } else {
+                    format!("dataforge {} ({})", env!("CARGO_PKG_VERSION"), LIVE_PROTOCOL)
+                },
+                data: filtered,
+            };
+        }
+        "agent-brief" => {
+            if opts.json_output || opts.compact {
+                let val = serde_json::json!({
+                    "ok": true,
+                    "protocol": LIVE_PROTOCOL,
+                    "capabilities": LIVE_CAPABILITIES,
+                    "brief": agent_brief_text(),
+                    "exitCodes": {
+                        "0": "ok",
+                        "1": "backend_error",
+                        "2": "validation_or_usage",
+                        "3": "workspace_or_state",
+                        "4": "auth_or_ipc_offline",
+                        "5": "timeout_or_cancelled",
+                        "10": "confirmation_required",
+                    },
+                });
+                let filtered = apply_output_filters(&val, &opts);
+                return CliCommandRunResult {
+                    ok: true,
+                    command: trimmed.to_owned(),
+                    exit_code: 0,
+                    mode: "single".to_owned(),
+                    method: "agent-brief".to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: format_embedded_json(&filtered, opts.compact),
+                    data: filtered,
+                };
+            }
+            return CliCommandRunResult {
+                ok: true,
+                command: trimmed.to_owned(),
+                exit_code: 0,
+                mode: "single".to_owned(),
+                method: "agent-brief".to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                output: agent_brief_text().to_owned(),
+                data: Value::Null,
+            };
+        }
+        "schema" => {
+            let full = args.iter().any(|a| a == "--full");
+            let filter = args.iter().find(|a| !a.starts_with('-')).cloned();
+            let mut p = Map::new();
+            if let Some(f) = filter {
+                p.insert("filter".to_owned(), Value::String(f));
+            }
+            if full {
+                p.insert("includeParams".to_owned(), Value::Bool(true));
+            }
+            (
+                "live.schema".to_owned(),
+                dispatch_live_op_inprocess("live.schema", &Value::Object(p), live, target),
+            )
+        }
+        "completions" => {
+            let shell = args.first().map(String::as_str).unwrap_or("zsh");
+            let script = match shell {
+                "zsh" => zsh_completions(),
+                "bash" => bash_completions(),
+                "fish" => fish_completions(),
+                other => {
+                    return CliCommandRunResult {
+                        ok: false,
+                        command: trimmed.to_owned(),
+                        exit_code: 2,
+                        mode: "single".to_owned(),
+                        method: "completions".to_owned(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        output: format!("unknown shell '{other}' (expected zsh, bash, or fish)"),
+                        data: Value::Null,
+                    };
+                }
+            };
+            return CliCommandRunResult {
+                ok: true,
+                command: trimmed.to_owned(),
+                exit_code: 0,
+                mode: "single".to_owned(),
+                method: "completions".to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                output: script.to_owned(),
+                data: Value::Null,
+            };
+        }
+        "watch" | "w" | "install-cli" => {
+            return CliCommandRunResult {
+                ok: false,
+                command: trimmed.to_owned(),
+                exit_code: 2,
+                mode: "single".to_owned(),
+                method: cmd.to_owned(),
+                duration_ms: start.elapsed().as_millis() as u64,
+                output: format!(
+                    "`{cmd}` is not supported in Single terminal line mode (use Settings or an external shell)."
+                ),
+                data: Value::Null,
+            };
+        }
+        "batch" | "b" => {
+            if args.iter().any(|a| a == "--file" || a == "-") {
+                return CliCommandRunResult {
+                    ok: false,
+                    command: trimmed.to_owned(),
+                    exit_code: 2,
+                    mode: "single".to_owned(),
+                    method: "live.batch".to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: "`--file` and stdin (`-`) are not available in Single terminal line mode; pass inline JSON ops or switch to Batch mode.".to_owned(),
+                    data: Value::Null,
+                };
+            }
+            let stop_on_error = args.iter().any(|a| a == "--stop-on-error");
+            let Some(raw_batch) = args.iter().find(|a| *a != "--stop-on-error" && !a.starts_with('-')) else {
+                return CliCommandRunResult {
+                    ok: false,
+                    command: trimmed.to_owned(),
+                    exit_code: 2,
+                    mode: "single".to_owned(),
+                    method: "live.batch".to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: "usage: batch [--stop-on-error] '<JSON_ARRAY_OR_NDJSON>'".to_owned(),
+                    data: Value::Null,
+                };
+            };
+            let ops = match parse_batch_ops(raw_batch) {
+                Ok(v) => v,
+                Err(err) => {
+                    return CliCommandRunResult {
+                        ok: false,
+                        command: trimmed.to_owned(),
+                        exit_code: 2,
+                        mode: "single".to_owned(),
+                        method: "live.batch".to_owned(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        output: err,
+                        data: Value::Null,
+                    };
+                }
+            };
+            let mut batch_payload = serde_json::json!({
+                "ops": ops,
+                "stopOnError": stop_on_error,
+                "dryRun": opts.dry_run,
+                "confirm": opts.yes,
+                "enforceConfirm": true,
+                "actor": actor,
+            });
+            if let Some(ws) = opts.workspace.as_deref() {
+                batch_payload["workspace"] = Value::String(ws.to_owned());
+            }
+            (
+                "live.batch".to_owned(),
+                dispatch_live_op_inprocess("live.batch", &batch_payload, live, target),
+            )
+        }
+        "rpc" => {
+            let Some(method) = args.first().map(String::as_str) else {
+                return CliCommandRunResult {
+                    ok: false,
+                    command: trimmed.to_owned(),
+                    exit_code: 2,
+                    mode: "single".to_owned(),
+                    method: "rpc".to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: "usage: rpc <METHOD> [JSON_OBJECT]".to_owned(),
+                    data: Value::Null,
+                };
+            };
+            if args.get(1).map(String::as_str) == Some("-") {
+                return CliCommandRunResult {
+                    ok: false,
+                    command: trimmed.to_owned(),
+                    exit_code: 2,
+                    mode: "single".to_owned(),
+                    method: method.to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: "stdin ('-') is not available in the embedded terminal; pass inline JSON instead.".to_owned(),
+                    data: Value::Null,
+                };
+            }
+            let mut rpc_payload = match parse_json_arg(args.get(1).map(String::as_str)) {
+                Ok(v) => v,
+                Err(err) => {
+                    return CliCommandRunResult {
+                        ok: false,
+                        command: trimmed.to_owned(),
+                        exit_code: 2,
+                        mode: "single".to_owned(),
+                        method: method.to_owned(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        output: err,
+                        data: Value::Null,
+                    };
+                }
+            };
+            maybe_inject_workspace(method, &mut rpc_payload, opts.workspace.as_deref());
+            let wrapped = serde_json::json!({
+                "method": method,
+                "payload": rpc_payload,
+                "follow": effective_follow,
+                "dryRun": opts.dry_run,
+                "confirm": opts.yes,
+                "enforceConfirm": true,
+                "actor": actor,
+            });
+            let reply = dispatch_live_op_inprocess("live.rpc", &wrapped, live, target);
+            if let Some(done) = maybe_complete_embedded_rpc_wait(
+                method,
+                &rpc_payload,
+                &reply,
+                &opts,
+                &actor,
+                live,
+                target,
+                start,
+                trimmed,
+            ) {
+                return done;
+            }
+            (method.to_owned(), reply)
+        }
+        _ => match build_command_dispatch(cmd, args, &opts) {
+            Ok(DispatchPlan::LiveOp { op, mut payload }) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("actor".to_owned(), Value::String(actor.clone()));
+                    if op == "live.ui.navigate" {
+                        obj.insert("follow".to_owned(), Value::Bool(effective_follow));
+                    }
+                }
+                (op.clone(), dispatch_live_op_inprocess(&op, &payload, live, target))
+            }
+            Ok(DispatchPlan::Rpc { method, payload }) => {
+                let wrapped = serde_json::json!({
+                    "method": method,
+                    "payload": payload,
+                    "follow": effective_follow,
+                    "dryRun": opts.dry_run,
+                    "confirm": opts.yes,
+                    "enforceConfirm": true,
+                    "actor": actor,
+                });
+                let reply = dispatch_live_op_inprocess("live.rpc", &wrapped, live, target);
+                if let Some(done) = maybe_complete_embedded_rpc_wait(
+                    &method,
+                    &payload,
+                    &reply,
+                    &opts,
+                    &actor,
+                    live,
+                    target,
+                    start,
+                    trimmed,
+                ) {
+                    return done;
+                }
+                (method, reply)
+            }
+            Ok(DispatchPlan::Wait { kind, id }) => {
+                return execute_wait_embedded(
+                    kind,
+                    &id,
+                    &opts,
+                    &actor,
+                    live,
+                    target,
+                    start,
+                    trimmed,
+                );
+            }
+            Err(err) => {
+                return CliCommandRunResult {
+                    ok: false,
+                    command: trimmed.to_owned(),
+                    exit_code: 2,
+                    mode: "single".to_owned(),
+                    method: cmd.to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: err,
+                    data: Value::Null,
+                };
+            }
+        },
+    };
+
+    let raw_ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let raw_data = if raw_ok {
+        reply.get("result").cloned().unwrap_or(Value::Null)
+    } else {
+        reply.clone()
+    };
+    let batch_failed = raw_ok
+        && method_label == "live.batch"
+        && raw_data.get("allOk").and_then(Value::as_bool) == Some(false);
+    let ok = raw_ok && !batch_failed;
+    let (data, output, exit_code) = if ok {
+        let filtered = apply_output_filters(&raw_data, &opts);
+        let out = format_embedded_json(&filtered, opts.compact);
+        (filtered, out, 0)
+    } else if batch_failed {
+        let code = first_batch_failure_exit_code(&raw_data);
+        let out = format_embedded_json(&raw_data, opts.compact);
+        (raw_data, out, code)
+    } else {
+        let code = extract_reply_exit_code(&reply);
+        let out = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format_embedded_json(&reply, true));
+        (raw_data, out, code)
+    };
+
+    CliCommandRunResult {
+        ok,
+        command: trimmed.to_owned(),
+        exit_code,
+        mode: "single".to_owned(),
+        method: method_label,
+        duration_ms: start.elapsed().as_millis() as u64,
+        output,
+        data,
+    }
+}
+
+pub(crate) fn run_embedded_cli_command(
+    command_line: &str,
+    mode: &str,
+    actor: &str,
+    follow: bool,
+    live: &LiveState,
+    target: &RpcTarget<'_>,
+) -> CliCommandRunResult {
+    let resolved_mode = if mode.trim().eq_ignore_ascii_case("batch") {
+        "batch"
+    } else {
+        "single"
+    };
+    if resolved_mode == "single" {
+        return run_embedded_single(command_line, actor, follow, live, target);
+    }
+
+    let start = Instant::now();
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return CliCommandRunResult {
+            ok: false,
+            command: String::new(),
+            exit_code: 2,
+            mode: "batch".to_owned(),
+            method: "live.batch".to_owned(),
+            duration_ms: 0,
+            output: "Enter JSON ops (`[{...}]` / NDJSON) or one CLI command per line.".to_owned(),
+            data: Value::Null,
+        };
+    }
+
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        match parse_batch_ops(trimmed) {
+            Ok(ops) => {
+                let batch_payload = serde_json::json!({
+                    "ops": ops,
+                    "enforceConfirm": true,
+                    "actor": actor,
+                });
+                let reply = dispatch_live_op_inprocess("live.batch", &batch_payload, live, target);
+                let rpc_ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let ok = rpc_ok
+                    && reply
+                        .get("result")
+                        .and_then(|r| r.get("allOk"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                let data = reply.get("result").cloned().unwrap_or_else(|| reply.clone());
+                let output = format_embedded_json(&data, false);
+                let exit_code = if ok {
+                    0
+                } else if rpc_ok {
+                    first_batch_failure_exit_code(&data)
+                } else {
+                    extract_reply_exit_code(&reply)
+                };
+                return CliCommandRunResult {
+                    ok,
+                    command: trimmed.to_owned(),
+                    exit_code,
+                    mode: "batch".to_owned(),
+                    method: "live.batch".to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output,
+                    data,
+                };
+            }
+            Err(err) => {
+                return CliCommandRunResult {
+                    ok: false,
+                    command: trimmed.to_owned(),
+                    exit_code: 2,
+                    mode: "batch".to_owned(),
+                    method: "live.batch".to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    output: err,
+                    data: Value::Null,
+                };
+            }
+        }
+    }
+
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty() {
+        return CliCommandRunResult {
+            ok: false,
+            command: trimmed.to_owned(),
+            exit_code: 2,
+            mode: "batch".to_owned(),
+            method: "live.batch".to_owned(),
+            duration_ms: start.elapsed().as_millis() as u64,
+            output: "Batch contained no executable lines.".to_owned(),
+            data: Value::Null,
+        };
+    }
+    if lines.len() > 64 {
+        return CliCommandRunResult {
+            ok: false,
+            command: trimmed.to_owned(),
+            exit_code: 2,
+            mode: "batch".to_owned(),
+            method: "live.batch".to_owned(),
+            duration_ms: start.elapsed().as_millis() as u64,
+            output: "Batch mode supports at most 64 CLI lines per run.".to_owned(),
+            data: Value::Null,
+        };
+    }
+
+    let mut line_results = Vec::with_capacity(lines.len());
+    let mut rendered_chunks = Vec::with_capacity(lines.len());
+    let mut all_ok = true;
+    let mut first_err_code: Option<i32> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let step = run_embedded_single(line, actor, follow, live, target);
+        if !step.ok {
+            all_ok = false;
+            if first_err_code.is_none() {
+                first_err_code = Some(step.exit_code);
+            }
+        }
+        let status_mark = if step.ok { "OK" } else { "ERR" };
+        rendered_chunks.push(format!(
+            "[#{} {status_mark} · {} ({}ms)] $ {}\n{}",
+            idx + 1,
+            step.method,
+            step.duration_ms,
+            step.command,
+            step.output
+        ));
+        line_results.push(serde_json::to_value(step).unwrap_or(Value::Null));
+    }
+
+    CliCommandRunResult {
+        ok: all_ok,
+        command: trimmed.to_owned(),
+        exit_code: first_err_code.unwrap_or(0),
+        mode: "batch".to_owned(),
+        method: "live.batch".to_owned(),
+        duration_ms: start.elapsed().as_millis() as u64,
+        output: rendered_chunks.join("\n\n"),
+        data: serde_json::json!({
+            "allOk": all_ok,
+            "count": line_results.len(),
+            "results": line_results,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_global_flags_before_and_after_subcommand() {
+        let raw: Vec<String> = ["-c", "--no-follow", "rev", "ls", "--state", "OPEN", "--actor", "codex"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (opts, rest) = parse_global_opts(&raw).unwrap();
+        assert!(opts.compact);
+        assert!(opts.json_output);
+        assert!(opts.no_follow);
+        assert_eq!(opts.actor, "codex");
+        assert_eq!(rest, vec!["rev", "ls", "--state", "OPEN"]);
+    }
+
+    #[test]
+    fn parses_v2_global_flags_and_forwards_limit_to_subcommands() {
+        let raw: Vec<String> = [
+            "-c",
+            "--fields",
+            "datasets.id,datasets.name",
+            "--max-bytes=512",
+            "--summary",
+            "--dry-run",
+            "-y",
+            "ds",
+            "ls",
+            "--limit",
+            "5",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (opts, rest) = parse_global_opts(&raw).unwrap();
+        assert_eq!(opts.fields, vec!["datasets.id", "datasets.name"]);
+        assert_eq!(opts.limit, Some(5));
+        assert_eq!(opts.max_bytes, Some(512));
+        assert!(opts.summary);
+        assert!(opts.dry_run);
+        assert!(opts.yes);
+        assert_eq!(rest, vec!["ds", "ls"]);
+
+        match build_command_dispatch(&rest[0], &rest[1..], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "dataset.list");
+                assert_eq!(payload["limit"], "5");
+            }
+            _ => panic!("expected Rpc"),
+        }
+    }
+
+    #[test]
+    fn output_filters_project_fields_limit_arrays_summarize_and_bound_bytes_utf8_safely() {
+        let sample = serde_json::json!({
+            "workspace": "/tmp/ws",
+            "datasets": [
+                { "id": "d1", "name": "Một", "extra": "ignored-1" },
+                { "id": "d2", "name": "Hai", "extra": "ignored-2" },
+                { "id": "d3", "name": "Ba", "extra": "ignored-3" },
+                { "id": "d4", "name": "Bốn", "extra": "ignored-4" }
+            ]
+        });
+
+        let mut f_opts = CliGlobalOpts::default();
+        f_opts.fields = vec!["datasets.id".to_owned(), "datasets.name".to_owned()];
+        let projected = apply_output_filters(&sample, &f_opts);
+        assert!(projected.get("workspace").is_none());
+        assert_eq!(projected["datasets"].as_array().unwrap().len(), 4);
+        assert_eq!(projected["datasets"][0]["id"], "d1");
+        assert_eq!(projected["datasets"][0]["name"], "Một");
+        assert!(projected["datasets"][0].get("extra").is_none());
+
+        let mut l_opts = CliGlobalOpts::default();
+        l_opts.limit = Some(2);
+        let limited = apply_output_filters(&sample, &l_opts);
+        assert_eq!(limited["datasets"].as_array().unwrap().len(), 2);
+        assert_eq!(limited["_truncated"]["datasets"]["shown"], 2);
+        assert_eq!(limited["_truncated"]["datasets"]["total"], 4);
+
+        let mut s_opts = CliGlobalOpts::default();
+        s_opts.summary = true;
+        let summarized = apply_output_filters(&sample, &s_opts);
+        assert_eq!(summarized["datasetsCount"], 4);
+        assert_eq!(summarized["datasetsPreview"].as_array().unwrap().len(), 3);
+
+        let big = serde_json::json!({
+            "note": "Tiếng Việt có dấu: đỗ đại học và tối ưu hóa ngữ cảnh cho AI agent ".repeat(12)
+        });
+        let mut b_opts = CliGlobalOpts::default();
+        b_opts.max_bytes = Some(190);
+        let bounded = apply_output_filters(&big, &b_opts);
+        let encoded = serde_json::to_string(&bounded).unwrap();
+        assert!(encoded.len() <= 190, "encoded bytes {} exceeded 190", encoded.len());
+        assert_eq!(bounded["_truncated"], true);
+        assert!(serde_json::from_str::<Value>(&encoded).is_ok());
+    }
+
+    #[test]
+    fn agent_brief_stays_compact_and_covers_core_v2_primitives() {
+        let brief = agent_brief_text();
+        assert!(brief.len() < 2200, "brief too long: {} bytes", brief.len());
+        for needle in ["schema", "--dry-run", "--yes", "--fields", "$steps", "Exit codes"] {
+            assert!(brief.contains(needle), "agent_brief missing '{needle}'");
+        }
+    }
+
+    #[test]
+    fn builds_short_alias_dispatch_plans() {
+        let opts = CliGlobalOpts::default();
+        let go_plan = build_command_dispatch(
+            "go",
+            &["review".into(), "--query".into(), "item=rev-1".into(), "--split".into(), "datasets".into()],
+            &opts,
+        )
+        .unwrap();
+        match go_plan {
+            DispatchPlan::LiveOp { op, payload } => {
+                assert_eq!(op, "live.ui.navigate");
+                assert_eq!(payload["route"], "review");
+                assert_eq!(payload["query"], "item=rev-1");
+                assert_eq!(payload["split"], "datasets");
+            }
+            _ => panic!("expected LiveOp"),
+        }
+
+        let gpu_plan = build_command_dispatch(
+            "gpu",
+            &["off".into(), "--target".into(), "local:mps".into()],
+            &opts,
+        )
+        .unwrap();
+        match gpu_plan {
+            DispatchPlan::LiveOp { op, payload } => {
+                assert_eq!(op, "live.ui.gpu");
+                assert_eq!(payload["power"], "off");
+                assert_eq!(payload["target"], "local:mps");
+            }
+            _ => panic!("expected LiveOp"),
+        }
+    }
+
+    #[test]
+    fn parses_batch_json_array_and_ndjson() {
+        let arr = r#"[{"op":"live.ui.navigate","route":"studio"},{"op":"live.rpc","method":"studio.overview"}]"#;
+        assert_eq!(parse_batch_ops(arr).unwrap().len(), 2);
+
+        let ndjson = "{\"op\":\"live.ping\"}\n{\"op\":\"live.ui.gpu\",\"power\":\"on\"}\n";
+        assert_eq!(parse_batch_ops(ndjson).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn completions_cover_major_shells() {
+        assert!(zsh_completions().contains("_dataforge"));
+        assert!(bash_completions().contains("complete -F _dataforge_complete"));
+        assert!(fish_completions().contains("dforge"));
+    }
+
+    #[test]
+    fn splits_shell_words_and_dispatches_new_studio_colab_commands() {
+        let words = split_shell_words(r#"studio cell --code "print('hi \"df\"')" --mode local"#).unwrap();
+        assert_eq!(words, vec!["studio", "cell", "--code", "print('hi \"df\"')", "--mode", "local"]);
+        assert!(split_shell_words("studio cell 'unclosed").is_err());
+
+        let opts = CliGlobalOpts::default();
+        match build_command_dispatch("studio", &words[1..], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.colab.exec_cell");
+                assert_eq!(payload["execution_mode"], "local");
+                assert!(payload["code"].as_str().unwrap().contains("print"));
+            }
+            _ => panic!("expected Rpc"),
+        }
+        match build_command_dispatch("studio", &["disconnect".into()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, .. } => assert_eq!(method, "studio.colab.disconnect"),
+            _ => panic!("expected Rpc"),
+        }
+        match build_command_dispatch("studio", &["nb".into(), "--model".into(), "unsloth/Qwen3-0.6B".into()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.notebook.export");
+                assert_eq!(payload["base_model"], "unsloth/Qwen3-0.6B");
+            }
+            _ => panic!("expected Rpc"),
+        }
+        assert!(help_text().contains("67 RPC methods"));
+        assert!(help_text().contains("cell|disconnect|nb"));
+    }
+
+    #[test]
+    fn dispatches_all_v2_shortcuts_and_eval_aliases() {
+        let mut h_opts = CliGlobalOpts::default();
+        h_opts.headless = true;
+        match build_command_dispatch("ws", &["init".into(), "/tmp/ws-new".into()], &h_opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "workspace.init");
+                assert_eq!(payload["workspace"], "/tmp/ws-new");
+            }
+            _ => panic!("expected workspace.init Rpc in headless mode"),
+        }
+
+        let opts = CliGlobalOpts::default();
+        match build_command_dispatch("ws", &["init".into(), "/tmp/ws-new".into()], &opts).unwrap() {
+            DispatchPlan::LiveOp { op, payload } => {
+                assert_eq!(op, "live.workspace.open");
+                assert_eq!(payload["init"], true);
+            }
+            _ => panic!("expected live.workspace.open LiveOp"),
+        }
+
+        match build_command_dispatch(
+            "diag",
+            &[
+                "fix".into(),
+                "--confirm".into(),
+                "REVALIDATE_STALE_CACHE_MAPPINGS".into(),
+                "--expected".into(),
+                "3".into(),
+            ],
+            &opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "diagnostics.fix_safe");
+                assert_eq!(payload["confirmation"], "REVALIDATE_STALE_CACHE_MAPPINGS");
+                assert_eq!(payload["expected_count"], 3);
+            }
+            _ => panic!("expected diagnostics.fix_safe"),
+        }
+
+        let plugin_cases: &[(&[&str], &str)] = &[
+            (&["dev", "on"], "plugin.developer_mode.set"),
+            (&["invoke", "demo", r#"{"x":1}"#], "plugin.invoke"),
+            (&["repo-inspect", "https://example.com/p.git"], "plugin.repository.inspect"),
+            (
+                &[
+                    "repo-install",
+                    "https://example.com/p.git",
+                    "--rev",
+                    "abc",
+                    "--manifest-sha",
+                    "m1",
+                    "--tree-sha",
+                    "t1",
+                ],
+                "plugin.repository.install",
+            ),
+            (&["cap-install", "documents", "--consent"], "plugin.capability.install"),
+            (&["install-status", "inst-1"], "plugin.install.status"),
+            (&["cap-path", "asr_model", "/tmp/asr"], "capability.path.set"),
+            (&["trust", "demo", "https://example.com/p.git", "abc"], "plugin.trust_revision"),
+            (&["enable", "demo"], "plugin.set_enabled"),
+            (&["disable", "demo"], "plugin.set_enabled"),
+            (&["rm", "demo"], "plugin.remove"),
+        ];
+        for (argv, expected_method) in plugin_cases {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            match build_command_dispatch("plugin", &owned, &opts).unwrap() {
+                DispatchPlan::Rpc { method, .. } => assert_eq!(method, *expected_method),
+                _ => panic!("expected Rpc for plugin {:?}", argv),
+            }
+        }
+        match build_command_dispatch("plugin", &["install-wait".into(), "inst-9".into()], &opts).unwrap() {
+            DispatchPlan::Wait { kind, id } => {
+                assert_eq!(kind, WaitKind::PluginInstall);
+                assert_eq!(id, "inst-9");
+            }
+            _ => panic!("expected PluginInstall Wait"),
+        }
+
+        let studio_cases: &[(&[&str], &str)] = &[
+            (&["colab-config", "--mode", "local", "--local-device", "mps", "--gpu-fallback", "off"], "studio.colab.configure"),
+            (&["colab-login", "--client-id", "cid-1"], "studio.colab.login"),
+            (&["pairs-import", "/tmp/pairs.jsonl", "--name", "concise"], "studio.dataset.import_pairs"),
+            (&["compare-adapter", "--run", "run-1", "--prompt", "hi"], "studio.adapter.compare"),
+            (&["export", "--run", "run-1", "--format", "gguf_q4_k_m"], "studio.model.export"),
+            (&["weights-edit", "--name", "scaled", "--run", "run-1", "--scale", "0.9"], "studio.weights.edit"),
+            (&["bake", "--source", "/tmp/model.safetensors", "--vector", "v1", "--mode", "orthogonalize"], "studio.weights.stream_bake"),
+            (&["vector-edit", "v1", "--scale", "1.2", "--normalize"], "studio.vector.edit"),
+        ];
+        for (argv, expected_method) in studio_cases {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            match build_command_dispatch("studio", &owned, &opts).unwrap() {
+                DispatchPlan::Rpc { method, .. } => assert_eq!(method, *expected_method),
+                _ => panic!("expected Rpc for studio {:?}", argv),
+            }
+        }
+
+        let (cell_opts, cell_rest) = parse_global_opts(
+            &["studio", "cell", "print(1)", "--timeout", "90"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(cell_opts.timeout_s, Some(90));
+        match build_command_dispatch(&cell_rest[0], &cell_rest[1..], &cell_opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.colab.exec_cell");
+                assert_eq!(payload["timeout_s"], "90");
+            }
+            _ => panic!("expected studio cell Rpc"),
+        }
+
+        match build_command_dispatch("job", &["wait".into(), "job-7".into()], &opts).unwrap() {
+            DispatchPlan::Wait { kind, id } => {
+                assert_eq!(kind, WaitKind::Job);
+                assert_eq!(id, "job-7");
+            }
+            _ => panic!("expected Job Wait"),
+        }
+
+        let eval_rpc_cases: &[(&[&str], &str)] = &[
+            (&[], "studio.runs.list"),
+            (&["runs"], "studio.runs.list"),
+            (&["steer", "--vector", "v1", "--prompt", "Explain"], "studio.steering.compare"),
+            (&["adapter", "--run", "r1", "--prompt", "Explain"], "studio.adapter.compare"),
+            (&["export", "--run", "r1", "--format", "safetensors"], "studio.model.export"),
+            (&["weights", "r1"], "studio.weights.inspect"),
+            (&["vector", "v1"], "studio.vector.inspect"),
+        ];
+        for (argv, expected_method) in eval_rpc_cases {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+            match build_command_dispatch("eval", &owned, &opts).unwrap() {
+                DispatchPlan::Rpc { method, .. } => assert_eq!(method, *expected_method),
+                _ => panic!("expected Rpc for eval {:?}", argv),
+            }
+        }
+        match build_command_dispatch(
+            "eval",
+            &["steer".into(), "--vector".into(), "v1".into(), "--prompts".into(), r#"["A","B"]"#.into()],
+            &opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.steering.compare");
+                assert_eq!(payload["prompts"], r#"["A","B"]"#);
+            }
+            _ => panic!("expected Rpc for eval steer --prompts"),
+        }
+        match build_command_dispatch(
+            "eval",
+            &["adapter".into(), "--run".into(), "r1".into(), "--prompts".into(), r#"["A","B"]"#.into()],
+            &opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.adapter.compare");
+                assert_eq!(payload["prompts"], r#"["A","B"]"#);
+            }
+            _ => panic!("expected Rpc for eval adapter --prompts"),
+        }
+        match build_command_dispatch("eval", &["wait".into(), "run-22".into()], &opts).unwrap() {
+            DispatchPlan::Wait { kind, id } => {
+                assert_eq!(kind, WaitKind::StudioRun);
+                assert_eq!(id, "run-22");
+            }
+            _ => panic!("expected StudioRun Wait"),
+        }
+    }
+
+    #[test]
+    fn wait_classifiers_and_extractors_handle_all_terminal_states() {
+        assert_eq!(classify_job_state("QUEUED"), WaitOutcome::Pending("QUEUED".to_owned()));
+        assert_eq!(classify_job_state("RUNNING"), WaitOutcome::Pending("RUNNING".to_owned()));
+        assert_eq!(
+            classify_job_state("COMPLETE"),
+            WaitOutcome::Done { exit_code: 0, status: "COMPLETE".to_owned() }
+        );
+        assert_eq!(
+            classify_job_state("PARTIAL"),
+            WaitOutcome::Done { exit_code: 0, status: "PARTIAL".to_owned() }
+        );
+        assert_eq!(
+            classify_job_state("FAILED"),
+            WaitOutcome::Done { exit_code: 1, status: "FAILED".to_owned() }
+        );
+        assert_eq!(
+            classify_job_state("CANCELLED"),
+            WaitOutcome::Done { exit_code: 5, status: "CANCELLED".to_owned() }
+        );
+
+        assert_eq!(
+            classify_studio_run_status("running"),
+            WaitOutcome::Pending("running".to_owned())
+        );
+        assert_eq!(
+            classify_studio_run_status("completed"),
+            WaitOutcome::Done { exit_code: 0, status: "completed".to_owned() }
+        );
+        assert_eq!(
+            classify_studio_run_status("ready_for_colab_notebook"),
+            WaitOutcome::Done { exit_code: 0, status: "ready_for_colab_notebook".to_owned() }
+        );
+        assert_eq!(
+            classify_studio_run_status("failed"),
+            WaitOutcome::Done { exit_code: 1, status: "failed".to_owned() }
+        );
+        assert_eq!(
+            classify_studio_run_status("cancelled"),
+            WaitOutcome::Done { exit_code: 5, status: "cancelled".to_owned() }
+        );
+
+        assert_eq!(
+            classify_plugin_install_state("PREPARING"),
+            WaitOutcome::Pending("PREPARING".to_owned())
+        );
+        assert_eq!(
+            classify_plugin_install_state("READY"),
+            WaitOutcome::Done { exit_code: 0, status: "READY".to_owned() }
+        );
+        assert_eq!(
+            classify_plugin_install_state("FAILED"),
+            WaitOutcome::Done { exit_code: 1, status: "FAILED".to_owned() }
+        );
+
+        assert_eq!(
+            extract_wait_target("job.submit", &serde_json::json!({ "job_id": "j-1" })),
+            Some((WaitKind::Job, "j-1".to_owned()))
+        );
+        assert_eq!(
+            extract_wait_target("studio.finetune.launch", &serde_json::json!({ "run": { "run_id": "r-1" } })),
+            Some((WaitKind::StudioRun, "r-1".to_owned()))
+        );
+        assert_eq!(
+            extract_wait_target("studio.steering.extract", &serde_json::json!({ "run": { "run_id": "r-sx" } })),
+            Some((WaitKind::StudioRun, "r-sx".to_owned()))
+        );
+        assert_eq!(
+            extract_wait_target("studio.weights.stream_bake", &serde_json::json!({ "run": { "run_id": "r-2" } })),
+            Some((WaitKind::StudioRun, "r-2".to_owned()))
+        );
+        assert_eq!(
+            extract_wait_target("plugin.repository.install", &serde_json::json!({ "install_id": "i-1" })),
+            Some((WaitKind::PluginInstall, "i-1".to_owned()))
+        );
+        assert_eq!(
+            extract_wait_target("plugin.capability.install", &serde_json::json!({ "install_id": "i-2" })),
+            Some((WaitKind::PluginInstall, "i-2".to_owned()))
+        );
+    }
+
+    #[test]
+    fn embedded_terminal_supports_v2_schema_brief_filters_guardrails_batch_and_wait() {
+        let live = LiveState::default();
+        let prefs = std::sync::Mutex::new(crate::WorkspacePreference {
+            workspace: Some(PathBuf::from("/tmp/df-embedded-ws")),
+            recent_workspaces: vec![PathBuf::from("/tmp/df-embedded-ws")],
+        });
+        let job_polls = std::sync::atomic::AtomicUsize::new(0);
+        let run_polls = std::sync::atomic::AtomicUsize::new(0);
+
+        let handler = |method: &str, payload: &Value| match method {
+            "dataset.list" => Ok(serde_json::json!({
+                "datasets": [
+                    { "id": "d1", "name": "Alpha", "extra": "drop" },
+                    { "id": "d2", "name": "Beta", "extra": "drop" }
+                ]
+            })),
+            "plugin.remove" => Ok(serde_json::json!({ "removed": payload["plugin_id"] })),
+            "job.submit" => Ok(serde_json::json!({ "job_id": "j-9" })),
+            "job.status" => {
+                let n = job_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let st = if n == 0 { "QUEUED" } else { "COMPLETE" };
+                Ok(serde_json::json!({ "job_id": payload["job_id"], "state": st }))
+            }
+            "studio.runs.list" => {
+                let n = run_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let st = if n == 0 { "running" } else { "completed" };
+                Ok(serde_json::json!({
+                    "runs": [{ "run_id": "r-1", "status": st }]
+                }))
+            }
+            _ => Ok(serde_json::json!({})),
+        };
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+
+        let s_ok = run_embedded_cli_command("schema studio.finetune.launch", "single", "agent", true, &live, &target);
+        assert!(s_ok.ok);
+        assert_eq!(s_ok.data["method"], "studio.finetune.launch");
+        assert!(s_ok.data["params"].as_array().is_some());
+        assert!(s_ok.data["example"].as_str().is_some());
+
+        let s_ns = run_embedded_cli_command("schema review", "single", "agent", true, &live, &target);
+        assert!(s_ns.ok);
+        assert_eq!(s_ns.data["count"], 5);
+
+        let s_err = run_embedded_cli_command("schema nope", "single", "agent", true, &live, &target);
+        assert!(!s_err.ok);
+        assert_eq!(s_err.exit_code, 2);
+
+        let brief = run_embedded_cli_command("agent-brief", "single", "agent", true, &live, &target);
+        assert!(brief.ok);
+        assert!(brief.output.contains("Exit codes"));
+
+        let filtered = run_embedded_cli_command("-c --fields datasets.id ds ls", "single", "agent", true, &live, &target);
+        assert!(filtered.ok);
+        assert_eq!(filtered.data["datasets"][0]["id"], "d1");
+        assert!(filtered.data["datasets"][0].get("name").is_none());
+
+        let dry = run_embedded_cli_command("--dry-run plugin rm demo", "single", "agent", true, &live, &target);
+        assert!(dry.ok);
+        assert_eq!(dry.data["dryRun"], true);
+
+        let blocked = run_embedded_cli_command("plugin rm demo", "single", "agent", true, &live, &target);
+        assert!(!blocked.ok);
+        assert_eq!(blocked.exit_code, 10);
+
+        let confirmed = run_embedded_cli_command("--yes plugin rm demo", "single", "agent", true, &live, &target);
+        assert!(confirmed.ok);
+        assert_eq!(confirmed.exit_code, 0);
+        assert_eq!(confirmed.data["removed"], "demo");
+
+        let batch = run_embedded_cli_command(
+            r#"batch --stop-on-error '[{"op":"live.rpc","method":"job.submit","payload":{"materialization_id":"m1","profile":"plain_text"}},{"op":"live.rpc","method":"job.status","payload":{"job_id":"$steps[0].job_id"}}]'"#,
+            "single",
+            "agent",
+            true,
+            &live,
+            &target,
+        );
+        assert!(batch.ok);
+        assert_eq!(batch.data["allOk"], true);
+
+        let jw = run_embedded_cli_command("job wait j-9 --interval-ms 10 --timeout 2", "single", "agent", true, &live, &target);
+        assert!(jw.ok);
+        assert_eq!(jw.exit_code, 0);
+        assert_eq!(jw.data["state"], "COMPLETE");
+
+        let rw = run_embedded_cli_command("studio wait r-1 --interval-ms 10 --timeout 2", "single", "agent", true, &live, &target);
+        assert!(rw.ok);
+        assert_eq!(rw.exit_code, 0);
+        assert_eq!(rw.data["status"], "completed");
+
+        let r_miss = run_embedded_cli_command("studio wait r-missing --interval-ms 10 --timeout 2", "single", "agent", true, &live, &target);
+        assert!(!r_miss.ok);
+        assert_eq!(r_miss.exit_code, 3);
+
+        let batch_ws = run_embedded_cli_command(
+            r#"-w /tmp/df-ws-override batch '[{"method":"health.ping","payload":{}},{"method":"job.status","payload":{"job_id":"j-9"}}]' "#,
+            "single",
+            "agent",
+            true,
+            &live,
+            &target,
+        );
+        assert!(batch_ws.ok);
+        assert_eq!(batch_ws.data["allOk"], true);
+    }
+
+    #[test]
+    fn studio_ft_and_extract_accept_both_flags_and_json() {
+        let base_opts = CliGlobalOpts::default();
+
+        match build_command_dispatch(
+            "studio",
+            &[
+                "ft".to_owned(),
+                "--model".to_owned(),
+                "Qwen/Qwen2.5-0.5B-Instruct".to_owned(),
+                "--manifest".to_owned(),
+                "m1".to_owned(),
+                "--mode".to_owned(),
+                "local".to_owned(),
+                "--epochs".to_owned(),
+                "2".to_owned(),
+                "--lora-r".to_owned(),
+                "16".to_owned(),
+            ],
+            &base_opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.finetune.launch");
+                assert_eq!(payload["base_model"], "Qwen/Qwen2.5-0.5B-Instruct");
+                assert_eq!(payload["manifest_artifact_id"], "m1");
+                assert_eq!(payload["execution_mode"], "local");
+                assert_eq!(payload["epochs"], "2");
+                assert_eq!(payload["lora_r"], "16");
+            }
+            _ => panic!("expected studio.finetune.launch Rpc"),
+        }
+
+        match build_command_dispatch(
+            "studio",
+            &[
+                "ft".to_owned(),
+                r#"{"base_model":"x","manifest_artifact_id":"m1"}"#.to_owned(),
+            ],
+            &base_opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.finetune.launch");
+                assert_eq!(payload["base_model"], "x");
+                assert_eq!(payload["manifest_artifact_id"], "m1");
+            }
+            _ => panic!("expected JSON studio.finetune.launch Rpc"),
+        }
+
+        match build_command_dispatch(
+            "studio",
+            &[
+                "extract".to_owned(),
+                "--model".to_owned(),
+                "Qwen/Qwen2.5-0.5B-Instruct".to_owned(),
+                "--trait".to_owned(),
+                "concise".to_owned(),
+                "--layer-fraction".to_owned(),
+                "0.6".to_owned(),
+            ],
+            &base_opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.steering.extract");
+                assert_eq!(payload["base_model"], "Qwen/Qwen2.5-0.5B-Instruct");
+                assert_eq!(payload["trait"], "concise");
+                assert_eq!(payload["layer_fraction"], "0.6");
+            }
+            _ => panic!("expected studio.steering.extract Rpc"),
+        }
+    }
+
+    #[test]
+    fn workspace_flag_skips_non_workspace_rpcs() {
+        let mut opts = CliGlobalOpts::default();
+        opts.workspace = Some("/tmp/ws".to_owned());
+
+        match build_command_dispatch("plugin", &["ls".to_owned()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "plugin.list");
+                assert!(payload.get("workspace").is_none());
+            }
+            _ => panic!("expected plugin.list Rpc"),
+        }
+        match build_command_dispatch("src", &["profiles".to_owned()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "profile.list");
+                assert!(payload.get("workspace").is_none());
+            }
+            _ => panic!("expected profile.list Rpc"),
+        }
+        match build_command_dispatch("ds", &["ls".to_owned()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "dataset.list");
+                assert_eq!(payload["workspace"], "/tmp/ws");
+            }
+            _ => panic!("expected dataset.list Rpc"),
+        }
+
+        let mut h_opts = opts.clone();
+        h_opts.headless = true;
+        match build_command_dispatch("ping", &[], &h_opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "health.ping");
+                assert!(payload.get("workspace").is_none());
+            }
+            _ => panic!("expected health.ping Rpc"),
+        }
+
+        let live = LiveState::default();
+        let prefs = std::sync::Mutex::new(crate::WorkspacePreference::default());
+        let seen = std::sync::Mutex::new(Vec::<(String, Value)>::new());
+        let handler = |method: &str, payload: &Value| {
+            seen.lock().unwrap().push((method.to_owned(), payload.clone()));
+            Ok(serde_json::json!({ "ok": true }))
+        };
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+
+        let r1 = run_embedded_cli_command("-w /tmp/ws rpc health.ping", "single", "agent", true, &live, &target);
+        assert!(r1.ok);
+        let r2 = run_embedded_cli_command("-w /tmp/ws rpc dataset.list", "single", "agent", true, &live, &target);
+        assert!(r2.ok);
+        let r3 = run_embedded_cli_command("-w /tmp/ws plugin ls", "single", "agent", true, &live, &target);
+        assert!(r3.ok);
+
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls[0].0, "health.ping");
+        assert!(calls[0].1.get("workspace").is_none());
+        assert_eq!(calls[1].0, "dataset.list");
+        assert_eq!(calls[1].1["workspace"], "/tmp/ws");
+        assert_eq!(calls[2].0, "plugin.list");
+        assert!(calls[2].1.get("workspace").is_none());
+    }
+}

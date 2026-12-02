@@ -293,19 +293,93 @@ def _render_extract_adapter_helper() -> str:
 
 def _render_train_telemetry_callback() -> str:
     return '''def _build_telemetry_callback():
+    import os
+    import shutil
+    import time
     from transformers import TrainerCallback
 
+    def _sample_hw() -> dict[str, object]:
+        hw: dict[str, object] = {}
+        try:
+            du = shutil.disk_usage("/")
+            hw["disk_free_gb"] = round(du.free / (1024**3), 1)
+            hw["disk_total_gb"] = round(du.total / (1024**3), 1)
+        except Exception:
+            pass
+        try:
+            if os.path.isfile("/proc/meminfo"):
+                total_kb = avail_kb = 0
+                with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.startswith("MemTotal:"):
+                            total_kb = int(line.split()[1])
+                        elif line.startswith("MemAvailable:"):
+                            avail_kb = int(line.split()[1])
+                if total_kb > 0:
+                    hw["ram_total_gb"] = round(total_kb / (1024**2), 2)
+                    if avail_kb > 0:
+                        hw["ram_used_gb"] = round(max(0, total_kb - avail_kb) / (1024**2), 2)
+        except Exception:
+            pass
+        try:
+            import torch as _torch
+
+            if _torch.cuda.is_available():
+                free_b, total_b = _torch.cuda.mem_get_info()
+                hw["vram_total_gb"] = round(total_b / (1024**3), 2)
+                hw["vram_used_gb"] = round(max(0, total_b - free_b) / (1024**3), 2)
+                hw["gpu_name"] = str(_torch.cuda.get_device_name(0))
+            elif hasattr(_torch, "mps") and _torch.mps.is_available():
+                if hasattr(_torch.mps, "current_allocated_memory"):
+                    hw["vram_used_gb"] = round(_torch.mps.current_allocated_memory() / (1024**3), 2)
+                hw["gpu_name"] = "Apple MPS"
+        except Exception:
+            pass
+        return hw
+
     class _DataForgeTelemetryCallback(TrainerCallback):
+        def __init__(self):
+            super().__init__()
+            self._started_at = None
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            self._started_at = time.monotonic()
+            total_steps = int(getattr(state, "max_steps", 0) or 0)
+            fields: dict[str, object] = {}
+            if total_steps > 0:
+                fields["total_steps"] = total_steps
+            fields.update(_sample_hw())
+            emit("train_begin", **fields)
+            return control
+
         def on_log(self, args, state, control, logs=None, **kwargs):
             if isinstance(logs, dict):
                 loss_raw = logs.get("loss")
                 if isinstance(loss_raw, (int, float)):
-                    emit(
-                        "train_step",
-                        step=int(getattr(state, "global_step", 0) or 0),
-                        epoch=round(float(getattr(state, "epoch", 0.0) or 0.0), 3),
-                        loss=round(float(loss_raw), 4),
-                    )
+                    step = int(getattr(state, "global_step", 0) or 0)
+                    total_steps = int(getattr(state, "max_steps", 0) or 0)
+                    fields: dict[str, object] = {
+                        "step": step,
+                        "epoch": round(float(getattr(state, "epoch", 0.0) or 0.0), 3),
+                        "loss": round(float(loss_raw), 4),
+                    }
+                    if total_steps > 0:
+                        fields["total_steps"] = total_steps
+                    lr_raw = logs.get("learning_rate")
+                    if isinstance(lr_raw, (int, float)):
+                        fields["learning_rate"] = round(float(lr_raw), 8)
+                    gn_raw = logs.get("grad_norm")
+                    if isinstance(gn_raw, (int, float)):
+                        fields["grad_norm"] = round(float(gn_raw), 4)
+                    if self._started_at is not None and step > 0:
+                        elapsed_s = max(0.001, time.monotonic() - self._started_at)
+                        sps = step / elapsed_s
+                        fields["elapsed_s"] = round(elapsed_s, 1)
+                        fields["steps_per_sec"] = round(sps, 2)
+                        if total_steps > step and sps > 0:
+                            fields["eta_s"] = round((total_steps - step) / sps, 1)
+                    fields.update(_sample_hw())
+                    emit("train_step", **fields)
             return control
 
     return _DataForgeTelemetryCallback()'''
@@ -1520,6 +1594,13 @@ def main() -> None:
         device=device,
     )
 
+    if CONFIG["export_format"] != "hf_merged" and (
+        device != "cuda" or importlib.util.find_spec("unsloth") is None
+    ):
+        raise RuntimeError(
+            "GGUF conversion requires NVIDIA CUDA + 'unsloth'. Use export_format='hf_merged' on Apple MPS/CPU (then convert with mlx_lm or llama.cpp), or run on Google Colab."
+        )
+
     if CONFIG["is_seq2seq"]:
         adapter_dir = extract_adapter_safe(CONFIG["adapter_zip_name"], Path("export_adapter"))
         tokenizer = AutoTokenizer.from_pretrained(CONFIG["base_model"])
@@ -1709,8 +1790,29 @@ def main() -> None:
         dtype=None,
         load_in_4bit=False,
     )
-    gmodel.save_pretrained_gguf(str(gguf_dir), gtok, quantization_method=quant)
-    candidates = sorted(gguf_dir.rglob("*.gguf")) + sorted(Path(".").glob(f"*{{slug}}*.gguf"))
+    save_res = gmodel.save_pretrained_gguf(str(gguf_dir), gtok, quantization_method=quant)
+    ret_paths = []
+    search_dirs = [gguf_dir, Path(f"{{gguf_dir}}_gguf")]
+    if isinstance(save_res, dict):
+        for raw_p in save_res.get("gguf_files") or ():
+            if raw_p:
+                ret_paths.append(Path(str(raw_p)))
+        raw_dir = save_res.get("gguf_directory")
+        if raw_dir:
+            search_dirs.insert(0, Path(str(raw_dir)))
+    elif isinstance(save_res, (list, tuple)):
+        ret_paths.extend(Path(str(p)) for p in save_res if p)
+    elif isinstance(save_res, (str, os.PathLike)):
+        ret_paths.append(Path(save_res))
+    candidates = [p for p in ret_paths if p.is_file() and p.suffix.lower() == ".gguf"]
+    if not candidates:
+        seen_cands = []
+        for sdir in [*search_dirs, exports_dir, Path(".")]:
+            if sdir.is_dir():
+                for found in sorted(sdir.rglob("*.gguf")):
+                    if ".unsloth-intermediate" not in found.name and found not in seen_cands:
+                        seen_cands.append(found)
+        candidates = seen_cands
     if not candidates:
         raise RuntimeError(f"GGUF export did not produce a .gguf artifact in {{gguf_dir}}")
     gguf_src = candidates[0]

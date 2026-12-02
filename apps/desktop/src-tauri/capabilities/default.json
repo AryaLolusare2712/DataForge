@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-capability",
-  "description": "No privileged desktop APIs are required by the D1 shell.",
+  "description": "No privileged desktop APIs are required beyond core events.",
   "windows": ["main"],
-  "permissions": []
+  "permissions": ["core:event:default"]
 }

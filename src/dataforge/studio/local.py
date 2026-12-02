@@ -197,6 +197,12 @@ def resolve_local_python(python_executable: str = "") -> str | None:
             return resolved
     if not getattr(sys, "frozen", False) and sys.executable and Path(sys.executable).is_file():
         return sys.executable
+    managed_rel = Path("Scripts") / "python.exe" if sys.platform == "win32" else Path("bin") / "python"
+    managed_venv = Path.home() / ".dataforge" / "local-ml-venv" / managed_rel
+    if managed_venv.is_file():
+        resolved_venv = _validate_python_candidate(str(managed_venv))
+        if resolved_venv:
+            return resolved_venv
     for cmd in ("python3", "python"):
         found = shutil.which(cmd)
         if found and Path(found).is_file():
@@ -397,16 +403,16 @@ def _safe_work_child(work_dir_resolved: Path, raw_rel_path: str) -> Path:
 def _resolve_emitted_artifact(work_dir_resolved: Path, raw_path: str) -> Path:
     clean = str(raw_path).replace("\\", "/").strip()
     if not clean or "\x00" in clean:
-        raise StudioError("DF620", f"Invalid emitted artifact path: {raw_path!r}")
+        raise StudioError("DF099", f"Invalid emitted artifact path: {raw_path!r}")
     cand = Path(clean)
     if not cand.is_absolute():
         if ".." in cand.parts:
-            raise StudioError("DF620", f"Unsafe emitted artifact path: {raw_path!r}")
+            raise StudioError("DF099", f"Unsafe emitted artifact path: {raw_path!r}")
         resolved = (work_dir_resolved / cand).resolve()
     else:
         resolved = cand.resolve()
     if not resolved.is_relative_to(work_dir_resolved):
-        raise StudioError("DF620", f"Emitted artifact path outside work dir: {raw_path!r}")
+        raise StudioError("DF099", f"Emitted artifact path outside work dir: {raw_path!r}")
     return resolved
 
 
@@ -481,6 +487,22 @@ def _move_or_copy_dir_atomic(src: Path, dst: Path) -> None:
         raise
 
 
+class StudioRunCancelled(Exception):
+    """Raised when an active local Studio run is cancelled by the user."""
+
+
+def terminate_local_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Force-terminate a local Studio worker process and its process group."""
+    if proc.poll() is not None:
+        return
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.killpg(os.getpgid(proc.pid), 9)
+            return
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
 def run_local_script(
     *,
     script: str,
@@ -493,8 +515,12 @@ def run_local_script(
     on_stage: Callable[[str], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     timeout_s: float = 14400.0,
+    cancel_event: threading.Event | None = None,
+    on_process_start: Callable[[subprocess.Popen[Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a rendered Studio training/eval script in a local Python subprocess."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise StudioRunCancelled("Cancelled by user")
     clean_device = str(device_preference or "auto").strip().lower()
     if clean_device not in {"auto", "cuda", "mps", "cpu"}:
         raise StudioError("DF618", "local_device must be auto, cuda, mps, or cpu")
@@ -503,9 +529,9 @@ def run_local_script(
     resolved_py = resolve_local_python(explicit)
     if not resolved_py:
         detail = f": {explicit}" if explicit else ""
-        raise StudioError("DF620", f"Local Python interpreter not found or not executable{detail}")
+        raise StudioError("DF611", f"Local Python interpreter not found or not executable{detail}")
     if os.name != "nt" and not os.access(resolved_py, os.X_OK):
-        raise StudioError("DF620", f"Local Python interpreter is not executable: {resolved_py}")
+        raise StudioError("DF611", f"Local Python interpreter is not executable: {resolved_py}")
 
     require_text(script, "script", max_chars=2_000_000)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -525,6 +551,9 @@ def run_local_script(
     script_tmp = script_path.with_name(f".{script_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     script_tmp.write_text(script, encoding="utf-8")
     script_tmp.replace(script_path)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise StudioRunCancelled("Cancelled by user")
 
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
@@ -546,19 +575,14 @@ def run_local_script(
         env=env,
         start_new_session=(os.name != "nt"),
     )
+    if on_process_start is not None:
+        on_process_start(proc)
 
     timed_out = threading.Event()
 
     def _kill_proc_tree() -> None:
         timed_out.set()
-        if proc.poll() is not None:
-            return
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.killpg(os.getpgid(proc.pid), 9)
-                return
-        with contextlib.suppress(OSError):
-            proc.kill()
+        terminate_local_process_tree(proc)
 
     timer = threading.Timer(float(timeout_s), _kill_proc_tree)
     timer.daemon = True
@@ -570,28 +594,36 @@ def run_local_script(
     try:
         assert proc.stdout is not None
         for chunk in iter(proc.stdout.readline, ""):
+            if cancel_event is not None and cancel_event.is_set():
+                terminate_local_process_tree(proc)
+                break
             tail_buf = (tail_buf + chunk)[-_MAX_STDOUT_TAIL_CHARS:]
             line_buf, parsed = consume_dataforge_event_lines(line_buf, chunk)
             for ev in parsed:
                 events.append(ev)
                 if on_event is not None:
                     on_event(ev)
-        line_buf, final_parsed = consume_dataforge_event_lines(line_buf, "", flush=True)
-        for ev in final_parsed:
-            events.append(ev)
-            if on_event is not None:
-                on_event(ev)
+        if cancel_event is not None and cancel_event.is_set():
+            terminate_local_process_tree(proc)
+        else:
+            line_buf, final_parsed = consume_dataforge_event_lines(line_buf, "", flush=True)
+            for ev in final_parsed:
+                events.append(ev)
+                if on_event is not None:
+                    on_event(ev)
         proc.stdout.close()
         returncode = proc.wait()
     finally:
         timer.cancel()
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise StudioRunCancelled("Cancelled by user")
     if timed_out.is_set():
-        raise StudioError("DF620", f"Local compute run timed out after {int(timeout_s)}s")
+        raise StudioError("DF626", f"Local compute run timed out after {int(timeout_s)}s")
     if returncode != 0:
         err_tail = " ".join(tail_buf.splitlines()[-6:]).strip()[-400:]
         detail = f": {err_tail}" if err_tail else ""
-        raise StudioError("DF620", f"Local compute script exited with code {returncode}{detail}")
+        raise StudioError("DF099", f"Local compute script exited with code {returncode}{detail}")
 
     downloaded: dict[str, str] = {}
     if download_dir is not None:

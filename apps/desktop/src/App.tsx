@@ -1,24 +1,54 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import {
   DesktopIpcError,
   desktopIpc,
+  type AppUpdateInfo,
   type BackendStatus,
+  type CliInstallStatus,
+  type DroppedFileEventPayload,
+  type DroppedWeightsResult,
   type JobDetail,
+  type LiveIpcStatus,
   type PluginInspection,
   type PluginManagerResult,
   type PluginView,
   type ProfileCapability,
+  type RecentWorkspaceItem,
   type SelectedFile,
   type SourceIngestResult,
   type StudioSftImportResult,
   type UrlInspection,
   type WorkspaceResult,
 } from "./desktopIpc";
-import { DatasetsPage, HomeDataSummary, ReviewPage } from "./DatasetReviewPages";
-import { DiagnosticsPage, ExportPage, SearchPage } from "./D5Pages";
-import { EvalLabPage, ModelStudioPage } from "./StudioPages";
+import { AppErrorBoundary, PaneErrorBoundary } from "./ErrorBoundary";
+import { clearStudioDrafts } from "./studioDrafts";
 import { ContextHelpDialog, type HelpRoute } from "./ContextHelp";
+
+const DatasetsPage = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: m.DatasetsPage })));
+const ReviewPage = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: m.ReviewPage })));
+const HomeDataSummary = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: m.HomeDataSummary })));
+const SearchPage = lazy(() => import("./D5Pages").then((m) => ({ default: m.SearchPage })));
+const ExportPage = lazy(() => import("./D5Pages").then((m) => ({ default: m.ExportPage })));
+const DiagnosticsPage = lazy(() => import("./D5Pages").then((m) => ({ default: m.DiagnosticsPage })));
+const ModelStudioPage = lazy(() => import("./StudioPages").then((m) => ({ default: m.ModelStudioPage })));
+const EvalLabPage = lazy(() => import("./StudioPages").then((m) => ({ default: m.EvalLabPage })));
+import {
+  BottomPanel,
+  CommandPalette,
+  ToastViewport,
+  type BottomPanelTab,
+  type CommandPaletteItem,
+} from "./WorkbenchOverlays";
+import {
+  appendCliFeed,
+  appendOutput,
+  notifyAgentPageSubscribers,
+  pushToast,
+  subscribeAgentCommands,
+  subscribeWorkspacePick,
+  type AgentSyncEvent,
+} from "./workbenchBus";
 import { LanguageProvider, useI18n } from "./i18n";
 import type { TranslationKey } from "./i18n";
 
@@ -184,6 +214,23 @@ const stepGroupHeadings: Record<StepGroup, TranslationKey> = {
 const DEFAULT_OPEN_TABS: RouteId[] = ["home", "sources", "datasets", "studio", "eval"];
 
 const themeKey = "dataforge.desktop.theme";
+const openTabsKey = "dataforge.desktop.openTabs";
+const sidebarCollapsedKey = "dataforge.desktop.sidebarCollapsed";
+const sidebarWidthKey = "dataforge.desktop.sidebarWidth";
+const panelOpenKey = "dataforge.desktop.panelOpen";
+const panelTabKey = "dataforge.desktop.panelTab";
+const panelHeightKey = "dataforge.desktop.panelHeight";
+
+const DEFAULT_SIDEBAR_WIDTH = 216;
+const MIN_SIDEBAR_WIDTH = 176;
+const MAX_SIDEBAR_WIDTH = 360;
+const DEFAULT_PANEL_HEIGHT = 220;
+const MIN_PANEL_HEIGHT = 140;
+const MAX_PANEL_HEIGHT = 420;
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
 
 const routeKeys: Record<RouteId, { label: TranslationKey; description: TranslationKey; emptyTitle: TranslationKey; emptyBody: TranslationKey }> = {
   home: { label: "nav.overview", description: "route.overview.description", emptyTitle: "empty.overview.title", emptyBody: "empty.overview.body" },
@@ -207,6 +254,79 @@ function readTheme(): Theme {
     // The shell remains usable if local preference storage is unavailable.
   }
   return "system";
+}
+
+function readOpenTabs(initialRoute: RouteId): RouteId[] {
+  const validIds = new Set<RouteId>(routes.map((item) => item.id));
+  try {
+    const raw = window.localStorage.getItem(openTabsKey);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const filtered = [...new Set(parsed)].filter(
+          (item): item is RouteId => typeof item === "string" && validIds.has(item as RouteId),
+        );
+        if (filtered.length > 0) {
+          return filtered.includes(initialRoute) ? filtered : [...filtered, initialRoute];
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read errors and fall back to default tabs.
+  }
+  return DEFAULT_OPEN_TABS.includes(initialRoute)
+    ? [...DEFAULT_OPEN_TABS]
+    : [...DEFAULT_OPEN_TABS, initialRoute];
+}
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(sidebarCollapsedKey) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function readSidebarWidth(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(sidebarWidthKey));
+    if (Number.isFinite(raw) && raw > 0) {
+      return clampNumber(raw, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+    }
+  } catch {
+    // Fallback to default sidebar width.
+  }
+  return DEFAULT_SIDEBAR_WIDTH;
+}
+
+function readPanelOpen(): boolean {
+  try {
+    return window.localStorage.getItem(panelOpenKey) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function readPanelTab(): BottomPanelTab {
+  try {
+    const raw = window.localStorage.getItem(panelTabKey);
+    if (raw === "output" || raw === "jobs" || raw === "qa" || raw === "terminal") return raw;
+  } catch {
+    // Fallback to output tab.
+  }
+  return "output";
+}
+
+function readPanelHeight(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(panelHeightKey));
+    if (Number.isFinite(raw) && raw > 0) {
+      return clampNumber(raw, MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT);
+    }
+  } catch {
+    // Fallback to default height.
+  }
+  return DEFAULT_PANEL_HEIGHT;
 }
 
 function currentRoute(): RouteId {
@@ -266,21 +386,41 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
     folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
     brand: <path d="M2.5 8.5 H8 V7 H21.5 V9.5 H18 C16.5 11.5 16.5 14.5 17.8 16.5 H19.5 V18.5 H5.5 V16.5 H7.2 C8.5 14.5 8.5 12.5 7.4 11.2 C4.8 11 3.1 9.9 2.5 8.5 Z" />,
     sidebar: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></>,
+    split: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" /></>,
+    panel: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 14h18" /></>,
     spark: <><path d="m12 3 1.6 6.4L20 11l-6.4 1.6L12 19l-1.6-6.4L4 11l6.4-1.6L12 3Z" /><path d="m19 16 .7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z" /></>,
   };
 
   return <svg {...common}>{paths[name] ?? paths.spark}</svg>;
 }
 
+function defaultSplitFor(primary: RouteId): RouteId {
+  if (primary === "sources" || primary === "jobs" || primary === "datasets" || primary === "review") return "studio";
+  if (primary === "studio") return "eval";
+  if (primary === "eval") return "studio";
+  return "review";
+}
+
 function AppShell() {
   const { t, language, setLanguage } = useI18n();
   const [active, setActive] = useState<RouteId>(currentRoute);
-  const [openTabs, setOpenTabs] = useState<RouteId[]>(() => {
-    const initial = currentRoute();
-    return DEFAULT_OPEN_TABS.includes(initial) ? [...DEFAULT_OPEN_TABS] : [...DEFAULT_OPEN_TABS, initial];
-  });
+  const [openTabs, setOpenTabs] = useState<RouteId[]>(() => readOpenTabs(currentRoute()));
+  const [splitRoute, setSplitRoute] = useState<RouteId | null>(null);
+  const [splitRatio, setSplitRatio] = useState(0.5);
   const [tabMenuOpen, setTabMenuOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [breadcrumbMenuOpen, setBreadcrumbMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(readSidebarWidth);
+  const [panelOpen, setPanelOpen] = useState<boolean>(readPanelOpen);
+  const [panelTab, setPanelTab] = useState<BottomPanelTab>(readPanelTab);
+  const [panelHeight, setPanelHeight] = useState<number>(readPanelHeight);
+  const [isResizing, setIsResizing] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteEntities, setPaletteEntities] = useState<CommandPaletteItem[]>([]);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [droppedWeights, setDroppedWeights] = useState<DroppedWeightsResult | null>(null);
+  const [recentWorkspaces, setRecentWorkspaces] = useState<RecentWorkspaceItem[]>([]);
+  const [recentMenuOpen, setRecentMenuOpen] = useState(false);
   const [theme, setTheme] = useState<Theme>(readTheme);
   const [backend, setBackend] = useState<BackendStatus>({ state: "starting", diagnostic: null });
   const [workspace, setWorkspace] = useState<WorkspaceResult>({ state: "not_selected" });
@@ -293,6 +433,7 @@ function AppShell() {
   const [selectedProfile, setSelectedProfile] = useState<string>("");
   const [sourceResult, setSourceResult] = useState<SourceIngestResult | null>(null);
   const [sftImportResult, setSftImportResult] = useState<StudioSftImportResult | null>(null);
+  const [sftImportNonce, setSftImportNonce] = useState(0);
   const [urlDraft, setUrlDraft] = useState("");
   const [urlInspection, setUrlInspection] = useState<UrlInspection | null>(null);
   const [urlProfiles, setUrlProfiles] = useState<ProfileCapability[]>([]);
@@ -300,19 +441,56 @@ function AppShell() {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [agentAutoFollow, setAgentAutoFollow] = useState(true);
+  const [liveIpcInfo, setLiveIpcInfo] = useState<LiveIpcStatus | null>(null);
+  const [agentActivity, setAgentActivity] = useState<{
+    active: boolean;
+    actor: string;
+    method: string;
+    summary: string;
+  } | null>(null);
+  const [pendingGpuAction, setPendingGpuAction] = useState<{
+    id: string;
+    power?: "on" | "off" | "toggle";
+    target?: string;
+  } | null>(null);
   const route = routes.find((item) => item.id === active) ?? routes[0];
   const headingRef = useRef<HTMLHeadingElement>(null);
   const previousView = useRef<string | null>(null);
   const tabMenuRef = useRef<HTMLDivElement>(null);
+  const breadcrumbMenuRef = useRef<HTMLDivElement>(null);
+  const recentMenuRef = useRef<HTMLDivElement>(null);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const workspaceValidRef = useRef(false);
+  const activeRouteRef = useRef<RouteId>(active);
+  const agentAutoFollowRef = useRef(agentAutoFollow);
+  const panelOpenRef = useRef(panelOpen);
+  const panelTabRef = useRef<BottomPanelTab>(panelTab);
+  const agentActivityTimerRef = useRef<number | null>(null);
+  const navigateToRef = useRef<(id: RouteId, query?: string) => void>(() => undefined);
+  workspaceValidRef.current = workspace.state === "valid" && backend.state === "connected";
+  activeRouteRef.current = active;
+  agentAutoFollowRef.current = agentAutoFollow;
+  panelOpenRef.current = panelOpen;
+  panelTabRef.current = panelTab;
   const showingOnboarding = active === "home" && onboardingStep !== null;
   const routeLabel = t(routeKeys[route.id].label);
   const helpRoute = (route.id === "home" ? "overview" : route.id === "sources" ? "import" : route.id) as HelpRoute;
   const closeHelp = useCallback(() => setHelpOpen(false), []);
 
+  const refreshRecentWorkspaces = useCallback(async () => {
+    try {
+      const res = await desktopIpc.workspaceRecent();
+      setRecentWorkspaces(Array.isArray(res.workspaces) ? res.workspaces : []);
+    } catch {
+      // Leave prior list untouched if host shell is in mocked/fallback mode.
+    }
+  }, []);
+
   const refreshJobs = useCallback(async () => {
     if (workspace.state !== "valid") return;
     const result = await desktopIpc.listRecentJobs();
-    setJobs(result.jobs);
+    setJobs(Array.isArray(result?.jobs) ? result.jobs : []);
   }, [workspace.state]);
 
   const refreshWorkspace = useCallback(async () => {
@@ -335,10 +513,31 @@ function AppShell() {
           setWorkspace(currentWorkspace);
           setWorkspaceLoaded(true);
           setOnboardingStep(currentWorkspace.state === "valid" ? null : currentWorkspace.state === "not_selected" ? "welcome" : "workspace");
+          if (currentWorkspace.state === "invalid" || currentWorkspace.state === "version_mismatch") {
+            appendOutput({
+              level: "warn",
+              source: "workspace",
+              message: `${workspaceStateLabel(currentWorkspace.state, t)}${currentWorkspace.displayName ? `: ${currentWorkspace.displayName}` : ""}`,
+            });
+          }
         }
         if (currentWorkspace.state === "valid") {
           const recent = await desktopIpc.listRecentJobs();
-          if (active) setJobs(recent.jobs);
+          if (active) setJobs(Array.isArray(recent?.jobs) ? recent.jobs : []);
+        }
+        if (active) void refreshRecentWorkspaces();
+        if (active && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+          void desktopIpc.liveIpcStatus()
+            .then((info) => {
+              if (active) {
+                setLiveIpcInfo(info);
+                if (typeof info?.autoFollow === "boolean") {
+                  agentAutoFollowRef.current = info.autoFollow;
+                  setAgentAutoFollow(info.autoFollow);
+                }
+              }
+            })
+            .catch(() => undefined);
         }
         update({ state: "connected", diagnostic: null });
       } catch (error) {
@@ -376,6 +575,70 @@ function AppShell() {
     return () => window.removeEventListener("hashchange", syncRoute);
   }, []);
 
+  const openTabsRef = useRef<RouteId[]>(openTabs);
+  openTabsRef.current = openTabs;
+  const chooseWorkspaceRef = useRef<() => void>(() => undefined);
+  chooseWorkspaceRef.current = () => {
+    void chooseWorkspace();
+  };
+
+  useEffect(() => {
+    return subscribeWorkspacePick(() => {
+      chooseWorkspaceRef.current();
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!paletteOpen || workspace.state !== "valid" || backend.state !== "connected") {
+      if (!paletteOpen) setPaletteEntities([]);
+      return;
+    }
+    let cancelled = false;
+    void Promise.allSettled([desktopIpc.listDatasets("15"), desktopIpc.studioOverview()]).then(([dsRes, ovRes]) => {
+      if (cancelled) return;
+      const dynamicItems: CommandPaletteItem[] = [];
+      if (dsRes.status === "fulfilled" && Array.isArray(dsRes.value?.datasets)) {
+        const dsGroup = t("palette.groupDatasets");
+        for (const ds of dsRes.value.datasets.slice(0, 8)) {
+          const name = ds.displayName ?? ds.datasetId ?? ds.manifestArtifactId;
+          dynamicItems.push({
+            id: `ds:${ds.manifestArtifactId}`,
+            group: dsGroup,
+            label: name,
+            keywords: `dataset ${name} ${ds.manifestArtifactId}`,
+            run: () => navigateTo("datasets"),
+          });
+        }
+      }
+      if (ovRes.status === "fulfilled" && ovRes.value) {
+        const runGroup = t("palette.groupRuns");
+        const vecGroup = t("palette.groupVectors");
+        for (const run of (Array.isArray(ovRes.value.runs) ? ovRes.value.runs : []).slice(0, 6)) {
+          dynamicItems.push({
+            id: `run:${run.run_id}`,
+            group: runGroup,
+            label: `${run.run_id} · ${run.base_model}`,
+            keywords: `run ${run.run_id} ${run.kind} ${run.base_model} ${run.status}`,
+            run: () => navigateTo(run.kind === "finetune" && run.artifacts?.adapter_zip_path ? "eval" : "studio", run.kind === "finetune" && run.artifacts?.adapter_zip_path ? `run=${encodeURIComponent(run.run_id)}` : undefined),
+          });
+        }
+        for (const vec of (Array.isArray(ovRes.value.vectors) ? ovRes.value.vectors : []).slice(0, 6)) {
+          dynamicItems.push({
+            id: `vec:${vec.vector_id}`,
+            group: vecGroup,
+            label: `${vec.trait} · ${vec.base_model}`,
+            keywords: `vector ${vec.vector_id} ${vec.trait} ${vec.base_model}`,
+            run: () => navigateTo("eval", `vector=${encodeURIComponent(vec.vector_id)}`),
+          });
+        }
+      }
+      setPaletteEntities(dynamicItems);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [paletteOpen, workspace.state, backend.state, t]);
+
   useEffect(() => {
     setOpenTabs((prev) => (prev.includes(active) ? prev : [...prev, active]));
   }, [active]);
@@ -384,16 +647,52 @@ function AppShell() {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const isEditable = target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b" && !isEditable) {
+      const lower = event.key.toLowerCase();
+      if ((event.metaKey || event.ctrlKey) && lower === "k") {
+        event.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      } else if ((event.metaKey || event.ctrlKey) && event.shiftKey && lower === "p") {
+        event.preventDefault();
+        setPaletteOpen(true);
+      } else if ((event.metaKey || event.ctrlKey) && lower === "j") {
+        event.preventDefault();
+        setPanelOpen((prev) => !prev);
+      } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && (event.key === "`" || event.code === "Backquote")) {
+        event.preventDefault();
+        if (panelOpenRef.current && panelTabRef.current === "terminal") {
+          setPanelOpen(false);
+        } else {
+          setPanelTab("terminal");
+          setPanelOpen(true);
+        }
+      } else if ((event.metaKey || event.ctrlKey) && lower === "b" && !isEditable) {
         event.preventDefault();
         setSidebarCollapsed((prev) => !prev);
+      } else if ((event.metaKey || event.ctrlKey) && event.key === "\\" && !isEditable) {
+        event.preventDefault();
+        setSplitRoute((prev) => (prev ? null : defaultSplitFor(activeRouteRef.current)));
+      } else if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && /^[1-9]$/.test(event.key) && !isEditable) {
+        const targetTab = openTabsRef.current[Number(event.key) - 1];
+        if (targetTab) {
+          event.preventDefault();
+          navigateTo(targetTab);
+        }
       } else if (event.key === "Escape") {
+        setPaletteOpen(false);
         setTabMenuOpen(false);
+        setBreadcrumbMenuOpen(false);
+        setRecentMenuOpen(false);
       }
     };
     const onPointerDown = (event: MouseEvent) => {
       if (tabMenuRef.current && !tabMenuRef.current.contains(event.target as Node)) {
         setTabMenuOpen(false);
+      }
+      if (breadcrumbMenuRef.current && !breadcrumbMenuRef.current.contains(event.target as Node)) {
+        setBreadcrumbMenuOpen(false);
+      }
+      if (recentMenuRef.current && !recentMenuRef.current.contains(event.target as Node)) {
+        setRecentMenuOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -423,15 +722,297 @@ function AppShell() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(openTabsKey, JSON.stringify(openTabs));
+    } catch {
+      // Tab order still works for this session if storage is unavailable.
+    }
+  }, [openTabs]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(sidebarCollapsedKey, String(sidebarCollapsed));
+    } catch {
+      // Sidebar toggle still works for this session if storage is unavailable.
+    }
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty(
+      "--sidebar-width",
+      `${sidebarCollapsed ? 48 : sidebarWidth}px`,
+    );
+  }, [sidebarCollapsed, sidebarWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(sidebarWidthKey, String(sidebarWidth));
+    } catch {
+      // Width still works in memory if storage is unavailable.
+    }
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(panelOpenKey, String(panelOpen));
+    } catch {
+      // Panel toggle still works in memory if storage is unavailable.
+    }
+  }, [panelOpen]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(panelTabKey, panelTab);
+    } catch {
+      // Panel tab still works in memory if storage is unavailable.
+    }
+  }, [panelTab]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty("--panel-height", `${panelHeight}px`);
+    try {
+      window.localStorage.setItem(panelHeightKey, String(panelHeight));
+    } catch {
+      // Panel height still works in memory if storage is unavailable.
+    }
+  }, [panelHeight]);
+
+  const handleAgentSyncEvent = useCallback((event: AgentSyncEvent) => {
+    if (agentActivityTimerRef.current !== null) {
+      window.clearTimeout(agentActivityTimerRef.current);
+      agentActivityTimerRef.current = null;
+    }
+    const actor = event.actor || "agent";
+    setAgentActivity({
+      active: event.phase === "started",
+      actor,
+      method: event.method,
+      summary: event.summary,
+    });
+    if (event.phase !== "started") {
+      agentActivityTimerRef.current = window.setTimeout(() => {
+        setAgentActivity(null);
+      }, 4500);
+    }
+
+    const level =
+      event.phase === "failed" ? "error" : event.phase === "completed" ? "success" : "info";
+    const summaryPart = event.summary ? ` — ${event.summary}` : "";
+    const errorPart = event.error ? ` (${event.error})` : "";
+    appendOutput({
+      level,
+      source: "agent-cli",
+      message: `${actor} · ${event.method}${summaryPart}${errorPart}`,
+    });
+    if (event.phase !== "started" && actor !== "terminal") {
+      const detailParts = [
+        event.summary ? event.summary : "",
+        event.targetRoute ? `route -> #${event.targetRoute}` : "",
+        event.splitRoute !== undefined ? `split -> ${event.splitRoute || "off"}` : "",
+        event.error ? event.error : "",
+      ].filter(Boolean);
+      appendCliFeed({
+        source: "agent",
+        actor,
+        command: event.method,
+        method: event.method,
+        ok: event.phase !== "failed",
+        phase: event.phase,
+        durationMs: event.durationMs,
+        output: detailParts.join(" · ") || event.phase,
+      });
+    }
+
+    if (event.method === "live.ui.toast") {
+      const kind =
+        event.targetQuery === "success" ||
+        event.targetQuery === "warning" ||
+        event.targetQuery === "error"
+          ? event.targetQuery
+          : "info";
+      pushToast({ kind, title: event.summary, detail: event.error });
+    } else if (event.method === "live.ui.follow") {
+      const nextFollow = event.targetQuery !== "off";
+      agentAutoFollowRef.current = nextFollow;
+      setAgentAutoFollow(nextFollow);
+    } else if (event.method === "live.workspace.open" && event.phase === "completed") {
+      void refreshWorkspace()
+        .then((ws) => {
+          if (ws.state === "valid") setOnboardingStep(null);
+        })
+        .catch(() => undefined);
+      void refreshRecentWorkspaces();
+      void refreshJobs().catch(() => undefined);
+    }
+
+    const target = event.targetRoute;
+    const isRouteValid =
+      typeof target === "string" && routes.some((item) => item.id === target);
+    const shouldFollow =
+      event.method === "live.ui.navigate" || agentAutoFollowRef.current;
+    if (isRouteValid && shouldFollow) {
+      navigateToRef.current(target as RouteId, event.targetQuery || undefined);
+    }
+
+    if (event.splitRoute !== undefined) {
+      if (event.splitRoute === "") {
+        setSplitRoute(null);
+      } else if (routes.some((item) => item.id === event.splitRoute)) {
+        setSplitRoute(event.splitRoute as RouteId);
+      }
+    }
+
+    if (event.gpuAction && event.gpuAction.power) {
+      setPendingGpuAction({
+        id: event.opId,
+        power: event.gpuAction.power,
+        target: event.gpuAction.target,
+      });
+    }
+
+    if (event.phase === "completed" || event.gpuAction || (event.refreshScopes?.length ?? 0) > 0) {
+      const scopes = event.refreshScopes ?? [];
+      if (scopes.includes("jobs") || scopes.includes("workspace")) {
+        void refreshJobs().catch(() => undefined);
+      }
+      if (scopes.includes("workspace")) {
+        void refreshWorkspace().catch(() => undefined);
+      }
+      notifyAgentPageSubscribers(event);
+    }
+  }, [refreshJobs, refreshRecentWorkspaces, refreshWorkspace]);
+
+  useEffect(() => {
+    return subscribeAgentCommands(handleAgentSyncEvent);
+  }, [handleAgentSyncEvent]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    void desktopIpc.liveReportUiState(active, splitRoute, agentAutoFollow).catch(() => undefined);
+  }, [active, splitRoute, agentAutoFollow]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    void import("@tauri-apps/api/event")
+      .then(async ({ listen }) => {
+        if (disposed) return;
+        const u0 = await listen<AgentSyncEvent>("dataforge:agent-sync", (event) => {
+          if (event.payload) handleAgentSyncEvent(event.payload);
+        });
+        const u1 = await listen<{ dragging?: boolean }>("dataforge:drag-state", (event) => {
+          setIsDraggingFile(Boolean(event.payload?.dragging));
+        });
+        const u2 = await listen<DroppedFileEventPayload>("dataforge:file-dropped", async (event) => {
+          setIsDraggingFile(false);
+          const payload = event.payload;
+          if (!payload) return;
+          if (!workspaceValidRef.current) {
+            pushToast({ kind: "warning", title: t("drop.needWorkspace") });
+            appendOutput({ level: "warn", source: "drop", message: t("drop.needWorkspace") });
+            return;
+          }
+          if (payload.kind === "unsupported") {
+            const msg = t("drop.unsupported", { name: payload.displayName });
+            pushToast({ kind: "warning", title: msg });
+            appendOutput({ level: "warn", source: "drop", message: msg });
+            return;
+          }
+          try {
+            if (payload.kind === "source") {
+              const selected = await desktopIpc.acceptDroppedSource();
+              if (!selected) return;
+              setSelectedFile(selected);
+              setSourceResult(null);
+              const prof = await desktopIpc.listProfiles();
+              setProfiles(prof.profiles);
+              setSelectedProfile(prof.profiles.find((item) => item.available)?.id ?? "");
+              navigateTo("sources");
+              const msg = t("drop.sourceReady", { name: selected.displayName });
+              pushToast({ kind: "success", title: msg });
+              appendOutput({ level: "success", source: "drop", message: msg });
+            } else if (payload.kind === "pairs") {
+              const imported = await desktopIpc.importDroppedPairs();
+              if (!imported) return;
+              setSftImportResult(imported);
+              setSftImportNonce((n) => n + 1);
+              if (activeRouteRef.current !== "studio") {
+                navigateTo("sources");
+              }
+              const msg = t("drop.pairsImported", {
+                count: imported.accepted_count,
+                name: imported.display_name || payload.displayName,
+              });
+              pushToast({ kind: "success", title: msg });
+              appendOutput({ level: "success", source: "drop", message: msg });
+            } else if (payload.kind === "weights") {
+              const weights = await desktopIpc.acceptDroppedWeights();
+              if (!weights) return;
+              setDroppedWeights(weights);
+              navigateTo("eval");
+              const msg = t("drop.weightsReady", { name: weights.displayName });
+              pushToast({ kind: "success", title: msg });
+              appendOutput({ level: "success", source: "drop", message: msg });
+            }
+          } catch (error) {
+            const detail = error instanceof DesktopIpcError ? error.diagnostic.code : undefined;
+            pushToast({ kind: "error", title: t("common.error.action"), detail });
+            appendOutput({ level: "error", source: "drop", message: detail ?? t("common.error.action") });
+          }
+        });
+        if (disposed) {
+          u0();
+          u1();
+          u2();
+        } else {
+          unlisteners.push(u0, u1, u2);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) unlisten();
+    };
+  }, [t, handleAgentSyncEvent]);
+
   const link = (id: RouteId) => `#/${id}`;
   const closedRoutes = routes.filter((item) => !openTabs.includes(item.id));
   const tabMenuRoutes = closedRoutes.length > 0 ? closedRoutes : routes;
 
-  function navigateTo(id: RouteId) {
-    window.location.hash = `#/${id}`;
+  function navigateTo(id: RouteId, query?: string) {
+    window.location.hash = query ? `#/${id}?${query}` : `#/${id}`;
     setActive(id);
     setOpenTabs((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    setSplitRoute((prev) => (prev === id ? defaultSplitFor(id) : prev));
     setTabMenuOpen(false);
+    setBreadcrumbMenuOpen(false);
+  }
+  navigateToRef.current = navigateTo;
+
+  function toggleSplitView() {
+    setSplitRoute((prev) => (prev ? null : defaultSplitFor(active)));
+  }
+
+  function startSplitResize(event: ReactMouseEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setIsResizing(true);
+    const onMove = (moveEvent: MouseEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = (moveEvent.clientX - rect.left) / rect.width;
+      setSplitRatio(clampNumber(Math.round(ratio * 100) / 100, 0.28, 0.72));
+    };
+    const onUp = () => {
+      setIsResizing(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
   }
 
   function closeTab(id: RouteId) {
@@ -469,26 +1050,54 @@ function AppShell() {
     }
   }
 
+  function resetWorkspaceSessionState() {
+    setJobs([]);
+    setSelectedFile(null);
+    setProfiles([]);
+    setSourceResult(null);
+    setSftImportResult(null);
+    setUrlInspection(null);
+    setUrlProfiles([]);
+    setSelectedUrlProfile("");
+    clearStudioDrafts();
+  }
+
   async function chooseWorkspace(intent?: "open" | "create") {
+    setRecentMenuOpen(false);
     setWorkspaceIntent(intent ?? null);
     await runAction(async () => {
       const result = await desktopIpc.selectWorkspace();
       setWorkspace(result);
-      setJobs([]);
-      setSelectedFile(null);
-      setProfiles([]);
-      setSourceResult(null);
-      setSftImportResult(null);
-      setUrlInspection(null);
-      setUrlProfiles([]);
-      setSelectedUrlProfile("");
+      resetWorkspaceSessionState();
       if (result.state === "valid") {
         if (onboardingStep) setOnboardingStep("readiness");
         const recent = await desktopIpc.listRecentJobs();
-        setJobs(recent.jobs);
+        setJobs(Array.isArray(recent?.jobs) ? recent.jobs : []);
+        const wsName = result.displayName ?? t("status.workspaceReady");
+        pushToast({ kind: "success", title: t("toast.workspaceSwitched", { name: wsName }) });
+        appendOutput({ level: "success", source: "workspace", message: t("toast.workspaceSwitched", { name: wsName }) });
       } else if (onboardingStep) {
         setOnboardingStep("workspace");
       }
+      await refreshRecentWorkspaces();
+    });
+  }
+
+  async function switchRecentWorkspace(id: string) {
+    setRecentMenuOpen(false);
+    await runAction(async () => {
+      const result = await desktopIpc.workspaceSelectRecent(id);
+      setWorkspace(result);
+      resetWorkspaceSessionState();
+      if (result.state === "valid") {
+        setOnboardingStep(null);
+        const recent = await desktopIpc.listRecentJobs();
+        setJobs(Array.isArray(recent?.jobs) ? recent.jobs : []);
+        const wsName = result.displayName ?? t("status.workspaceReady");
+        pushToast({ kind: "success", title: t("toast.workspaceSwitched", { name: wsName }) });
+        appendOutput({ level: "success", source: "workspace", message: t("toast.workspaceSwitched", { name: wsName }) });
+      }
+      await refreshRecentWorkspaces();
     });
   }
 
@@ -499,8 +1108,28 @@ function AppShell() {
       if (result.state === "valid") {
         if (onboardingStep) setOnboardingStep("readiness");
         const recent = await desktopIpc.listRecentJobs();
-        setJobs(recent.jobs);
+        setJobs(Array.isArray(recent?.jobs) ? recent.jobs : []);
+        const wsName = result.displayName ?? t("status.workspaceReady");
+        pushToast({ kind: "success", title: t("toast.workspaceSwitched", { name: wsName }) });
+        appendOutput({ level: "success", source: "workspace", message: t("toast.workspaceSwitched", { name: wsName }) });
       }
+      await refreshRecentWorkspaces();
+    });
+  }
+
+  async function clearRememberedWorkspace() {
+    setRecentMenuOpen(false);
+    await runAction(async () => {
+      const result = await desktopIpc.clearWorkspace();
+      setWorkspace(result);
+      resetWorkspaceSessionState();
+      if (activeRouteRef.current === "home") {
+        setOnboardingStep("workspace");
+      }
+      await refreshRecentWorkspaces();
+      const msg = t("workspace.recoveryCleared");
+      pushToast({ kind: "info", title: msg });
+      appendOutput({ level: "info", source: "workspace", message: msg });
     });
   }
 
@@ -521,6 +1150,13 @@ function AppShell() {
       const imported = await desktopIpc.studioImportPairsFile();
       if (imported) {
         setSftImportResult(imported);
+        setSftImportNonce((n) => n + 1);
+        const msg = t("drop.pairsImported", {
+          count: imported.accepted_count,
+          name: imported.display_name,
+        });
+        pushToast({ kind: "success", title: msg });
+        appendOutput({ level: "success", source: "import", message: msg });
       }
     });
   }
@@ -554,6 +1190,8 @@ function AppShell() {
       setSourceResult(imported);
       await desktopIpc.submitJob(imported.materializationId, selectedUrlProfile);
       await refreshJobs();
+      pushToast({ kind: "success", title: t("toast.jobSubmitted") });
+      appendOutput({ level: "success", source: "jobs", message: `${t("toast.jobSubmitted")} (${selectedUrlProfile})` });
       window.location.hash = "#/jobs";
     });
   }
@@ -565,6 +1203,8 @@ function AppShell() {
       setSourceResult(imported);
       await desktopIpc.submitJob(imported.materializationId, selectedProfile);
       await refreshJobs();
+      pushToast({ kind: "success", title: t("toast.jobSubmitted") });
+      appendOutput({ level: "success", source: "jobs", message: `${t("toast.jobSubmitted")} (${selectedProfile})` });
       window.location.hash = "#/jobs";
     });
   }
@@ -575,11 +1215,307 @@ function AppShell() {
       else if (operation === "resume") await desktopIpc.resumeJob(jobId);
       else await desktopIpc.retryJob(jobId);
       await refreshJobs();
+      const msg = t("toast.jobUpdated", { state: operation });
+      pushToast({ kind: "info", title: msg });
+      appendOutput({ level: "info", source: "jobs", message: `${msg} · ${jobId}` });
     });
   }
 
+  function startSidebarResize(event: ReactMouseEvent<HTMLDivElement>) {
+    if (sidebarCollapsed) return;
+    event.preventDefault();
+    setIsResizing(true);
+    const onMove = (moveEvent: MouseEvent) => {
+      setSidebarWidth(clampNumber(moveEvent.clientX, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+    };
+    const onUp = () => {
+      setIsResizing(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  function startPanelResize(event: ReactMouseEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setIsResizing(true);
+    const onMove = (moveEvent: MouseEvent) => {
+      const nextHeight = window.innerHeight - 24 - moveEvent.clientY;
+      setPanelHeight(clampNumber(nextHeight, MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT));
+    };
+    const onUp = () => {
+      setIsResizing(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
+
+  const runningJobCount = jobs.filter((job) => job.state === "running" || job.state === "queued").length;
+
+  const paletteCommands = useMemo<CommandPaletteItem[]>(() => {
+    const navGroup = t("palette.groupNavigation");
+    const wsGroup = t("palette.groupWorkspace");
+    const wbGroup = t("palette.groupWorkbench");
+    const actGroup = t("palette.groupActions");
+    const readyForActions = workspace.state === "valid" && backend.state === "connected";
+
+    const items: CommandPaletteItem[] = routes.map((item) => ({
+      id: `nav:${item.id}`,
+      group: navGroup,
+      label: t(routeKeys[item.id].label),
+      keywords: `${item.id} ${item.label}`,
+      run: () => navigateTo(item.id),
+    }));
+
+    items.push({
+      id: "ws:open",
+      group: wsGroup,
+      label: t("statusbar.openOtherWorkspace"),
+      keywords: "workspace folder open",
+      disabled: backend.state !== "connected",
+      run: () => void chooseWorkspace("open"),
+    });
+
+    for (const recent of recentWorkspaces) {
+      items.push({
+        id: `ws:recent:${recent.id}`,
+        group: wsGroup,
+        label: t("palette.switchWorkspaceTo", { name: recent.displayName }),
+        keywords: `workspace ${recent.displayName}`,
+        disabled: backend.state !== "connected",
+        run: () => void switchRecentWorkspace(recent.id),
+      });
+    }
+
+    items.push(
+      {
+        id: "wb:sidebar",
+        group: wbGroup,
+        label: t("palette.toggleSidebar"),
+        keywords: "sidebar collapse",
+        shortcut: "⌘B",
+        run: () => setSidebarCollapsed((prev) => !prev),
+      },
+      {
+        id: "wb:panel",
+        group: wbGroup,
+        label: t("palette.togglePanel"),
+        keywords: "panel output jobs qa terminal",
+        shortcut: "⌘J",
+        run: () => setPanelOpen((prev) => !prev),
+      },
+      {
+        id: "wb:terminal",
+        group: wbGroup,
+        label: t("palette.openTerminal"),
+        keywords: "cli terminal dforge command shell",
+        shortcut: "⌘`",
+        run: () => {
+          setPanelTab("terminal");
+          setPanelOpen(true);
+        },
+      },
+      {
+        id: "wb:closeTab",
+        group: wbGroup,
+        label: t("palette.closeTab"),
+        keywords: "tab close",
+        disabled: openTabs.length <= 1,
+        run: () => closeTab(active),
+      },
+      {
+        id: "wb:split",
+        group: wbGroup,
+        label: t("palette.splitView"),
+        keywords: "split pane view compare",
+        shortcut: "⌘\\",
+        disabled: showingOnboarding,
+        run: toggleSplitView,
+      },
+      {
+        id: "wb:theme",
+        group: wbGroup,
+        label: t("palette.cycleTheme"),
+        keywords: "theme dark light system color",
+        run: cycleTheme,
+      },
+      {
+        id: "wb:lang",
+        group: wbGroup,
+        label: t("palette.toggleLanguage"),
+        keywords: "language english vietnamese i18n",
+        run: toggleLanguage,
+      },
+      {
+        id: "act:probe",
+        group: actGroup,
+        label: t("palette.runProbe"),
+        keywords: "probe gpu hardware python local",
+        disabled: !readyForActions,
+        run: async () => {
+          try {
+            const probe = await desktopIpc.studioLocalProbe();
+            const summary = `${probe.cuda_device_name ?? probe.accelerator} · ${probe.system_ram_gb ?? "?"} GB RAM`;
+            pushToast({ kind: "success", title: t("toast.probeComplete"), detail: summary });
+            appendOutput({ level: "success", source: "probe", message: summary });
+            navigateTo("studio");
+          } catch (error) {
+            const code = error instanceof DesktopIpcError ? error.diagnostic.code : undefined;
+            pushToast({ kind: "error", title: t("common.error.action"), detail: code });
+            appendOutput({ level: "error", source: "probe", message: code ?? t("common.error.action") });
+          }
+        },
+      },
+      {
+        id: "act:doctor",
+        group: actGroup,
+        label: t("palette.runDoctor"),
+        keywords: "diagnostics doctor check health",
+        disabled: !readyForActions,
+        run: async () => {
+          try {
+            const doctor = await desktopIpc.diagnosticDoctor();
+            const passed = doctor.reports.filter((report) => report.ok).length;
+            const title = t("toast.doctorComplete", { passed });
+            pushToast({ kind: "info", title });
+            appendOutput({ level: "info", source: "doctor", message: title });
+            navigateTo("diagnostics");
+          } catch (error) {
+            const code = error instanceof DesktopIpcError ? error.diagnostic.code : undefined;
+            pushToast({ kind: "error", title: t("common.error.action"), detail: code });
+            appendOutput({ level: "error", source: "doctor", message: code ?? t("common.error.action") });
+          }
+        },
+      },
+      {
+        id: "act:jobs",
+        group: actGroup,
+        label: t("palette.refreshJobs"),
+        keywords: "jobs refresh",
+        disabled: !readyForActions,
+        run: async () => {
+          await refreshJobs();
+          appendOutput({ level: "info", source: "jobs", message: t("palette.refreshJobs") });
+        },
+      },
+      {
+        id: "act:update",
+        group: actGroup,
+        label: t("palette.checkUpdates"),
+        keywords: "update version upgrade settings",
+        run: () => navigateTo("settings"),
+      },
+    );
+
+    if (paletteEntities.length > 0) {
+      items.push(...paletteEntities);
+    }
+
+    return items;
+  }, [active, backend.state, language, openTabs.length, paletteEntities, recentWorkspaces, showingOnboarding, t, workspace.state]);
+
+  function renderRouteBody(targetRouteId: RouteId) {
+    const targetRoute = routes.find((item) => item.id === targetRouteId) ?? routes[0];
+    if (targetRouteId === "home") {
+      if (!workspaceLoaded) {
+        return <div className="empty-inline" role="status" aria-live="polite">{t("onboarding.connecting")}</div>;
+      }
+      if (onboardingStep) {
+        return (
+          <OnboardingPage
+            step={onboardingStep}
+            backend={backend}
+            workspace={workspace}
+            workspaceIntent={workspaceIntent}
+            recentWorkspaces={recentWorkspaces}
+            busy={busy}
+            onBegin={() => setOnboardingStep("workspace")}
+            onChooseWorkspace={chooseWorkspace}
+            onInitializeWorkspace={initializeWorkspace}
+            onClearWorkspace={() => void clearRememberedWorkspace()}
+            onSwitchRecent={(id) => void switchRecentWorkspace(id)}
+            onOpenDataForge={() => setOnboardingStep(null)}
+          />
+        );
+      }
+      return <HomePage go={link} backend={backend} workspace={workspace} jobs={jobs} onChooseWorkspace={chooseWorkspace} onInitializeWorkspace={initializeWorkspace} />;
+    }
+    if (targetRouteId === "sources") {
+      return <SourcesPage workspace={workspace} selectedFile={selectedFile} profiles={profiles} selectedProfile={selectedProfile} sourceResult={sourceResult} sftImportResult={sftImportResult} urlDraft={urlDraft} urlInspection={urlInspection} urlProfiles={urlProfiles} selectedUrlProfile={selectedUrlProfile} busy={busy} onUrlChange={changeUrl} onInspectUrl={inspectUrl} onSelectUrlProfile={setSelectedUrlProfile} onImportUrlAndStart={importUrlAndStart} onChooseWorkspace={chooseWorkspace} onInitializeWorkspace={initializeWorkspace} onChooseSource={chooseSource} onImportSftPairs={importSftPairs} onSelectProfile={setSelectedProfile} onImportAndStart={importAndStart} />;
+    }
+    if (targetRouteId === "jobs") {
+      return <JobsPage jobs={jobs} workspace={workspace} sourceResult={sourceResult} busy={busy} onRefresh={() => runAction(async () => { await refreshWorkspace(); await refreshJobs(); })} onChange={changeJob} />;
+    }
+    if (targetRouteId === "datasets") {
+      return <DatasetsPage ready={workspace.state === "valid" && backend.state === "connected"} />;
+    }
+    if (targetRouteId === "review") {
+      return <ReviewPage ready={workspace.state === "valid" && backend.state === "connected"} />;
+    }
+    if (targetRouteId === "search") {
+      return <SearchPage ready={workspace.state === "valid" && backend.state === "connected"} />;
+    }
+    if (targetRouteId === "export") {
+      return <ExportPage ready={workspace.state === "valid" && backend.state === "connected"} />;
+    }
+    if (targetRouteId === "studio") {
+      return (
+        <ModelStudioPage
+          ready={workspace.state === "valid" && backend.state === "connected"}
+          workspace={workspace}
+          backend={backend}
+          pairsRefreshNonce={sftImportNonce}
+          pendingGpuAction={pendingGpuAction}
+          onConsumePendingGpuAction={(id) =>
+            setPendingGpuAction((prev) => (prev?.id === id ? null : prev))
+          }
+          onChooseWorkspace={chooseWorkspace}
+          onInitializeWorkspace={initializeWorkspace}
+        />
+      );
+    }
+    if (targetRouteId === "eval") {
+      return (
+        <EvalLabPage
+          ready={workspace.state === "valid" && backend.state === "connected"}
+          workspace={workspace}
+          backend={backend}
+          droppedWeights={droppedWeights}
+          onConsumeDroppedWeights={() => setDroppedWeights(null)}
+          onChooseWorkspace={chooseWorkspace}
+          onInitializeWorkspace={initializeWorkspace}
+        />
+      );
+    }
+    if (targetRouteId === "settings") {
+      return (
+        <SettingsPage
+          theme={theme}
+          setTheme={setTheme}
+          language={language}
+          setLanguage={setLanguage}
+          liveIpcInfo={liveIpcInfo}
+          agentAutoFollow={agentAutoFollow}
+          onToggleAutoFollow={(next) => {
+            setAgentAutoFollow(next);
+            if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+              void desktopIpc.liveSetAutoFollow(next).catch(() => undefined);
+            }
+          }}
+        />
+      );
+    }
+    if (targetRouteId === "diagnostics") {
+      return <DiagnosticsPage backend={backend} workspace={workspace} />;
+    }
+    return <EmptyPage route={targetRoute} />;
+  }
+
   return (
-    <div className={`desktop-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+    <div className={`desktop-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}${isResizing ? " is-resizing" : ""}`}>
       <aside className={`sidebar${sidebarCollapsed ? " collapsed" : ""}`} aria-label={t("app.localWorkspace")}>
         <a className="brand" href={link("home")} aria-label={t("nav.overview")}>
           <span className="brand-mark" aria-hidden="true"><Icon name="brand" size={16} /></span>
@@ -588,14 +1524,6 @@ function AppShell() {
           </span>
         </a>
 
-        <div className={`connection-card connection-${backend.state}`} role="status" aria-live="polite">
-          <span className="connection-icon"><span className="connection-dot" /></span>
-          <span className="connection-copy">
-            <strong>{serviceStateLabel(backend.state, t)}</strong>
-            <span>{backend.state === "connected" ? workspace.state === "valid" ? workspace.displayName ?? t("status.workspaceReady") : workspaceStateLabel(workspace.state, t) : t("status.openDiagnostics")}</span>
-          </span>
-        </div>
-
         <nav className="primary-nav" aria-label={t("app.mainNavigation")}>
           {(["start", "step1", "step2", "step3", "system"] as const).map((group) => {
             const groupRoutes = routes.filter((item) => item.stepGroup === group);
@@ -603,33 +1531,62 @@ function AppShell() {
             return (
               <div className="nav-group" key={group}>
                 <h2 className="nav-heading">{title}</h2>
-                {groupRoutes.map((item) => (
-                  <a
-                    key={item.id}
-                    className={`nav-link${item.secondary ? " nav-link-secondary" : ""}${active === item.id ? " active" : ""}`}
-                    href={link(item.id)}
-                    aria-current={active === item.id ? "page" : undefined}
-                  >
-                    {item.stepNumber
-                      ? <span className="nav-step-badge" aria-hidden="true">{item.stepNumber}</span>
-                      : <Icon name={item.icon} />}
-                    <span>{t(routeKeys[item.id].label)}</span>
-                    {active === item.id && <span className="nav-active-mark" aria-hidden="true" />}
-                  </a>
-                ))}
+                {groupRoutes.map((item) => {
+                  const label = t(routeKeys[item.id].label);
+                  const tooltip = item.stepNumber
+                    ? `${t("nav.stepPrefix", { n: item.stepNumber })} · ${label}`
+                    : label;
+                  return (
+                    <a
+                      key={item.id}
+                      className={`nav-link${item.secondary ? " nav-link-secondary" : ""}${active === item.id ? " active" : ""}`}
+                      href={link(item.id)}
+                      title={tooltip}
+                      data-tooltip={sidebarCollapsed ? tooltip : undefined}
+                      aria-current={active === item.id ? "page" : undefined}
+                    >
+                      {sidebarCollapsed ? (
+                        <>
+                          <Icon name={item.icon} size={17} />
+                          {item.stepNumber && (
+                            <span className="nav-step-pill" aria-hidden="true">{item.stepNumber}</span>
+                          )}
+                        </>
+                      ) : item.stepNumber ? (
+                        <span className="nav-step-badge" aria-hidden="true">{item.stepNumber}</span>
+                      ) : (
+                        <Icon name={item.icon} />
+                      )}
+                      <span className="nav-link-label">{label}</span>
+                      {active === item.id && <span className="nav-active-mark" aria-hidden="true" />}
+                    </a>
+                  );
+                })}
               </div>
             );
           })}
         </nav>
 
-        <div className="sidebar-bottom">
-          <div className="sidebar-footer">
-            <span className="footer-mark">DF</span>
-            <span>{t("app.desktopShell")} <span className="version-label">0.1</span></span>
-            <span className="footer-spacer" />
-            <span className="footer-state">{t("app.shellReady")}</span>
-          </div>
-        </div>
+        {!sidebarCollapsed && (
+          <div
+            className="sidebar-sash"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("workbench.resizeSidebar")}
+            tabIndex={0}
+            onMouseDown={startSidebarResize}
+            onDoubleClick={() => setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowRight") {
+                event.preventDefault();
+                setSidebarWidth((prev) => clampNumber(prev + 12, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+              } else if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                setSidebarWidth((prev) => clampNumber(prev - 12, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
+              }
+            }}
+          />
+        )}
       </aside>
 
       <main className="main-panel">
@@ -650,7 +1607,21 @@ function AppShell() {
               const tabRoute = routes.find((item) => item.id === tabId) ?? routes[0];
               const tabLabel = t(routeKeys[tabId].label);
               return (
-                <div key={tabId} className={`editor-tab${active === tabId ? " active" : ""}`}>
+                <div
+                  key={tabId}
+                  className={`editor-tab${active === tabId ? " active" : ""}`}
+                  onMouseDown={(event) => {
+                    if (event.button === 1 && openTabs.length > 1) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1 && openTabs.length > 1) {
+                      event.preventDefault();
+                      closeTab(tabId);
+                    }
+                  }}
+                >
                   <button
                     type="button"
                     role="tab"
@@ -709,8 +1680,57 @@ function AppShell() {
           </div>
 
           <div className="topbar-right">
-            <span className="local-badge"><span aria-hidden="true" />{t("app.localWorkspace")}</span>
-            <span className="topbar-divider" aria-hidden="true" />
+            {(liveIpcInfo?.active || agentActivity !== null || !agentAutoFollow) && (
+              <div
+                className={`agent-live-pill${agentActivity?.active ? " is-active" : ""}`}
+                title={agentActivity ? `${agentActivity.actor} · ${agentActivity.summary}` : t("live.autoFollowTitle")}
+              >
+                <span className="agent-live-dot" aria-hidden="true" />
+                <span className="agent-live-label">
+                  {agentActivity
+                    ? t("live.agentBusy", { actor: agentActivity.actor, method: agentActivity.method })
+                    : t("live.cliBadge")}
+                </span>
+                <button
+                  type="button"
+                  className={`agent-follow-btn${agentAutoFollow ? " on" : ""}`}
+                  aria-pressed={agentAutoFollow}
+                  title={t("live.autoFollowTitle")}
+                  onClick={() => {
+                    const next = !agentAutoFollow;
+                    agentAutoFollowRef.current = next;
+                    setAgentAutoFollow(next);
+                    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+                      void desktopIpc.liveSetAutoFollow(next).catch(() => undefined);
+                    }
+                  }}
+                >
+                  {agentAutoFollow ? t("live.autoFollowOn") : t("live.autoFollowOff")}
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              className={`editor-tab-split${splitRoute ? " active" : ""}`}
+              aria-label={t("workbench.splitView")}
+              aria-pressed={splitRoute !== null}
+              title="⌘\\"
+              disabled={showingOnboarding}
+              onClick={toggleSplitView}
+            >
+              <Icon name="split" size={14} />
+            </button>
+            <button
+              type="button"
+              className="command-palette-trigger"
+              aria-label={t("palette.title")}
+              title="⌘K"
+              onClick={() => setPaletteOpen(true)}
+            >
+              <Icon name="search" size={13} />
+              <span>{t("palette.trigger")}</span>
+              <kbd>⌘K</kbd>
+            </button>
             <button
               type="button"
               className="topbar-settings"
@@ -723,110 +1743,258 @@ function AppShell() {
         </header>
 
         <div className="breadcrumb-bar" aria-label={t("app.currentLocation")}>
-          <div className="breadcrumb">
+          <div className="breadcrumb" ref={breadcrumbMenuRef}>
             <span>DataForge</span>
             <Icon name="chevron" size={12} />
             <span>{t(stepGroupHeadings[route.stepGroup])}</span>
             <Icon name="chevron" size={12} />
-            <strong>{routeLabel}</strong>
+            <div className="breadcrumb-jump-wrap">
+              <button
+                type="button"
+                className="breadcrumb-jump-btn"
+                aria-expanded={breadcrumbMenuOpen}
+                aria-haspopup="menu"
+                aria-label={t("workbench.breadcrumbJump")}
+                onClick={() => setBreadcrumbMenuOpen((prev) => !prev)}
+              >
+                <strong>{routeLabel}</strong>
+                <span aria-hidden="true">▾</span>
+              </button>
+              {breadcrumbMenuOpen && (
+                <div className="editor-tab-menu breadcrumb-jump-menu" role="menu" aria-label={t("workbench.breadcrumbJump")}>
+                  {routes.map((item) => (
+                    <button
+                      key={`crumb-${item.id}`}
+                      type="button"
+                      role="menuitem"
+                      className={`editor-tab-menu-item${active === item.id ? " active" : ""}`}
+                      onClick={() => navigateTo(item.id)}
+                    >
+                      {item.stepNumber
+                        ? <span className="nav-step-badge" aria-hidden="true">{item.stepNumber}</span>
+                        : <Icon name={item.icon} size={13} />}
+                      <span>{t(routeKeys[item.id].label)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
-          {workspace.state === "valid" && workspace.displayName && (
-            <span className="topbar-workspace-pill">{workspace.displayName}</span>
+        </div>
+
+        <div className={splitRoute && !showingOnboarding ? "split-workspace" : "page-scroll-wrap"} ref={splitContainerRef}>
+          <div
+            className="page-scroll"
+            style={splitRoute && !showingOnboarding ? { flex: `0 0 ${splitRatio * 100}%` } : undefined}
+          >
+            <section className="page-heading">
+              <div>
+                {showingOnboarding && <div className="eyebrow">{t("onboarding.gettingStarted")}</div>}
+                <h1 ref={headingRef} tabIndex={-1}>{showingOnboarding ? onboardingStep === "welcome" ? t("onboarding.welcome") : onboardingStep === "workspace" ? t("onboarding.chooseWorkspace") : t("onboarding.systemCheck") : route.id === "home" ? t("home.title") : routeLabel}</h1>
+                <p className="page-subtitle">{showingOnboarding ? t("onboarding.subtitle") : t(routeKeys[route.id].description)}</p>
+              </div>
+              <div className="page-heading-actions">
+                <button className="help-trigger" type="button" aria-label={t("help.open")} title={t("help.open")} onClick={() => setHelpOpen(true)}>?</button>
+              </div>
+            </section>
+
+            <ContextHelpDialog route={helpRoute} open={helpOpen} onClose={closeHelp} />
+
+            {!showingOnboarding && workspace.state === "valid" && (["sources", "jobs", "datasets", "review", "studio", "eval"] as RouteId[]).includes(route.id) && (
+              <FineTuneStepper active={route.id} go={link} />
+            )}
+
+            {actionError && <div className="action-error" role="alert">{actionError}</div>}
+
+            {!showingOnboarding && workspaceLoaded && backend.state === "connected" && (workspace.state === "invalid" || workspace.state === "version_mismatch") && route.id !== "settings" && route.id !== "diagnostics" && (
+              <WorkspaceRecoveryCard
+                workspace={workspace}
+                recentWorkspaces={recentWorkspaces}
+                busy={busy}
+                backendReady={backend.state === "connected"}
+                onChooseWorkspace={() => void chooseWorkspace("open")}
+                onInitializeWorkspace={() => void initializeWorkspace()}
+                onClearWorkspace={() => void clearRememberedWorkspace()}
+                onSwitchRecent={(id) => void switchRecentWorkspace(id)}
+              />
+            )}
+
+            <PaneErrorBoundary
+              scope="pane"
+              resetKey={`${route.id}:${workspace.state}:${workspace.displayName ?? ""}`}
+              onReturnHome={() => navigateTo("home")}
+            >
+              <Suspense fallback={<div className="pane-loading" role="status" aria-live="polite">{t("resilience.loadingView")}</div>}>
+                {renderRouteBody(route.id)}
+              </Suspense>
+            </PaneErrorBoundary>
+          </div>
+
+          {splitRoute && !showingOnboarding && (
+            <>
+              <div
+                className="split-sash"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t("workbench.splitView")}
+                tabIndex={0}
+                onMouseDown={startSplitResize}
+                onDoubleClick={() => setSplitRatio(0.5)}
+                onKeyDown={(event) => {
+                  if (event.key === "ArrowRight") {
+                    event.preventDefault();
+                    setSplitRatio((prev) => clampNumber(Math.round((prev + 0.04) * 100) / 100, 0.28, 0.72));
+                  } else if (event.key === "ArrowLeft") {
+                    event.preventDefault();
+                    setSplitRatio((prev) => clampNumber(Math.round((prev - 0.04) * 100) / 100, 0.28, 0.72));
+                  }
+                }}
+              />
+              <div className="page-scroll split-secondary-pane" data-testid="split-secondary-pane">
+                <div className="split-pane-header">
+                  <select
+                    className="split-pane-select"
+                    aria-label={t("workbench.splitView")}
+                    value={splitRoute}
+                    onChange={(e) => {
+                      const nextId = e.currentTarget.value as RouteId;
+                      if (nextId === active) return;
+                      setSplitRoute(nextId);
+                    }}
+                  >
+                    {routes.map((item) => (
+                      <option key={`split-${item.id}`} value={item.id} disabled={item.id === active}>
+                        {item.stepNumber ? `${item.stepNumber}. ` : ""}{t(routeKeys[item.id].label)}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="split-pane-actions">
+                    <button
+                      type="button"
+                      className="bottom-panel-btn"
+                      aria-label={t("workbench.swapSplit")}
+                      title={t("workbench.swapSplit")}
+                      onClick={() => {
+                        const prevPrimary = active;
+                        const prevSecondary = splitRoute;
+                        setSplitRoute(prevPrimary);
+                        setActive(prevSecondary);
+                        window.location.hash = `#/${prevSecondary}`;
+                        setOpenTabs((prev) => (prev.includes(prevSecondary) ? prev : [...prev, prevSecondary]));
+                      }}
+                    >
+                      ⇄
+                    </button>
+                    <button
+                      type="button"
+                      className="bottom-panel-btn"
+                      aria-label={t("workbench.closeSplit")}
+                      title={t("workbench.closeSplit")}
+                      onClick={() => setSplitRoute(null)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+                <PaneErrorBoundary
+                  scope="split"
+                  resetKey={`${splitRoute}:${workspace.state}:${workspace.displayName ?? ""}`}
+                  onReturnHome={() => setSplitRoute(null)}
+                >
+                  <Suspense fallback={<div className="pane-loading" role="status" aria-live="polite">{t("resilience.loadingView")}</div>}>
+                    {renderRouteBody(splitRoute)}
+                  </Suspense>
+                </PaneErrorBoundary>
+              </div>
+            </>
           )}
         </div>
 
-        <div className="page-scroll">
-          <section className="page-heading">
-            <div>
-              <div className="eyebrow">{showingOnboarding ? t("onboarding.gettingStarted") : route.group === "workspace" ? t("group.yourWorkspace") : route.group === "data" ? t("group.dataWorkflow") : t("group.preferences")}</div>
-              <h1 ref={headingRef} tabIndex={-1}>{showingOnboarding ? onboardingStep === "welcome" ? t("onboarding.welcome") : onboardingStep === "workspace" ? t("onboarding.chooseWorkspace") : t("onboarding.systemCheck") : route.id === "home" ? t("home.title") : routeLabel}</h1>
-              <p className="page-subtitle">{showingOnboarding ? t("onboarding.subtitle") : t(routeKeys[route.id].description)}</p>
-            </div>
-            <div className="page-heading-actions">
-              <button className="help-trigger" type="button" aria-label={t("help.open")} title={t("help.open")} onClick={() => setHelpOpen(true)}>?</button>
-            </div>
-          </section>
-
-          <ContextHelpDialog route={helpRoute} open={helpOpen} onClose={closeHelp} />
-
-          {!showingOnboarding && workspace.state === "valid" && (["sources", "jobs", "datasets", "review", "studio", "eval"] as RouteId[]).includes(route.id) && (
-            <FineTuneStepper active={route.id} go={link} />
-          )}
-
-          {actionError && <div className="action-error" role="alert">{actionError}</div>}
-
-          {route.id === "home" ? !workspaceLoaded ? (
-            <div className="empty-inline" role="status" aria-live="polite">{t("onboarding.connecting")}</div>
-          ) : onboardingStep ? (
-            <OnboardingPage
-              step={onboardingStep}
-              backend={backend}
-              workspace={workspace}
-              workspaceIntent={workspaceIntent}
-              busy={busy}
-              onBegin={() => setOnboardingStep("workspace")}
-              onChooseWorkspace={chooseWorkspace}
-              onInitializeWorkspace={initializeWorkspace}
-              onOpenDataForge={() => setOnboardingStep(null)}
-            />
-          ) : (
-            <HomePage go={link} backend={backend} workspace={workspace} jobs={jobs} onChooseWorkspace={chooseWorkspace} onInitializeWorkspace={initializeWorkspace} />
-          ) : route.id === "sources" ? (
-            <SourcesPage workspace={workspace} selectedFile={selectedFile} profiles={profiles} selectedProfile={selectedProfile} sourceResult={sourceResult} sftImportResult={sftImportResult} urlDraft={urlDraft} urlInspection={urlInspection} urlProfiles={urlProfiles} selectedUrlProfile={selectedUrlProfile} busy={busy} onUrlChange={changeUrl} onInspectUrl={inspectUrl} onSelectUrlProfile={setSelectedUrlProfile} onImportUrlAndStart={importUrlAndStart} onChooseWorkspace={chooseWorkspace} onInitializeWorkspace={initializeWorkspace} onChooseSource={chooseSource} onImportSftPairs={importSftPairs} onSelectProfile={setSelectedProfile} onImportAndStart={importAndStart} />
-          ) : route.id === "jobs" ? (
-            <JobsPage jobs={jobs} workspace={workspace} sourceResult={sourceResult} busy={busy} onRefresh={() => runAction(async () => { await refreshWorkspace(); await refreshJobs(); })} onChange={changeJob} />
-          ) : route.id === "datasets" ? (
-            <DatasetsPage ready={workspace.state === "valid" && backend.state === "connected"} />
-          ) : route.id === "review" ? (
-            <ReviewPage ready={workspace.state === "valid" && backend.state === "connected"} />
-          ) : route.id === "search" ? (
-            <SearchPage ready={workspace.state === "valid" && backend.state === "connected"} />
-          ) : route.id === "export" ? (
-            <ExportPage ready={workspace.state === "valid" && backend.state === "connected"} />
-          ) : route.id === "studio" ? (
-            <ModelStudioPage
-              ready={workspace.state === "valid" && backend.state === "connected"}
-              workspace={workspace}
-              backend={backend}
-              onChooseWorkspace={chooseWorkspace}
-              onInitializeWorkspace={initializeWorkspace}
-            />
-          ) : route.id === "eval" ? (
-            <EvalLabPage
-              ready={workspace.state === "valid" && backend.state === "connected"}
-              workspace={workspace}
-              backend={backend}
-              onChooseWorkspace={chooseWorkspace}
-              onInitializeWorkspace={initializeWorkspace}
-            />
-          ) : route.id === "settings" ? (
-            <SettingsPage theme={theme} setTheme={setTheme} language={language} setLanguage={setLanguage} />
-          ) : route.id === "diagnostics" ? (
-            <DiagnosticsPage backend={backend} workspace={workspace} />
-          ) : (
-            <EmptyPage route={route} />
-          )}
-
-          <footer className="page-footer">
-            <span>DataForge Desktop</span><span className="footer-separator">·</span>
-            <span>{t("app.localInterface")}</span><span className="footer-spacer" />
-            <span className="footer-copyright">{t("app.builtForFocusedWork")}</span>
-          </footer>
-        </div>
+        <BottomPanel
+          open={panelOpen}
+          activeTab={panelTab}
+          onSelectTab={setPanelTab}
+          onClose={() => setPanelOpen(false)}
+          onResizeStart={startPanelResize}
+          onResetHeight={() => setPanelHeight(DEFAULT_PANEL_HEIGHT)}
+          onAdjustHeight={(delta) =>
+            setPanelHeight((prev) => clampNumber(prev + delta, MIN_PANEL_HEIGHT, MAX_PANEL_HEIGHT))
+          }
+          jobs={jobs}
+          workspaceReady={workspace.state === "valid" && backend.state === "connected"}
+          onNavigate={(targetRoute, query) => navigateTo(targetRoute, query)}
+          onChangeJob={(jobId, op) => void changeJob(jobId, op)}
+          agentAutoFollow={agentAutoFollow}
+          onToggleAutoFollow={() => {
+            const next = !agentAutoFollow;
+            agentAutoFollowRef.current = next;
+            setAgentAutoFollow(next);
+            if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+              void desktopIpc.liveSetAutoFollow(next).catch(() => undefined);
+            }
+          }}
+          onRunCliCommand={(command, mode) => desktopIpc.cliRunCommand(command, mode, agentAutoFollow)}
+        />
 
         <div className="statusbar">
           <div className="statusbar-left">
-            <button
-              type="button"
-              className={`statusbar-workspace${workspace.state === "valid" ? " is-valid" : ""}`}
-              aria-label={t("statusbar.switchWorkspace")}
-              disabled={backend.state !== "connected"}
-              onClick={() => void chooseWorkspace("open")}
-            >
-              <Icon name="folder" size={12} />
-              <span>{workspace.state === "valid" && workspace.displayName ? workspace.displayName : t("statusbar.noWorkspace")}</span>
-            </button>
-            <span className={`statusbar-engine statusbar-engine-${backend.state}`}>
+            <div className="statusbar-workspace-wrap" ref={recentMenuRef}>
+              <button
+                type="button"
+                className={`statusbar-workspace${workspace.state === "valid" ? " is-valid" : workspace.state === "invalid" || workspace.state === "version_mismatch" ? " is-attention" : ""}`}
+                aria-label={t("statusbar.switchWorkspace")}
+                aria-expanded={recentWorkspaces.length > 0 ? recentMenuOpen : undefined}
+                aria-haspopup={recentWorkspaces.length > 0 ? "menu" : undefined}
+                disabled={backend.state !== "connected"}
+                onClick={() => {
+                  if (recentWorkspaces.length > 0) {
+                    setRecentMenuOpen((prev) => !prev);
+                  } else {
+                    void chooseWorkspace("open");
+                  }
+                }}
+              >
+                <Icon name="folder" size={12} />
+                <span>
+                  {workspace.state === "valid" && workspace.displayName
+                    ? workspace.displayName
+                    : workspace.state === "invalid" || workspace.state === "version_mismatch"
+                      ? workspace.displayName
+                        ? `${workspace.displayName} · !`
+                        : workspaceStateLabel(workspace.state, t)
+                      : t("statusbar.noWorkspace")}
+                </span>
+              </button>
+              {recentMenuOpen && recentWorkspaces.length > 0 && (
+                <div className="statusbar-recent-menu" role="menu" aria-label={t("statusbar.recentWorkspaces")}>
+                  <div className="statusbar-recent-heading">{t("statusbar.recentWorkspaces")}</div>
+                  {recentWorkspaces.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="menuitem"
+                      className={`statusbar-recent-item${item.active ? " active" : ""}`}
+                      disabled={busy}
+                      onClick={() => void switchRecentWorkspace(item.id)}
+                    >
+                      <span>{item.displayName}</span>
+                      {item.active && <span aria-hidden="true">✓</span>}
+                    </button>
+                  ))}
+                  <div className="statusbar-recent-divider" aria-hidden="true" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="statusbar-recent-item"
+                    disabled={busy}
+                    onClick={() => void chooseWorkspace("open")}
+                  >
+                    <span>{t("statusbar.openOtherWorkspace")}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+            <span className={`statusbar-engine statusbar-engine-${backend.state}`} role="status" aria-live="polite">
               <span className="statusbar-dot" aria-hidden="true" />
               {backend.state === "connected"
                 ? t("statusbar.engineConnected")
@@ -834,6 +2002,24 @@ function AppShell() {
                   ? t("statusbar.engineStarting")
                   : t("statusbar.engineAttention")}
             </span>
+            <button
+              type="button"
+              className={`statusbar-panel-toggle${panelOpen ? " active" : ""}`}
+              aria-label={t("panel.toggle")}
+              aria-expanded={panelOpen}
+              title="⌘J"
+              onClick={() => {
+                setPanelOpen((prev) => {
+                  const next = !prev;
+                  if (next && runningJobCount > 0) setPanelTab("jobs");
+                  return next;
+                });
+              }}
+            >
+              <Icon name="panel" size={12} />
+              <span>{t("panel.toggle")}</span>
+              {runningJobCount > 0 && <span className="statusbar-job-badge">{runningJobCount}</span>}
+            </button>
           </div>
           <div className="statusbar-right">
             <button
@@ -856,6 +2042,22 @@ function AppShell() {
           </div>
         </div>
       </main>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={paletteCommands}
+      />
+      <ToastViewport />
+      {isDraggingFile && (
+        <div className="drop-overlay" role="status" aria-live="polite">
+          <div className="drop-overlay-card">
+            <Icon name="source" size={28} />
+            <strong>{t("drop.overlayTitle")}</strong>
+            <span>{t("drop.overlayHint")}</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -951,7 +2153,9 @@ function HomePage({
         {workspace.state !== "valid" ? <p className="muted-copy">{t("home.selectValidWorkspace")}</p> : jobs.length === 0 ? <p className="muted-copy">{t("home.noJobs")}</p> : jobs.slice(0, 3).map((job) => <JobRow key={job.jobId} job={job} />)}
       </section>
 
-      <HomeDataSummary ready={workspace.state === "valid" && backend.state === "connected"} />
+      <Suspense fallback={null}>
+        <HomeDataSummary ready={workspace.state === "valid" && backend.state === "connected"} />
+      </Suspense>
 
       <section className="connection-banner" aria-label={t("home.dataForgeStatus")}>
         <span className="banner-symbol"><Icon name="diagnostics" size={18} /></span>
@@ -962,28 +2166,107 @@ function HomePage({
   );
 }
 
+function WorkspaceRecoveryCard({
+  workspace,
+  recentWorkspaces,
+  busy,
+  backendReady,
+  onChooseWorkspace,
+  onInitializeWorkspace,
+  onClearWorkspace,
+  onSwitchRecent,
+}: {
+  workspace: WorkspaceResult;
+  recentWorkspaces: RecentWorkspaceItem[];
+  busy: boolean;
+  backendReady: boolean;
+  onChooseWorkspace: () => void;
+  onInitializeWorkspace: () => void;
+  onClearWorkspace: () => void;
+  onSwitchRecent: (id: string) => void;
+}) {
+  const { t } = useI18n();
+  const folderName = workspace.displayName ?? t("import.localWorkspace");
+  const body = workspace.state === "version_mismatch"
+    ? t("workspace.recoveryVersionBody", { name: folderName })
+    : workspace.state === "missing"
+      ? t("workspace.recoveryMissingBody", { name: folderName })
+      : t("workspace.recoveryInvalidBody", { name: folderName });
+  const switchableRecent = recentWorkspaces.filter((item) => !item.active);
+
+  return (
+    <section className="workspace-recovery-card" role="alert" data-testid="workspace-recovery-card">
+      <div className="workspace-recovery-header">
+        <strong>{t("workspace.recoveryTitle")}</strong>
+      </div>
+      <p className="workspace-recovery-body">{body}</p>
+      <div className="workspace-recovery-actions">
+        {workspace.state === "missing" && (
+          <button className="primary-action" type="button" onClick={onInitializeWorkspace} disabled={busy || !backendReady}>
+            {t("onboarding.createHere")}
+          </button>
+        )}
+        <button
+          className={workspace.state === "missing" ? "secondary-action" : "primary-action"}
+          type="button"
+          onClick={onChooseWorkspace}
+          disabled={busy || !backendReady}
+        >
+          {t("workspace.recoveryChooseOther")}
+        </button>
+        <button className="secondary-action" type="button" onClick={onClearWorkspace} disabled={busy}>
+          {t("workspace.recoveryForget")}
+        </button>
+      </div>
+      {switchableRecent.length > 0 && (
+        <div className="workspace-recovery-recent">
+          <span>{t("workspace.recoveryRecentHeading")}</span>
+          {switchableRecent.map((item) => (
+            <button
+              key={`rec-${item.id}`}
+              type="button"
+              className="workspace-recovery-chip"
+              disabled={busy || !backendReady}
+              onClick={() => onSwitchRecent(item.id)}
+            >
+              {item.displayName}
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function OnboardingPage({
   step,
   backend,
   workspace,
   workspaceIntent,
+  recentWorkspaces,
   busy,
   onBegin,
   onChooseWorkspace,
   onInitializeWorkspace,
+  onClearWorkspace,
+  onSwitchRecent,
   onOpenDataForge,
 }: {
   step: Exclude<OnboardingStep, null>;
   backend: BackendStatus;
   workspace: WorkspaceResult;
   workspaceIntent: "open" | "create" | null;
+  recentWorkspaces: RecentWorkspaceItem[];
   busy: boolean;
   onBegin: () => void;
   onChooseWorkspace: (intent: "open" | "create") => void;
   onInitializeWorkspace: () => void;
+  onClearWorkspace: () => void;
+  onSwitchRecent: (id: string) => void;
   onOpenDataForge: () => void;
 }) {
   const { t } = useI18n();
+  const switchableRecent = recentWorkspaces.filter((item) => !item.active);
   return (
     <section className="onboarding-surface" aria-labelledby="onboarding-title">
       {step === "welcome" ? <>
@@ -999,11 +2282,39 @@ function OnboardingPage({
           <button className="primary-action" type="button" onClick={() => onChooseWorkspace("open")} disabled={busy || backend.state !== "connected"}>{t("onboarding.openExisting")}</button>
           <button className="secondary-action" type="button" onClick={() => onChooseWorkspace("create")} disabled={busy || backend.state !== "connected"}>{t("onboarding.chooseNewFolder")}</button>
         </div>
+        {(workspace.state === "invalid" || workspace.state === "version_mismatch") && (
+          <WorkspaceRecoveryCard
+            workspace={workspace}
+            recentWorkspaces={recentWorkspaces}
+            busy={busy}
+            backendReady={backend.state === "connected"}
+            onChooseWorkspace={() => onChooseWorkspace("open")}
+            onInitializeWorkspace={onInitializeWorkspace}
+            onClearWorkspace={onClearWorkspace}
+            onSwitchRecent={onSwitchRecent}
+          />
+        )}
         {workspace.state === "missing" && <div className="onboarding-note" role="status">
           <p>{t(workspaceIntent === "open" ? "onboarding.notWorkspaceOpen" : "onboarding.notWorkspaceCreate")} {t("onboarding.nothingChanged")}</p>
           <button className="primary-action" type="button" onClick={onInitializeWorkspace} disabled={busy}>{t("onboarding.createHere")}</button>
           <button className="secondary-action" type="button" onClick={() => onChooseWorkspace("open")} disabled={busy || backend.state !== "connected"}>{t("onboarding.chooseAnother")}</button>
         </div>}
+        {workspace.state !== "invalid" && workspace.state !== "version_mismatch" && switchableRecent.length > 0 && (
+          <div className="workspace-recovery-recent">
+            <span>{t("workspace.recoveryRecentHeading")}</span>
+            {switchableRecent.map((item) => (
+              <button
+                key={`onb-rec-${item.id}`}
+                type="button"
+                className="workspace-recovery-chip"
+                disabled={busy || backend.state !== "connected"}
+                onClick={() => onSwitchRecent(item.id)}
+              >
+                {item.displayName}
+              </button>
+            ))}
+          </div>
+        )}
         {backend.state !== "connected" && <p className="onboarding-note" role="status">{t("onboarding.serviceNotReady")}</p>}
       </> : <>
         <div className="eyebrow">{t("onboarding.step2")}</div>
@@ -1075,6 +2386,7 @@ function SourcesPage({
       {workspace.state === "missing" && <button className="primary-action" type="button" onClick={onInitializeWorkspace} disabled={busy}>{t("import.createInFolder")}</button>}
       {workspace.state === "valid" ? (
         <>
+          <div className="drop-hint">{t("drop.importHint")}</div>
           <div className="workflow-step sft-quick-import">
             <span className="step-number">★</span>
             <div>
@@ -1204,13 +2516,156 @@ function EmptyPage({ route }: { route: Route }) {
   );
 }
 
-function SettingsPage({ theme, setTheme, language, setLanguage }: { theme: Theme; setTheme: (value: Theme) => void; language: "en" | "vi"; setLanguage: (value: "en" | "vi") => void }) {
+function SettingsPage({
+  theme,
+  setTheme,
+  language,
+  setLanguage,
+  liveIpcInfo,
+  agentAutoFollow,
+  onToggleAutoFollow,
+}: {
+  theme: Theme;
+  setTheme: (value: Theme) => void;
+  language: "en" | "vi";
+  setLanguage: (value: "en" | "vi") => void;
+  liveIpcInfo: LiveIpcStatus | null;
+  agentAutoFollow: boolean;
+  onToggleAutoFollow: (next: boolean) => void;
+}) {
   const { t } = useI18n();
+  const [updatePhase, setUpdatePhase] = useState<
+    "idle" | "checking" | "up_to_date" | "available" | "installing" | "installed" | "downloaded" | "error"
+  >("idle");
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [installedVersion, setInstalledVersion] = useState("");
+  const [cliStatus, setCliStatus] = useState<CliInstallStatus | null>(null);
+  const [cliBusy, setCliBusy] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    void desktopIpc.cliInstallStatus()
+      .then((res) => { if (active) setCliStatus(res); })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, []);
+
+  async function handleInstallCli() {
+    if (cliBusy) return;
+    setCliBusy(true);
+    try {
+      const res = await desktopIpc.cliInstallLink();
+      setCliStatus(res);
+      const msg = t("settings.cliInstallSuccess", { dir: res.installDir });
+      pushToast({ kind: "success", title: msg });
+      appendOutput({ level: "success", source: "cli", message: msg });
+    } catch (error) {
+      const detail = error instanceof DesktopIpcError ? error.diagnostic.summary : undefined;
+      pushToast({ kind: "error", title: t("common.error.action"), detail });
+    } finally {
+      setCliBusy(false);
+    }
+  }
+
+  function handleCopyQuickstart() {
+    const cmd = "dforge schema --compact && dforge watch";
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(cmd).catch(() => undefined);
+    }
+    pushToast({ kind: "success", title: t("settings.cliQuickstartCopied") });
+  }
   const choices: { id: Theme; label: TranslationKey; detail: TranslationKey }[] = [
     { id: "system", label: "settings.system", detail: "settings.followSystem" },
     { id: "light", label: "settings.light", detail: "settings.bright" },
     { id: "dark", label: "settings.dark", detail: "settings.lowLight" },
   ];
+
+  async function handleUpdateAction() {
+    if (updatePhase === "checking" || updatePhase === "installing") return;
+    if (updatePhase === "installed") {
+      try {
+        await desktopIpc.appRelaunch();
+      } catch (error) {
+        const detail = error instanceof DesktopIpcError ? error.diagnostic.code : undefined;
+        pushToast({ kind: "error", title: t("settings.updateError"), detail });
+      }
+      return;
+    }
+    if (updatePhase === "available" && updateInfo?.canInstallInApp) {
+      setUpdatePhase("installing");
+      try {
+        const res = await desktopIpc.appUpdateInstall();
+        if (res.status === "installed") {
+          setInstalledVersion(res.version);
+          setUpdatePhase("installed");
+          const msg = t("settings.updateInstalled", { version: res.version });
+          pushToast({ kind: "success", title: msg });
+          appendOutput({ level: "success", source: "update", message: msg });
+        } else if (res.status === "downloaded") {
+          setUpdatePhase("downloaded");
+          const msg = t("settings.updateDownloaded");
+          pushToast({ kind: "info", title: msg, detail: res.assetName });
+          appendOutput({ level: "info", source: "update", message: `${msg} (${res.assetName})` });
+        } else {
+          setUpdateInfo((prev) => (prev ? { ...prev, updateAvailable: false } : prev));
+          setUpdatePhase("up_to_date");
+          pushToast({ kind: "info", title: t("settings.updateUpToDate", { version: res.version }) });
+        }
+      } catch (error) {
+        setUpdatePhase("error");
+        const detail = error instanceof DesktopIpcError ? error.diagnostic.code : undefined;
+        pushToast({ kind: "error", title: t("settings.updateError"), detail });
+        appendOutput({ level: "error", source: "update", message: detail ?? t("settings.updateError") });
+      }
+      return;
+    }
+
+    setUpdatePhase("checking");
+    try {
+      const info = await desktopIpc.appUpdateCheck();
+      setUpdateInfo(info);
+      if (info.updateAvailable && info.latestVersion) {
+        setUpdatePhase("available");
+        const msg = t("settings.updateAvailable", { version: info.latestVersion });
+        pushToast({ kind: "info", title: msg });
+        appendOutput({ level: "info", source: "update", message: msg });
+      } else {
+        setUpdatePhase("up_to_date");
+        const msg = t("settings.updateUpToDate", { version: info.currentVersion });
+        pushToast({ kind: "info", title: msg });
+      }
+    } catch (error) {
+      setUpdatePhase("error");
+      const detail = error instanceof DesktopIpcError ? error.diagnostic.code : undefined;
+      pushToast({ kind: "error", title: t("settings.updateError"), detail });
+      appendOutput({ level: "error", source: "update", message: detail ?? t("settings.updateError") });
+    }
+  }
+
+  const updateButtonLabel =
+    updatePhase === "checking"
+      ? t("settings.updateChecking")
+      : updatePhase === "installing"
+        ? t("settings.updateInstalling")
+        : updatePhase === "available" && updateInfo?.latestVersion && updateInfo.canInstallInApp
+          ? t("settings.updateNow", { version: updateInfo.latestVersion })
+          : updatePhase === "installed"
+            ? t("settings.updateRestart")
+            : t("settings.updateCheck");
+
+  const updateStatusText =
+    updatePhase === "up_to_date" && updateInfo
+      ? t("settings.updateUpToDate", { version: updateInfo.currentVersion })
+      : updatePhase === "available" && updateInfo?.latestVersion
+        ? t("settings.updateAvailable", { version: updateInfo.latestVersion })
+        : updatePhase === "installed" && installedVersion
+          ? t("settings.updateInstalled", { version: installedVersion })
+          : updatePhase === "downloaded"
+            ? t("settings.updateDownloaded")
+            : updatePhase === "error"
+              ? t("settings.updateError")
+              : null;
 
   return (
     <section className="settings-surface" aria-label={t("settings.title")}>
@@ -1241,7 +2696,67 @@ function SettingsPage({ theme, setTheme, language, setLanguage }: { theme: Theme
         </div>
       </article>
       <PluginManagerSection />
-      <div className="settings-note"><span className="settings-note-mark">i</span><span>{t("settings.themeSaved")}</span></div>
+      <article className="settings-card settings-cli-card" aria-labelledby="cli-sync-title">
+        <div className="settings-section-heading">
+          <div>
+            <div className="eyebrow">{t("settings.cliSection")}</div>
+            <h2 id="cli-sync-title">{t("settings.cliTitle")}</h2>
+          </div>
+          <span className="settings-ui-only">dataforge.live.v1</span>
+        </div>
+        <p className="settings-intro">{t("settings.cliHelp")}</p>
+        <div className="settings-cli-meta">
+          <span className="settings-cli-endpoint">
+            {liveIpcInfo?.active
+              ? t("settings.cliEndpointActive", { port: liveIpcInfo.port, route: liveIpcInfo.activeRoute })
+              : t("settings.cliEndpointInactive")}
+          </span>
+          <button
+            type="button"
+            className={`agent-follow-btn${agentAutoFollow ? " on" : ""}`}
+            aria-pressed={agentAutoFollow}
+            onClick={() => onToggleAutoFollow(!agentAutoFollow)}
+          >
+            {t("settings.cliAutoFollowLabel")}: {agentAutoFollow ? t("live.autoFollowOn") : t("live.autoFollowOff")}
+          </button>
+        </div>
+        <div className="settings-cli-actions">
+          <button
+            type="button"
+            className="primary-action"
+            disabled={cliBusy}
+            onClick={() => void handleInstallCli()}
+          >
+            {cliBusy
+              ? t("settings.cliInstalling")
+              : cliStatus?.dataforgeInstalled && cliStatus?.dforgeInstalled
+                ? t("settings.cliReinstallBtn")
+                : t("settings.cliInstallBtn")}
+          </button>
+          <button type="button" className="secondary-action" onClick={handleCopyQuickstart}>
+            {t("settings.cliCopyQuickstart")}
+          </button>
+        </div>
+        {cliStatus && !cliStatus.inPath && (
+          <div className="settings-cli-hint">
+            {t("settings.cliPathHint", { dir: cliStatus.installDir })}
+          </div>
+        )}
+      </article>
+      <div className="settings-footer-row">
+        <div className="settings-note"><span className="settings-note-mark">i</span><span>{t("settings.themeSaved")}</span></div>
+        <div className="settings-update-control">
+          {updateStatusText && <span className="settings-update-status" aria-live="polite">{updateStatusText}</span>}
+          <button
+            type="button"
+            className="secondary-action settings-update-btn"
+            disabled={updatePhase === "checking" || updatePhase === "installing"}
+            onClick={() => void handleUpdateAction()}
+          >
+            {updateButtonLabel}
+          </button>
+        </div>
+      </div>
     </section>
   );
 }
@@ -1554,8 +3069,14 @@ function PluginCard({ plugin, developerMode, busy, trusting, trustConfirmed, rem
 }
 
 function App() {
-  return <LanguageProvider><AppShell /></LanguageProvider>;
+  return (
+    <AppErrorBoundary>
+      <LanguageProvider>
+        <AppShell />
+      </LanguageProvider>
+    </AppErrorBoundary>
+  );
 }
 
-export { App, routes, themeKey };
+export { App, openTabsKey, routes, sidebarCollapsedKey, themeKey };
 export default App;

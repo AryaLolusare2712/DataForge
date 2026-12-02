@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   DesktopIpcError,
   desktopIpc,
   type BackendStatus,
+  type DroppedWeightsResult,
   type StudioAdapterComparison,
   type StudioBakeMode,
   type StudioColabSpec,
@@ -21,14 +22,58 @@ import {
   type WorkspaceResult,
 } from "./desktopIpc";
 import { useI18n, type TranslationKey } from "./i18n";
+import {
+  loadEvalDraft,
+  loadStudioDraft,
+  saveEvalDraft,
+  saveStudioDraft,
+  type EvalCellTab,
+  type StudioCellTab,
+} from "./studioDrafts";
+import { computeWordDiff, type DiffSegment } from "./textDiff";
+import {
+  appendOutput,
+  pushToast,
+  subscribeAgentPageSync,
+  subscribeRefreshScopes,
+} from "./workbenchBus";
 import { VectorInspectorSection, WeightInspectorSection } from "./WeightVectorInspector";
+import {
+  buildGpuTargetOptions,
+  ColabScratchpadPanel,
+  defaultGpuTargetKey,
+  ResourceMonitorStrip,
+  RunComparePanel,
+  RunLiveTelemetryPanel,
+} from "./ColabLiveView";
 
 export interface StudioPageProps {
   ready: boolean;
   workspace?: WorkspaceResult;
   backend?: BackendStatus;
+  droppedWeights?: DroppedWeightsResult | null;
+  pairsRefreshNonce?: number;
+  pendingGpuAction?: { id: string; power?: "on" | "off" | "toggle"; target?: string } | null;
+  onConsumePendingGpuAction?: (id: string) => void;
+  onConsumeDroppedWeights?: () => void;
   onChooseWorkspace?: () => void;
   onInitializeWorkspace?: () => void;
+}
+
+function DiffText({ segments }: { segments: DiffSegment[] }) {
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.kind === "equal" ? (
+          <Fragment key={idx}>{seg.text}</Fragment>
+        ) : (
+          <mark key={idx} className={seg.kind === "ins" ? "diff-ins" : "diff-del"}>
+            {seg.text}
+          </mark>
+        ),
+      )}
+    </>
+  );
 }
 
 function ColabCell({
@@ -36,26 +81,88 @@ function ColabCell({
   status = "idle",
   ariaLabelledBy,
   className,
+  onRun,
+  onStop,
+  running = false,
+  runDisabled = false,
+  runLabel,
+  stopLabel,
+  collapsed = false,
+  onToggleCollapse,
+  collapseLabel,
+  expandLabel,
+  collapsedTitle,
+  durationBadge,
   children,
 }: {
   index: number;
   status?: "idle" | "active" | "done";
   ariaLabelledBy?: string;
   className?: string;
+  onRun?: () => void;
+  onStop?: () => void;
+  running?: boolean;
+  runDisabled?: boolean;
+  runLabel?: string;
+  stopLabel?: string;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+  collapseLabel?: string;
+  expandLabel?: string;
+  collapsedTitle?: string;
+  durationBadge?: string;
   children: ReactNode;
 }) {
+  const effectiveStatus = running ? "active" : status;
+  const playAction = running && onStop ? onStop : onRun;
+  const interactive = Boolean(playAction);
   return (
     <section
-      className={`colab-cell${className ? ` ${className}` : ""}`}
+      className={`colab-cell${collapsed ? " is-collapsed" : ""}${className ? ` ${className}` : ""}`}
       aria-labelledby={ariaLabelledBy}
     >
-      <div className="colab-gutter" aria-hidden="true">
-        <span className={`colab-play colab-play-${status}`}>
-          {status === "done" ? "✓" : "▶"}
-        </span>
+      <div className="colab-gutter">
+        {interactive ? (
+          <button
+            type="button"
+            className={`colab-play colab-play-btn colab-play-${effectiveStatus}`}
+            disabled={!running && runDisabled}
+            aria-label={running && onStop ? (stopLabel ?? "Stop cell") : (runLabel ?? `Run cell ${index}`)}
+            title={running && onStop ? (stopLabel ?? "Stop cell") : (runLabel ?? `Run cell ${index}`)}
+            onClick={() => playAction?.()}
+          >
+            {running ? "■" : status === "done" ? "✓" : "▶"}
+          </button>
+        ) : (
+          <span className={`colab-play colab-play-${effectiveStatus}`} aria-hidden="true">
+            {status === "done" ? "✓" : "▶"}
+          </span>
+        )}
         <span className="colab-index">[{index}]</span>
+        {onToggleCollapse && (
+          <button
+            type="button"
+            className="colab-collapse-btn"
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? (expandLabel ?? "Expand cell") : (collapseLabel ?? "Collapse cell")}
+            title={collapsed ? (expandLabel ?? "Expand cell") : (collapseLabel ?? "Collapse cell")}
+            onClick={onToggleCollapse}
+          >
+            {collapsed ? "▸" : "▾"}
+          </button>
+        )}
       </div>
-      <div className="colab-cell-body">{children}</div>
+      <div className="colab-cell-body">
+        {collapsed && collapsedTitle && (
+          <div className="colab-collapsed-summary">
+            <strong>{collapsedTitle}</strong>
+            {durationBadge && <span className="d5-badge">{durationBadge}</span>}
+          </div>
+        )}
+        <div className="colab-cell-content" hidden={collapsed}>
+          {children}
+        </div>
+      </div>
     </section>
   );
 }
@@ -66,12 +173,26 @@ function NotebookToolbar<T extends string>({
   onSelect,
   ariaLabel,
   runtimeBadge,
+  allCollapsed,
+  onToggleCollapseAll,
+  collapseAllLabel,
+  expandAllLabel,
+  onClearOutputs,
+  clearOutputsLabel,
+  onRuntimeClick,
 }: {
   tabs: { id: T; label: string }[];
   active: T;
   onSelect: (id: T) => void;
   ariaLabel: string;
   runtimeBadge: string;
+  allCollapsed?: boolean;
+  onToggleCollapseAll?: () => void;
+  collapseAllLabel?: string;
+  expandAllLabel?: string;
+  onClearOutputs?: () => void;
+  clearOutputsLabel?: string;
+  onRuntimeClick?: () => void;
 }) {
   return (
     <div className="studio-notebook-bar">
@@ -89,7 +210,37 @@ function NotebookToolbar<T extends string>({
           </button>
         ))}
       </div>
-      <span className="notebook-runtime-pill">{runtimeBadge}</span>
+      <div className="studio-notebook-actions">
+        {onToggleCollapseAll && (
+          <button
+            type="button"
+            className="notebook-action-btn"
+            onClick={onToggleCollapseAll}
+          >
+            {allCollapsed ? (expandAllLabel ?? "Expand all") : (collapseAllLabel ?? "Collapse all")}
+          </button>
+        )}
+        {onClearOutputs && (
+          <button
+            type="button"
+            className="notebook-action-btn"
+            onClick={onClearOutputs}
+          >
+            {clearOutputsLabel ?? "Clear outputs"}
+          </button>
+        )}
+        {onRuntimeClick ? (
+          <button
+            type="button"
+            className="notebook-runtime-pill notebook-runtime-btn"
+            onClick={onRuntimeClick}
+          >
+            {runtimeBadge}
+          </button>
+        ) : (
+          <span className="notebook-runtime-pill">{runtimeBadge}</span>
+        )}
+      </div>
     </div>
   );
 }
@@ -144,14 +295,6 @@ function formatRunDuration(createdAt: string, updatedAt: string): string {
   return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
 }
 
-function formatTelemetryEvent(ev: Record<string, unknown>): string {
-  const stage = String(ev.stage ?? "event");
-  const metrics = ["step", "epoch", "loss", "export_format", "bake_mode", "layer_index", "prompt_count", "size_bytes"]
-    .filter((k) => ev[k] !== undefined && ev[k] !== null)
-    .map((k) => `${k}=${String(ev[k])}`);
-  return metrics.length > 0 ? `[${stage}] ${metrics.join(" · ")}` : `[${stage}]`;
-}
-
 function readQueryParamFromHash(name: string): string {
   const hash = window.location.hash;
   const qIdx = hash.indexOf("?");
@@ -178,28 +321,53 @@ function formatRunStatus(status: string, t: (key: TranslationKey) => string): st
     exporting_model: "studio.runStatus.exporting_model",
     completed: "studio.runStatus.completed",
     failed: "studio.runStatus.failed",
+    cancelled: "studio.runStatus.cancelled",
     ready_for_colab_notebook: "studio.runStatus.ready_for_colab_notebook",
   };
   return keyMap[status] ? t(keyMap[status]) : status;
+}
+
+function canListenTauriEvents(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 export function ModelStudioPage({
   ready,
   workspace,
   backend,
+  pairsRefreshNonce,
+  pendingGpuAction,
+  onConsumePendingGpuAction,
   onChooseWorkspace,
   onInitializeWorkspace,
 }: StudioPageProps) {
   const { t } = useI18n();
+  const draftWsKey = workspace?.displayName || "__default__";
+  const initialDraftRef = useRef(loadStudioDraft(draftWsKey));
+  const prevDraftWsKeyRef = useRef(draftWsKey);
   const [overview, setOverview] = useState<StudioOverview | null>(null);
   const [specs, setSpecs] = useState<StudioColabSpec[]>([]);
   const [pairs, setPairs] = useState<StudioPair[]>([]);
   const [busy, setBusy] = useState(false);
+  const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showColabConfig, setShowColabConfig] = useState(true);
-  const [activeCell, setActiveCell] = useState<"all" | "runtime" | "finetune" | "steering" | "runs">("all");
+  const [activeCell, setActiveCell] = useState<StudioCellTab>(() => initialDraftRef.current.activeCell ?? "all");
+  const [gpuPowerOn, setGpuPowerOn] = useState<boolean>(() => initialDraftRef.current.gpuPowerOn ?? true);
+  const [preferredGpuTarget, setPreferredGpuTarget] = useState<string>(
+    () => initialDraftRef.current.preferredGpuTarget ?? "",
+  );
+  const [collapsedCells, setCollapsedCells] = useState<string[]>(
+    () => initialDraftRef.current.collapsedCells ?? [],
+  );
+  const [showFinetuneCode, setShowFinetuneCode] = useState(false);
+  const [presetImportOpen, setPresetImportOpen] = useState(false);
+  const [presetJsonDraft, setPresetJsonDraft] = useState("");
+  const [presetImportError, setPresetImportError] = useState<string | null>(null);
+  const [hideTelemetryOutputs, setHideTelemetryOutputs] = useState(false);
   const colabInitRef = useRef(false);
+  const resourceRef = useRef<HTMLDivElement | null>(null);
 
   // Colab & Local Compute config
   const [clientId, setClientId] = useState("");
@@ -208,25 +376,92 @@ export function ModelStudioPage({
   const [allowGpuFallback, setAllowGpuFallback] = useState(false);
   const [localPython, setLocalPython] = useState("");
   const [localDevice, setLocalDevice] = useState<StudioLocalDevicePreference>("auto");
+  const [idleTimeoutMinutes, setIdleTimeoutMinutes] = useState<number>(30);
+  const [disconnectingRuntime, setDisconnectingRuntime] = useState(false);
+  const [exportingNotebook, setExportingNotebook] = useState(false);
+  const [scratchpadCode, setScratchpadCode] = useState(
+    "import sys, platform\nprint(platform.platform(), sys.version.split()[0])",
+  );
   const [localProbe, setLocalProbe] = useState<StudioLocalProbeResult | null>(null);
   const [probingLocal, setProbingLocal] = useState(false);
 
   // Unsloth fine-tune form
-  const [baseModel, setBaseModel] = useState<string>(MODEL_PRESETS[0].id);
-  const [customModelSelected, setCustomModelSelected] = useState(false);
+  const [baseModel, setBaseModel] = useState<string>(() => initialDraftRef.current.baseModel ?? MODEL_PRESETS[0].id);
+  const [customModelSelected, setCustomModelSelected] = useState(() => initialDraftRef.current.customModelSelected ?? false);
   const [manifestId, setManifestId] = useState("");
-  const [epochs, setEpochs] = useState("1");
-  const [loraR, setLoraR] = useState("16");
-  const [learningRate, setLearningRate] = useState("0.0002");
-  const [lisaLayers, setLisaLayers] = useState("0");
-  const [vaccineVectorId, setVaccineVectorId] = useState("");
+  const [epochs, setEpochs] = useState(() => initialDraftRef.current.epochs ?? "1");
+  const [loraR, setLoraR] = useState(() => initialDraftRef.current.loraR ?? "16");
+  const [learningRate, setLearningRate] = useState(() => initialDraftRef.current.learningRate ?? "0.0002");
+  const [lisaLayers, setLisaLayers] = useState(() => initialDraftRef.current.lisaLayers ?? "0");
+  const [vaccineVectorId, setVaccineVectorId] = useState(() => initialDraftRef.current.vaccineVectorId ?? "");
 
   // Contrastive pair & steering extraction form
-  const [traitName, setTraitName] = useState("concise_technical");
-  const [pairPrompt, setPairPrompt] = useState("");
-  const [positiveResp, setPositiveResp] = useState("");
-  const [negativeResp, setNegativeResp] = useState("");
-  const [layerFraction, setLayerFraction] = useState("0.6");
+  const [traitName, setTraitName] = useState(() => initialDraftRef.current.traitName ?? "concise_technical");
+  const [pairPrompt, setPairPrompt] = useState(() => initialDraftRef.current.pairPrompt ?? "");
+  const [positiveResp, setPositiveResp] = useState(() => initialDraftRef.current.positiveResp ?? "");
+  const [negativeResp, setNegativeResp] = useState(() => initialDraftRef.current.negativeResp ?? "");
+  const [layerFraction, setLayerFraction] = useState(() => initialDraftRef.current.layerFraction ?? "0.6");
+
+  useEffect(() => {
+    if (prevDraftWsKeyRef.current === draftWsKey) return;
+    prevDraftWsKeyRef.current = draftWsKey;
+    const next = loadStudioDraft(draftWsKey);
+    setActiveCell(next.activeCell ?? "all");
+    setGpuPowerOn(next.gpuPowerOn ?? true);
+    setPreferredGpuTarget(next.preferredGpuTarget ?? "");
+    setCollapsedCells(next.collapsedCells ?? []);
+    setBaseModel(next.baseModel ?? MODEL_PRESETS[0].id);
+    setCustomModelSelected(next.customModelSelected ?? false);
+    setEpochs(next.epochs ?? "1");
+    setLoraR(next.loraR ?? "16");
+    setLearningRate(next.learningRate ?? "0.0002");
+    setLisaLayers(next.lisaLayers ?? "0");
+    setVaccineVectorId(next.vaccineVectorId ?? "");
+    setTraitName(next.traitName ?? "concise_technical");
+    setLayerFraction(next.layerFraction ?? "0.6");
+    setPairPrompt(next.pairPrompt ?? "");
+    setPositiveResp(next.positiveResp ?? "");
+    setNegativeResp(next.negativeResp ?? "");
+  }, [draftWsKey]);
+
+  useEffect(() => {
+    saveStudioDraft(draftWsKey, {
+      activeCell,
+      gpuPowerOn,
+      preferredGpuTarget,
+      collapsedCells,
+      baseModel,
+      customModelSelected,
+      epochs,
+      loraR,
+      learningRate,
+      lisaLayers,
+      vaccineVectorId,
+      traitName,
+      layerFraction,
+      pairPrompt,
+      positiveResp,
+      negativeResp,
+    });
+  }, [
+    draftWsKey,
+    activeCell,
+    gpuPowerOn,
+    preferredGpuTarget,
+    collapsedCells,
+    baseModel,
+    customModelSelected,
+    epochs,
+    loraR,
+    learningRate,
+    lisaLayers,
+    vaccineVectorId,
+    traitName,
+    layerFraction,
+    pairPrompt,
+    positiveResp,
+    negativeResp,
+  ]);
 
   const refreshAll = useCallback(async () => {
     if (!ready) return;
@@ -246,9 +481,15 @@ export function ModelStudioPage({
     if (ov.colab.local_device) {
       setLocalDevice(ov.colab.local_device);
     }
+    if (typeof ov.colab.idle_timeout_minutes === "number") {
+      setIdleTimeoutMinutes(ov.colab.idle_timeout_minutes);
+    }
     if (!colabInitRef.current) {
       colabInitRef.current = true;
       setShowColabConfig(!ov.colab.connected);
+      if (ov.colab.default_spec) {
+        setDefaultSpec(ov.colab.default_spec);
+      }
     }
     const hashDataset = readDatasetParamFromHash();
     setManifestId((prev) => {
@@ -265,6 +506,11 @@ export function ModelStudioPage({
   useEffect(() => {
     void refreshAll().catch(() => setErrorMsg(t("common.error.action")));
   }, [refreshAll, t]);
+
+  useEffect(() => {
+    if (!ready || !pairsRefreshNonce) return;
+    void refreshAll().catch(() => undefined);
+  }, [ready, pairsRefreshNonce, refreshAll]);
 
   useEffect(() => {
     const syncHashDataset = () => {
@@ -284,9 +530,125 @@ export function ModelStudioPage({
     if (!ready || !hasActiveRun) return;
     const timer = window.setInterval(() => {
       void refreshAll().catch(() => undefined);
-    }, 3000);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [ready, hasActiveRun, refreshAll]);
+
+  const autoDisconnectingRef = useRef(false);
+  useEffect(() => {
+    const activeRuntime = overview?.colab.active_runtime;
+    if (!ready || !activeRuntime?.active) return;
+    const timeoutMin = activeRuntime.idle_timeout_minutes ?? 0;
+    if (timeoutMin <= 0) return;
+
+    const triggerAutoDisconnect = () => {
+      if (autoDisconnectingRef.current) return;
+      autoDisconnectingRef.current = true;
+      void desktopIpc
+        .studioColabDisconnect(true)
+        .then(() => {
+          const msg = t("studio.disconnectDone");
+          setNotice(msg);
+          pushToast({ kind: "info", title: msg });
+          appendOutput({ level: "info", source: "colab", message: msg });
+          return refreshAll().catch(() => undefined);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          autoDisconnectingRef.current = false;
+        });
+    };
+
+    if (activeRuntime.expired) {
+      triggerAutoDisconnect();
+      return;
+    }
+
+    const remainingSecs = activeRuntime.expires_in_seconds ?? timeoutMin * 60;
+    const delayMs = Math.max(1000, remainingSecs * 1000 + 500);
+    const disconnectTimer = window.setTimeout(triggerAutoDisconnect, delayMs);
+    const pollTimer = window.setInterval(() => {
+      void refreshAll().catch(() => undefined);
+    }, 30_000);
+    return () => {
+      window.clearTimeout(disconnectTimer);
+      window.clearInterval(pollTimer);
+    };
+  }, [
+    ready,
+    overview?.colab.active_runtime?.active,
+    overview?.colab.active_runtime?.expired,
+    overview?.colab.active_runtime?.idle_timeout_minutes,
+    overview?.colab.active_runtime?.expires_in_seconds,
+    refreshAll,
+    t,
+  ]);
+
+  const gpuPowerOnRef = useRef(gpuPowerOn);
+  gpuPowerOnRef.current = gpuPowerOn;
+  const lastHandledGpuOpRef = useRef<string | null>(null);
+  const applyGpuSyncRef = useRef<(opId: string, action: { power?: "on" | "off" | "toggle"; target?: string }) => void>(() => undefined);
+
+  useEffect(() => {
+    if (!ready) return;
+    return subscribeRefreshScopes(["studio", "workspace"], () => {
+      void refreshAll().catch(() => undefined);
+    });
+  }, [ready, refreshAll]);
+
+  useEffect(() => {
+    return subscribeAgentPageSync((event) => {
+      if (event.gpuAction?.power) {
+        applyGpuSyncRef.current(event.opId, event.gpuAction);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!pendingGpuAction?.power) return;
+    applyGpuSyncRef.current(pendingGpuAction.id, pendingGpuAction);
+    onConsumePendingGpuAction?.(pendingGpuAction.id);
+  }, [pendingGpuAction, onConsumePendingGpuAction]);
+
+  useEffect(() => {
+    if (!ready || !canListenTauriEvents()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen("dataforge:studio-runs-changed", () => {
+          if (active) void refreshAll().catch(() => undefined);
+        }),
+      )
+      .then((dispose) => {
+        if (active) unlisten = dispose;
+        else dispose();
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [ready, refreshAll]);
+
+  async function cancelActiveRun(runId: string) {
+    if (cancellingRunId) return;
+    setCancellingRunId(runId);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      await desktopIpc.studioRunCancel(runId);
+      const msg = `${t("studio.runCancelled")}: ${runId}`;
+      setNotice(msg);
+      pushToast({ kind: "info", title: t("toast.runCancelled"), detail: runId });
+      appendOutput({ level: "info", source: "studio", message: msg });
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(formatStudioError(err, t));
+    } finally {
+      setCancellingRunId(null);
+    }
+  }
 
   async function runBusy(fn: () => Promise<void>) {
     if (busy) return;
@@ -333,6 +695,9 @@ export function ModelStudioPage({
   }
 
   const hasRuns = (overview?.runs.length ?? 0) > 0;
+  const activeFinetuneRun = (overview?.runs ?? []).find(
+    (run) => run.kind === "finetune" && ACTIVE_RUN_STATUSES.has(run.status),
+  );
   const studioTabs: { id: "all" | "runtime" | "finetune" | "steering" | "runs"; label: string }[] = [
     { id: "all", label: t("studio.cellAll") },
     { id: "runtime", label: t("studio.cellRuntime") },
@@ -340,10 +705,275 @@ export function ModelStudioPage({
     { id: "steering", label: t("studio.cellSteering") },
     ...(hasRuns ? [{ id: "runs" as const, label: t("studio.cellRuns") }] : []),
   ];
-  const studioRuntimeBadge =
-    executionMode === "local"
+  const studioRuntimeBadge = !gpuPowerOn
+    ? "GPU OFF"
+    : executionMode === "local"
       ? (localProbe?.accelerator?.toUpperCase() || "LOCAL")
       : (overview?.colab.connected ? "COLAB GPU" : "COLAB");
+
+  const studioCellIds = hasRuns ? ["runtime", "finetune", "steering", "runs"] : ["runtime", "finetune", "steering"];
+  const allStudioCollapsed = studioCellIds.every((id) => collapsedCells.includes(id));
+
+  function toggleStudioCell(id: string) {
+    setCollapsedCells((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  }
+
+  function toggleCollapseAllStudio() {
+    setCollapsedCells(allStudioCollapsed ? [] : studioCellIds);
+  }
+
+  function clearStudioOutputs() {
+    setNotice(null);
+    setErrorMsg(null);
+    setHideTelemetryOutputs((prev) => !prev);
+  }
+
+  function probeLocalHardware() {
+    setProbingLocal(true);
+    setErrorMsg(null);
+    void desktopIpc
+      .studioLocalProbe(localPython.trim() || undefined)
+      .then((res) => setLocalProbe(res))
+      .catch((err) => setErrorMsg(formatStudioError(err, t)))
+      .finally(() => setProbingLocal(false));
+  }
+
+  async function handleToggleGpuPower(nextOn: boolean, overrideTargetKey?: string) {
+    const options = buildGpuTargetOptions(localProbe, specs);
+    const desiredKey = overrideTargetKey || preferredGpuTarget;
+    const targetKey =
+      desiredKey && options.some((opt) => opt.key === desiredKey)
+        ? desiredKey
+        : defaultGpuTargetKey(options, executionMode, localDevice, defaultSpec);
+    const target = options.find((opt) => opt.key === targetKey) ?? options[0];
+
+    setErrorMsg(null);
+    setNotice(null);
+    setGpuPowerOn(nextOn);
+    try {
+      if (!nextOn) {
+        const runningJob = (overview?.runs ?? []).find((run) => ACTIVE_RUN_STATUSES.has(run.status));
+        if (runningJob) {
+          await desktopIpc.studioRunCancel(runningJob.run_id).catch(() => undefined);
+        }
+        if (overview?.colab.active_runtime?.active) {
+          await desktopIpc.studioColabDisconnect(true).catch(() => undefined);
+        }
+        const offMode: StudioExecutionMode = executionMode === "local" ? "local" : "notebook_fallback";
+        const offDev: StudioLocalDevicePreference = executionMode === "local" ? "cpu" : localDevice;
+        await desktopIpc
+          .studioColabConfigure(clientId.trim(), defaultSpec, offMode, allowGpuFallback, localPython.trim(), offDev, idleTimeoutMinutes)
+          .catch(() => undefined);
+        const msg = t("studio.gpuTurnedOffToast");
+        setNotice(msg);
+        pushToast({ kind: "info", title: msg });
+        appendOutput({ level: "info", source: "studio", message: msg });
+      } else {
+        if (target?.mode === "local") {
+          const nextDev = target.localDevice ?? "mps";
+          setExecutionMode("local");
+          setLocalDevice(nextDev);
+          await desktopIpc
+            .studioColabConfigure(clientId.trim(), defaultSpec, "local", allowGpuFallback, localPython.trim(), nextDev)
+            .catch(() => undefined);
+          void desktopIpc
+            .studioLocalProbe(localPython.trim() || undefined)
+            .then((res) => setLocalProbe(res))
+            .catch(() => undefined);
+        } else {
+          const nextSpec = target?.specId ?? defaultSpec;
+          setExecutionMode("colab_api");
+          setDefaultSpec(nextSpec);
+          await desktopIpc
+            .studioColabConfigure(clientId.trim(), nextSpec, "colab_api", allowGpuFallback)
+            .catch(() => undefined);
+        }
+        const msg = t("studio.gpuTurnedOnToast", { target: target?.label ?? defaultSpec });
+        setNotice(msg);
+        pushToast({ kind: "success", title: msg });
+        appendOutput({ level: "success", source: "studio", message: msg });
+      }
+      await refreshAll().catch(() => undefined);
+    } catch (err) {
+      setErrorMsg(formatStudioError(err, t));
+    }
+  }
+
+  applyGpuSyncRef.current = (opId, action) => {
+    if (opId && lastHandledGpuOpRef.current === opId) return;
+    if (opId) lastHandledGpuOpRef.current = opId;
+    if (action.target) {
+      setPreferredGpuTarget(action.target);
+    }
+    const nextOn =
+      action.power === "on"
+        ? true
+        : action.power === "off"
+          ? false
+          : !gpuPowerOnRef.current;
+    void handleToggleGpuPower(nextOn, action.target);
+  };
+
+  function launchFinetune() {
+    if (busy || !manifestId || !baseModel.trim()) return;
+    void runBusy(async () => {
+      const res = await desktopIpc.studioFinetuneLaunch({
+        baseModel: baseModel.trim(),
+        manifestArtifactId: manifestId,
+        epochs,
+        loraR,
+        learningRate,
+        runtimeSpec: defaultSpec,
+        executionMode,
+        vaccineVectorId,
+        ...(Number(lisaLayers) > 0 ? { lisaLayers } : {}),
+      });
+      setHideTelemetryOutputs(false);
+      const msg = `${t("studio.runCreated")}: ${res.run.run_id} (${res.run.status})`;
+      setNotice(msg);
+      pushToast({ kind: "success", title: t("toast.runLaunched"), detail: res.run.run_id });
+      appendOutput({ level: "success", source: "studio", message: msg });
+    });
+  }
+
+  function extractSteeringVector() {
+    if (busy || pairs.length === 0 || !traitName.trim()) return;
+    void runBusy(async () => {
+      const res = await desktopIpc.studioSteeringExtract({
+        baseModel: baseModel.trim(),
+        traitName: traitName.trim(),
+        layerFraction,
+        runtimeSpec: defaultSpec,
+        executionMode,
+      });
+      setHideTelemetryOutputs(false);
+      const msg = `${t("studio.vectorExtracted")}: ${res.vector.vector_id}`;
+      setNotice(msg);
+      pushToast({ kind: "success", title: msg });
+      appendOutput({ level: "success", source: "steering", message: msg });
+    });
+  }
+
+  async function handleDisconnectRuntime() {
+    if (busy || disconnectingRuntime) return;
+    setDisconnectingRuntime(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      await desktopIpc.studioColabDisconnect(true);
+      const msg = t("studio.disconnectDone");
+      setNotice(msg);
+      pushToast({ kind: "info", title: msg });
+      appendOutput({ level: "info", source: "colab", message: msg });
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(formatStudioError(err, t));
+    } finally {
+      setDisconnectingRuntime(false);
+    }
+  }
+
+  async function handleRunScratchpadCell(code: string, resetRuntime: boolean) {
+    const res = await desktopIpc.studioColabExecCell({
+      code,
+      executionMode,
+      runtimeSpec: defaultSpec,
+      timeoutS: 120,
+      resetRuntime,
+    });
+    appendOutput({
+      level: res.ok ? "success" : "error",
+      source: "scratchpad",
+      message: `${res.runtime_spec} (${res.duration_ms}ms)${res.reused_runtime ? " [reused]" : ""}`,
+    });
+    await refreshAll().catch(() => undefined);
+    return res;
+  }
+
+  async function handleExportNotebook() {
+    if (busy || exportingNotebook || !baseModel.trim()) return;
+    setExportingNotebook(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await desktopIpc.studioNotebookExport({
+        baseModel: baseModel.trim(),
+        manifestArtifactId: manifestId,
+        epochs,
+        loraR,
+        learningRate,
+        runtimeSpec: defaultSpec,
+        vaccineVectorId,
+        lisaLayers,
+        scratchpadCode,
+      });
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blob = new Blob([res.notebook_json], { type: "application/x-ipynb+json" });
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = res.filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      }
+      const msg = t("studio.exportIpynbDone", { path: res.relative_path });
+      setNotice(msg);
+      pushToast({ kind: "success", title: msg });
+      appendOutput({ level: "success", source: "colab", message: msg });
+    } catch (err) {
+      setErrorMsg(formatStudioError(err, t));
+    } finally {
+      setExportingNotebook(false);
+    }
+  }
+
+  const finetunePresetJson = JSON.stringify(
+    {
+      baseModel: baseModel.trim(),
+      epochs,
+      loraR,
+      learningRate,
+      lisaLayers,
+      runtimeSpec: defaultSpec,
+      executionMode,
+      ...(vaccineVectorId ? { vaccineVectorId } : {}),
+    },
+    null,
+    2,
+  );
+
+  function copyFinetunePreset() {
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(finetunePresetJson).catch(() => undefined);
+    }
+    pushToast({ kind: "info", title: t("studio.presetCopied") });
+  }
+
+  function applyFinetunePreset() {
+    try {
+      const parsed = JSON.parse(presetJsonDraft) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object") throw new Error("invalid");
+      if (typeof parsed.baseModel === "string" && parsed.baseModel.trim()) {
+        const bm = parsed.baseModel.trim();
+        setBaseModel(bm);
+        setCustomModelSelected(!MODEL_PRESETS.some((p) => p.id === bm));
+      }
+      if (parsed.epochs !== undefined) setEpochs(String(parsed.epochs));
+      if (parsed.loraR !== undefined) setLoraR(String(parsed.loraR));
+      if (parsed.learningRate !== undefined) setLearningRate(String(parsed.learningRate));
+      if (parsed.lisaLayers !== undefined) setLisaLayers(String(parsed.lisaLayers));
+      if (typeof parsed.runtimeSpec === "string" && parsed.runtimeSpec.trim()) {
+        setDefaultSpec(parsed.runtimeSpec.trim());
+      }
+      setPresetImportError(null);
+      setPresetImportOpen(false);
+      pushToast({ kind: "success", title: t("studio.presetApplied") });
+    } catch {
+      setPresetImportError(t("studio.presetInvalid"));
+    }
+  }
 
   return (
     <div className="studio-stack">
@@ -353,7 +983,30 @@ export function ModelStudioPage({
         onSelect={setActiveCell}
         ariaLabel={t("studio.cellsAria")}
         runtimeBadge={studioRuntimeBadge}
+        allCollapsed={allStudioCollapsed}
+        onToggleCollapseAll={toggleCollapseAllStudio}
+        collapseAllLabel={t("studio.collapseAll")}
+        expandAllLabel={t("studio.expandAll")}
+        onClearOutputs={clearStudioOutputs}
+        clearOutputsLabel={t("studio.clearOutputs")}
+        onRuntimeClick={() => resourceRef.current?.scrollIntoView?.({ block: "nearest" })}
       />
+      <div ref={resourceRef}>
+        <ResourceMonitorStrip
+          executionMode={executionMode}
+          localDevice={localDevice}
+          defaultSpec={defaultSpec}
+          localProbe={localProbe}
+          specs={specs}
+          latestRun={overview?.runs?.[0] ?? null}
+          gpuPowerOn={gpuPowerOn}
+          preferredGpuTarget={preferredGpuTarget}
+          onChangePreferredGpuTarget={setPreferredGpuTarget}
+          onToggleGpuPower={(nextOn) => void handleToggleGpuPower(nextOn)}
+          onReprobeLocal={probeLocalHardware}
+          busy={busy || probingLocal}
+        />
+      </div>
       {notice && <div className="source-result" role="status">{notice}</div>}
       {errorMsg && <div className="action-error" role="alert">{errorMsg}</div>}
 
@@ -362,6 +1015,17 @@ export function ModelStudioPage({
         index={1}
         status={executionMode === "local" || overview?.colab.connected ? "done" : "active"}
         ariaLabelledBy="colab-bridge-title"
+        onRun={() => {
+          if (executionMode === "local") probeLocalHardware();
+          else void refreshAll();
+        }}
+        runDisabled={busy || probingLocal}
+        runLabel={`${t("studio.cellRun")}: ${t("studio.colabTitle")}`}
+        collapsed={collapsedCells.includes("runtime")}
+        onToggleCollapse={() => toggleStudioCell("runtime")}
+        collapseLabel={t("studio.cellCollapse")}
+        expandLabel={t("studio.cellExpand")}
+        collapsedTitle={t("studio.colabTitle")}
       >
         <div className="d5-toolbar">
           <div>
@@ -434,6 +1098,21 @@ export function ModelStudioPage({
                   <option value="notebook_fallback">{t("studio.modeNotebook")}</option>
                   <option value="colab_api">{t("studio.modeColabApi")}</option>
                   <option value="local">{t("studio.modeLocal")}</option>
+                </select>
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.idleTimeout")}</span>
+                <select
+                  aria-label={t("studio.idleTimeout")}
+                  value={String(idleTimeoutMinutes)}
+                  onChange={(e) => setIdleTimeoutMinutes(Number(e.currentTarget.value))}
+                  disabled={busy}
+                >
+                  <option value="0">{t("studio.idleDisabled")}</option>
+                  <option value="15">15 min</option>
+                  <option value="30">30 min</option>
+                  <option value="60">60 min</option>
+                  <option value="120">120 min</option>
                 </select>
               </label>
               {executionMode === "local" ? (
@@ -530,23 +1209,17 @@ export function ModelStudioPage({
                   executionMode === "local" ||
                   localPython.trim() !== (overview?.colab.local_python ?? "") ||
                   localDevice !== (overview?.colab.local_device ?? "auto");
-                if (localCustomized) {
-                  await desktopIpc.studioColabConfigure(
-                    clientId.trim(),
-                    defaultSpec,
-                    executionMode,
-                    allowGpuFallback,
-                    localPython.trim(),
-                    localDevice,
-                  );
-                } else {
-                  await desktopIpc.studioColabConfigure(
-                    clientId.trim(),
-                    defaultSpec,
-                    executionMode,
-                    allowGpuFallback,
-                  );
-                }
+                const idleCustomized =
+                  idleTimeoutMinutes !== (overview?.colab.idle_timeout_minutes ?? 30);
+                await desktopIpc.studioColabConfigure(
+                  clientId.trim(),
+                  defaultSpec,
+                  executionMode,
+                  allowGpuFallback,
+                  localCustomized ? localPython.trim() : undefined,
+                  localCustomized ? localDevice : undefined,
+                  idleCustomized ? idleTimeoutMinutes : undefined,
+                );
                 setNotice(t("studio.colabSaved"));
               })}
             >
@@ -557,15 +1230,7 @@ export function ModelStudioPage({
                 type="button"
                 className="secondary-action"
                 disabled={busy || probingLocal}
-                onClick={() => {
-                  setProbingLocal(true);
-                  setErrorMsg(null);
-                  void desktopIpc
-                    .studioLocalProbe(localPython.trim() || undefined)
-                    .then((res) => setLocalProbe(res))
-                    .catch((err) => setErrorMsg(formatStudioError(err, t)))
-                    .finally(() => setProbingLocal(false));
-                }}
+                onClick={probeLocalHardware}
               >
                 {probingLocal ? t("studio.localProbing") : t("studio.localProbeBtn")}
               </button>
@@ -596,6 +1261,57 @@ export function ModelStudioPage({
             )}
           </div>
         )}
+
+        <div className="colab-oauth-checklist" aria-label={t("studio.oauthChecklist")}>
+          {(overview?.colab.oauth_checklist ?? [
+            { id: "client_id", ok: Boolean(clientId.trim()), detail: clientId.trim() ? "Configured" : "" },
+            { id: "sign_in", ok: Boolean(overview?.colab.connected), detail: "" },
+            {
+              id: "runtime_ready",
+              ok: executionMode === "local" || (Boolean(clientId.trim()) && Boolean(overview?.colab.connected)),
+              detail: "",
+            },
+          ]).map((step) => {
+            const labelKey =
+              step.id === "client_id"
+                ? "studio.oauthStepClientId"
+                : step.id === "sign_in"
+                  ? "studio.oauthStepSignIn"
+                  : "studio.oauthStepRuntime";
+            return (
+              <div key={step.id} className={`colab-oauth-step ${step.ok ? "is-ok" : "is-pending"}`}>
+                <span className="colab-oauth-mark" aria-hidden="true">{step.ok ? "✓" : "○"}</span>
+                <span>{t(labelKey)}</span>
+              </div>
+            );
+          })}
+          <span className="colab-runtime-bar">
+            {overview?.colab.active_runtime?.active
+              ? t("studio.runtimeWarm", {
+                  spec: overview.colab.active_runtime.spec_id || defaultSpec,
+                  idle: overview.colab.active_runtime.idle_seconds,
+                })
+              : t("studio.runtimeIdle")}
+          </span>
+          {overview?.colab.active_runtime?.active && (
+            <button
+              type="button"
+              className="bottom-panel-btn"
+              disabled={busy || disconnectingRuntime}
+              onClick={() => void handleDisconnectRuntime()}
+            >
+              {disconnectingRuntime ? t("studio.disconnecting") : t("studio.disconnectRuntime")}
+            </button>
+          )}
+        </div>
+
+        <ColabScratchpadPanel
+          code={scratchpadCode}
+          onChangeCode={setScratchpadCode}
+          busy={busy}
+          activeRuntime={overview?.colab.active_runtime}
+          onRunCell={handleRunScratchpadCell}
+        />
       </ColabCell>
       )}
 
@@ -604,13 +1320,82 @@ export function ModelStudioPage({
         index={2}
         status={hasCompletedFinetune ? "done" : manifestId ? "active" : "idle"}
         ariaLabelledBy="unsloth-ft-title"
+        onRun={launchFinetune}
+        onStop={activeFinetuneRun ? () => void cancelActiveRun(activeFinetuneRun.run_id) : undefined}
+        running={Boolean(activeFinetuneRun)}
+        runDisabled={busy || !manifestId || !baseModel.trim()}
+        runLabel={`${t("studio.cellRun")}: ${t("studio.finetuneTitle")}`}
+        stopLabel={t("studio.cellStop")}
+        collapsed={collapsedCells.includes("finetune")}
+        onToggleCollapse={() => toggleStudioCell("finetune")}
+        collapseLabel={t("studio.cellCollapse")}
+        expandLabel={t("studio.cellExpand")}
+        collapsedTitle={t("studio.finetuneTitle")}
       >
         <div className="d5-toolbar">
           <div>
             <h2 id="unsloth-ft-title">{t("studio.finetuneTitle")}</h2>
             <p className="d5-subcopy">{t("studio.finetuneSubtitle")}</p>
           </div>
+          <div className="d5-actions">
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={busy || exportingNotebook || !baseModel.trim()}
+              onClick={() => void handleExportNotebook()}
+            >
+              {t("studio.exportIpynb")}
+            </button>
+            <button
+              type="button"
+              className="secondary-action"
+              aria-expanded={showFinetuneCode}
+              onClick={() => setShowFinetuneCode((prev) => !prev)}
+            >
+              {showFinetuneCode ? t("studio.hideCode") : t("studio.showCode")}
+            </button>
+          </div>
         </div>
+        {showFinetuneCode && (
+          <div className="colab-code-preview-box">
+            <div className="colab-code-preview-bar">
+              <span>{t("studio.configPreviewTitle")}</span>
+              <div className="colab-console-actions">
+                <button type="button" className="bottom-panel-btn" onClick={copyFinetunePreset}>
+                  {t("studio.copyPreset")}
+                </button>
+                <button
+                  type="button"
+                  className="bottom-panel-btn"
+                  onClick={() => {
+                    setPresetJsonDraft(finetunePresetJson);
+                    setPresetImportError(null);
+                    setPresetImportOpen((prev) => !prev);
+                  }}
+                >
+                  {t("studio.importPreset")}
+                </button>
+              </div>
+            </div>
+            <pre className="colab-code-preview">{finetunePresetJson}</pre>
+            {presetImportOpen && (
+              <div className="colab-preset-import">
+                <textarea
+                  rows={4}
+                  value={presetJsonDraft}
+                  onChange={(e) => setPresetJsonDraft(e.currentTarget.value)}
+                  aria-label={t("studio.importPreset")}
+                />
+                {presetImportError && <div className="action-error">{presetImportError}</div>}
+                <div className="d5-actions">
+                  <button type="button" className="primary-action" onClick={applyFinetunePreset}>
+                    {t("studio.applyPreset")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
         {overview && overview.datasets.length === 0 ? (
           <div className="studio-empty-guide" role="status">
             <strong>{t("studio.noDatasetTitle")}</strong>
@@ -712,20 +1497,7 @@ export function ModelStudioPage({
                 type="button"
                 className="primary-action"
                 disabled={busy || !manifestId || !baseModel.trim()}
-                onClick={() => void runBusy(async () => {
-                  const res = await desktopIpc.studioFinetuneLaunch({
-                    baseModel: baseModel.trim(),
-                    manifestArtifactId: manifestId,
-                    epochs,
-                    loraR,
-                    learningRate,
-                    runtimeSpec: defaultSpec,
-                    executionMode,
-                    vaccineVectorId,
-                    ...(Number(lisaLayers) > 0 ? { lisaLayers } : {}),
-                  });
-                  setNotice(`${t("studio.runCreated")}: ${res.run.run_id} (${res.run.status})`);
-                })}
+                onClick={launchFinetune}
               >
                 {t("studio.launchFinetune")}
               </button>
@@ -743,6 +1515,14 @@ export function ModelStudioPage({
         index={3}
         status={(overview?.vectors.length ?? 0) > 0 ? "done" : pairs.length > 0 ? "active" : "idle"}
         ariaLabelledBy="steering-extract-title"
+        onRun={extractSteeringVector}
+        runDisabled={busy || pairs.length === 0 || !traitName.trim()}
+        runLabel={`${t("studio.cellRun")}: ${t("studio.steeringTitle")}`}
+        collapsed={collapsedCells.includes("steering")}
+        onToggleCollapse={() => toggleStudioCell("steering")}
+        collapseLabel={t("studio.cellCollapse")}
+        expandLabel={t("studio.cellExpand")}
+        collapsedTitle={t("studio.steeringTitle")}
       >
         <details className="d5-advanced studio-optional-panel" open={pairs.length > 0}>
           <summary>{t("studio.optionalSteeringSummary")}</summary>
@@ -817,16 +1597,7 @@ export function ModelStudioPage({
             type="button"
             className="primary-action"
             disabled={busy || pairs.length === 0 || !traitName.trim()}
-            onClick={() => void runBusy(async () => {
-              const res = await desktopIpc.studioSteeringExtract({
-                baseModel: baseModel.trim(),
-                traitName: traitName.trim(),
-                layerFraction,
-                runtimeSpec: defaultSpec,
-                executionMode,
-              });
-              setNotice(`${t("studio.vectorExtracted")}: ${res.vector.vector_id}`);
-            })}
+            onClick={extractSteeringVector}
           >
             {t("studio.extractVector")}
           </button>
@@ -866,6 +1637,16 @@ export function ModelStudioPage({
           index={4}
           status={hasActiveRun ? "active" : "done"}
           ariaLabelledBy="studio-runs-title"
+          onRun={() => void refreshAll()}
+          running={hasActiveRun}
+          runDisabled={busy}
+          runLabel={`${t("studio.cellRun")}: ${t("studio.recentRuns")}`}
+          stopLabel={t("studio.refreshRuns")}
+          collapsed={collapsedCells.includes("runs")}
+          onToggleCollapse={() => toggleStudioCell("runs")}
+          collapseLabel={t("studio.cellCollapse")}
+          expandLabel={t("studio.cellExpand")}
+          collapsedTitle={t("studio.recentRuns")}
         >
           <div className="d5-toolbar">
             <h2 id="studio-runs-title">{t("studio.recentRuns")}</h2>
@@ -899,22 +1680,32 @@ export function ModelStudioPage({
                 typeof run.config_summary?.local_run_hint === "string"
                   ? run.config_summary.local_run_hint
                   : "";
-              const latestStage =
-                events.length > 0 ? String(events[events.length - 1]?.stage ?? "event") : "";
               return (
                 <li key={run.run_id} className="studio-run-item">
                   <div className="studio-run-meta">
-                    <div>
-                      <code>{run.run_id}</code> · <strong>{run.kind}</strong> · <span>{formatRunStatus(run.status, t)}</span>
-                      {durationLabel && <span> · <span className="d5-badge">{durationLabel}</span></span>}
-                      {autoShutdown && (
-                        <span> · <span className="d5-badge">{t("studio.gpuAutoShutdownBadge")}</span></span>
-                      )}
-                      {fallbackUsed && (
-                        <span> · <span className="d5-badge">{t("studio.gpuFallbackUsed")}: {run.runtime_spec}</span></span>
-                      )}
-                      {trainLoss !== undefined && trainLoss !== null && (
-                        <span> · {t("studio.trainLossLabel")}: <strong>{String(trainLoss)}</strong></span>
+                    <div className="studio-run-head">
+                      <div>
+                        <code>{run.run_id}</code> · <strong>{run.kind}</strong> · <span>{formatRunStatus(run.status, t)}</span>
+                        {durationLabel && <span> · <span className="d5-badge">{durationLabel}</span></span>}
+                        {autoShutdown && (
+                          <span> · <span className="d5-badge">{t("studio.gpuAutoShutdownBadge")}</span></span>
+                        )}
+                        {fallbackUsed && (
+                          <span> · <span className="d5-badge">{t("studio.gpuFallbackUsed")}: {run.runtime_spec}</span></span>
+                        )}
+                        {trainLoss !== undefined && trainLoss !== null && (
+                          <span> · {t("studio.trainLossLabel")}: <strong>{String(trainLoss)}</strong></span>
+                        )}
+                      </div>
+                      {ACTIVE_RUN_STATUSES.has(run.status) && (
+                        <button
+                          type="button"
+                          className="secondary-action studio-cancel-btn"
+                          disabled={cancellingRunId === run.run_id}
+                          onClick={() => void cancelActiveRun(run.run_id)}
+                        >
+                          {cancellingRunId === run.run_id ? t("studio.cancellingRun") : t("studio.cancelRun")}
+                        </button>
                       )}
                     </div>
                     {run.artifacts.adapter_zip_path && (
@@ -945,27 +1736,12 @@ export function ModelStudioPage({
                       </div>
                     )}
                     {run.artifacts.notebook_path && (
-                      <code className="studio-path">{run.artifacts.notebook_path}</code>
+                      <div className="studio-path">
+                        <code>{run.artifacts.notebook_path}</code>
+                      </div>
                     )}
-                    {events.length > 0 && (
-                      <details
-                        className="studio-telemetry-details"
-                        open={ACTIVE_RUN_STATUSES.has(run.status)}
-                      >
-                        <summary>
-                          {t("studio.telemetrySummary", {
-                            count: events.length,
-                            latest: latestStage,
-                          })}
-                        </summary>
-                        <ul className="studio-telemetry-list">
-                          {events.slice(-12).map((ev, idx) => (
-                            <li key={`${run.run_id}-ev-${idx}`}>
-                              {formatTelemetryEvent(ev)}
-                            </li>
-                          ))}
-                        </ul>
-                      </details>
+                    {!hideTelemetryOutputs && (events.length > 0 || ACTIVE_RUN_STATUSES.has(run.status)) && (
+                      <RunLiveTelemetryPanel run={run} />
                     )}
                     {run.error && <div className="action-error">{run.error}</div>}
                   </div>
@@ -973,6 +1749,7 @@ export function ModelStudioPage({
               );
             })}
           </ul>
+          <RunComparePanel runs={overview!.runs} />
         </ColabCell>
       )}
     </div>
@@ -983,42 +1760,116 @@ export function EvalLabPage({
   ready,
   workspace,
   backend,
+  droppedWeights = null,
+  onConsumeDroppedWeights,
   onChooseWorkspace,
   onInitializeWorkspace,
 }: StudioPageProps) {
   const { t } = useI18n();
+  const draftWsKey = workspace?.displayName || "__default__";
+  const initialDraftRef = useRef(loadEvalDraft(draftWsKey));
+  const prevDraftWsKeyRef = useRef(draftWsKey);
+  const [highlightDiff, setHighlightDiff] = useState(true);
+  const [droppedWeightPath, setDroppedWeightPath] = useState<string | null>(null);
   const [vectors, setVectors] = useState<StudioVector[]>([]);
   const [finetuneRuns, setFinetuneRuns] = useState<StudioRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState("");
-  const [adapterPrompt, setAdapterPrompt] = useState("");
-  const [adapterBatchMode, setAdapterBatchMode] = useState(false);
+  const [adapterPrompt, setAdapterPrompt] = useState(() => initialDraftRef.current.adapterPrompt ?? "");
+  const [adapterBatchMode, setAdapterBatchMode] = useState(() => initialDraftRef.current.adapterBatchMode ?? false);
   const [adapterComparison, setAdapterComparison] = useState<StudioAdapterComparison | null>(null);
   const [selectedVectorId, setSelectedVectorId] = useState("");
-  const [prompt, setPrompt] = useState("");
-  const [steeringBatchMode, setSteeringBatchMode] = useState(false);
-  const [alpha, setAlpha] = useState("1.0");
-  const [bakeMode, setBakeMode] = useState<StudioBakeMode>("none");
+  const [prompt, setPrompt] = useState(() => initialDraftRef.current.prompt ?? "");
+  const [steeringBatchMode, setSteeringBatchMode] = useState(() => initialDraftRef.current.steeringBatchMode ?? false);
+  const [alpha, setAlpha] = useState(() => initialDraftRef.current.alpha ?? "1.0");
+  const [bakeMode, setBakeMode] = useState<StudioBakeMode>(() => initialDraftRef.current.bakeMode ?? "none");
   const [executionMode, setExecutionMode] = useState<StudioExecutionMode>("notebook_fallback");
   const [comparison, setComparison] = useState<StudioComparison | null>(null);
   const [exportRunId, setExportRunId] = useState("");
   const [exportVectorId, setExportVectorId] = useState("");
-  const [exportFormat, setExportFormat] = useState<StudioExportFormat>("gguf_q4_k_m");
-  const [exportBakeMode, setExportBakeMode] = useState<StudioBakeMode>("none");
-  const [exportOutputName, setExportOutputName] = useState("");
+  const [exportFormat, setExportFormat] = useState<StudioExportFormat>(() => initialDraftRef.current.exportFormat ?? "gguf_q4_k_m");
+  const [exportBakeMode, setExportBakeMode] = useState<StudioBakeMode>(() => initialDraftRef.current.exportBakeMode ?? "none");
+  const [exportOutputName, setExportOutputName] = useState(() => initialDraftRef.current.exportOutputName ?? "");
   const [exportResult, setExportResult] = useState<StudioModelExportResult | null>(null);
-  const [streamSourcePath, setStreamSourcePath] = useState("");
-  const [streamMode, setStreamMode] = useState<StudioStreamSurgeryMode>("orthogonalize");
+  const [streamSourcePath, setStreamSourcePath] = useState(() => initialDraftRef.current.streamSourcePath ?? "");
+  const [streamMode, setStreamMode] = useState<StudioStreamSurgeryMode>(() => initialDraftRef.current.streamMode ?? "orthogonalize");
   const [streamVectorId, setStreamVectorId] = useState("");
-  const [streamAlpha, setStreamAlpha] = useState("1.0");
-  const [streamLayerScale, setStreamLayerScale] = useState("1.0");
-  const [streamLayersText, setStreamLayersText] = useState("");
+  const [streamAlpha, setStreamAlpha] = useState(() => initialDraftRef.current.streamAlpha ?? "1.0");
+  const [streamLayerScale, setStreamLayerScale] = useState(() => initialDraftRef.current.streamLayerScale ?? "1.0");
+  const [streamLayersText, setStreamLayersText] = useState(() => initialDraftRef.current.streamLayersText ?? "");
   const [streamSubmodules, setStreamSubmodules] = useState<string[]>(["o_proj", "down_proj"]);
-  const [streamOutputName, setStreamOutputName] = useState("");
+  const [streamOutputName, setStreamOutputName] = useState(() => initialDraftRef.current.streamOutputName ?? "");
   const [streamResult, setStreamResult] = useState<StudioStreamBakeResult | null>(null);
   const [streamingBusy, setStreamingBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [activeCell, setActiveCell] = useState<"all" | "adapters" | "surgery" | "steering" | "export">("all");
+  const [activeCell, setActiveCell] = useState<EvalCellTab>(() => initialDraftRef.current.activeCell ?? "all");
+  const [collapsedCells, setCollapsedCells] = useState<string[]>(
+    () => initialDraftRef.current.collapsedCells ?? [],
+  );
+
+  useEffect(() => {
+    if (prevDraftWsKeyRef.current === draftWsKey) return;
+    prevDraftWsKeyRef.current = draftWsKey;
+    const next = loadEvalDraft(draftWsKey);
+    setActiveCell(next.activeCell ?? "all");
+    setCollapsedCells(next.collapsedCells ?? []);
+    setAdapterPrompt(next.adapterPrompt ?? "");
+    setAdapterBatchMode(next.adapterBatchMode ?? false);
+    setPrompt(next.prompt ?? "");
+    setSteeringBatchMode(next.steeringBatchMode ?? false);
+    setAlpha(next.alpha ?? "1.0");
+    setBakeMode(next.bakeMode ?? "none");
+    setExportFormat(next.exportFormat ?? "gguf_q4_k_m");
+    setExportBakeMode(next.exportBakeMode ?? "none");
+    setExportOutputName(next.exportOutputName ?? "");
+    setStreamSourcePath(next.streamSourcePath ?? "");
+    setStreamMode(next.streamMode ?? "orthogonalize");
+    setStreamAlpha(next.streamAlpha ?? "1.0");
+    setStreamLayerScale(next.streamLayerScale ?? "1.0");
+    setStreamLayersText(next.streamLayersText ?? "");
+    setStreamOutputName(next.streamOutputName ?? "");
+  }, [draftWsKey]);
+
+  useEffect(() => {
+    saveEvalDraft(draftWsKey, {
+      activeCell,
+      collapsedCells,
+      adapterPrompt,
+      adapterBatchMode,
+      prompt,
+      steeringBatchMode,
+      alpha,
+      bakeMode,
+      exportFormat,
+      exportBakeMode,
+      exportOutputName,
+      streamSourcePath,
+      streamMode,
+      streamAlpha,
+      streamLayerScale,
+      streamLayersText,
+      streamOutputName,
+    });
+  }, [
+    draftWsKey,
+    activeCell,
+    collapsedCells,
+    adapterPrompt,
+    adapterBatchMode,
+    prompt,
+    steeringBatchMode,
+    alpha,
+    bakeMode,
+    exportFormat,
+    exportBakeMode,
+    exportOutputName,
+    streamSourcePath,
+    streamMode,
+    streamAlpha,
+    streamLayerScale,
+    streamLayersText,
+    streamOutputName,
+  ]);
 
   const refreshOverview = useCallback(async (preserveError = false) => {
     try {
@@ -1063,6 +1914,21 @@ export function EvalLabPage({
   }, [ready, refreshOverview]);
 
   useEffect(() => {
+    if (!ready) return;
+    return subscribeRefreshScopes(["eval", "studio", "workspace"], () => {
+      void refreshOverview(true);
+    });
+  }, [ready, refreshOverview]);
+
+  useEffect(() => {
+    if (!droppedWeights) return;
+    setDroppedWeightPath(droppedWeights.sourcePath);
+    setStreamSourcePath(droppedWeights.sourcePath);
+    setActiveCell((prev) => (prev === "all" || prev === "surgery" ? prev : "adapters"));
+    onConsumeDroppedWeights?.();
+  }, [droppedWeights, onConsumeDroppedWeights]);
+
+  useEffect(() => {
     const syncHashParams = () => {
       const hashRun = readQueryParamFromHash("run");
       if (hashRun) {
@@ -1092,6 +1958,11 @@ export function EvalLabPage({
         executionMode,
       });
       setAdapterComparison(res.comparison);
+      appendOutput({
+        level: "success",
+        source: "eval",
+        message: `${t("eval.adapterComparisonTitle")} (${res.comparison.mode})`,
+      });
     } catch (err) {
       setErrorMsg(formatStudioError(err, t));
     } finally {
@@ -1117,6 +1988,11 @@ export function EvalLabPage({
         executionMode,
       });
       setComparison(res.comparison);
+      appendOutput({
+        level: "success",
+        source: "eval",
+        message: `${t("eval.comparisonTitle")} (Δ ${res.comparison.trait_score_delta >= 0 ? `+${res.comparison.trait_score_delta}` : res.comparison.trait_score_delta})`,
+      });
     } catch (err) {
       setErrorMsg(formatStudioError(err, t));
     } finally {
@@ -1152,6 +2028,8 @@ export function EvalLabPage({
         executionMode,
       });
       setExportResult(res);
+      pushToast({ kind: "success", title: t("eval.exportResultReady") });
+      appendOutput({ level: "success", source: "export", message: `${res.export_format} (${res.run.status})` });
     } catch (err) {
       setErrorMsg(formatStudioError(err, t));
     } finally {
@@ -1238,6 +2116,20 @@ export function EvalLabPage({
   const effectiveExportVectorId = exportIsSeq2Seq ? "" : exportVectorId;
   const adapterBatchRows = adapterComparison?.batch_results ?? [];
   const steeringBatchRows = comparison?.batch_results ?? [];
+  const adapterSingleDiff = useMemo(
+    () =>
+      adapterComparison && adapterBatchRows.length <= 1
+        ? computeWordDiff(adapterComparison.base_output, adapterComparison.finetuned_output)
+        : null,
+    [adapterComparison, adapterBatchRows.length],
+  );
+  const steeringSingleDiff = useMemo(
+    () =>
+      comparison && steeringBatchRows.length <= 1
+        ? computeWordDiff(comparison.base_output, comparison.steered_output)
+        : null,
+    [comparison, steeringBatchRows.length],
+  );
   const evalTabs: { id: "all" | "adapters" | "surgery" | "steering" | "export"; label: string }[] = [
     { id: "all", label: t("studio.cellAll") },
     { id: "adapters", label: t("eval.cellAdapters") },
@@ -1245,6 +2137,24 @@ export function EvalLabPage({
     { id: "steering", label: t("eval.cellSteering") },
     { id: "export", label: t("eval.cellExport") },
   ];
+  const evalCellIds = ["adapters", "surgery", "steering", "export"];
+  const allEvalCollapsed = evalCellIds.every((id) => collapsedCells.includes(id));
+
+  function toggleEvalCell(id: string) {
+    setCollapsedCells((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  }
+
+  function toggleCollapseAllEval() {
+    setCollapsedCells(allEvalCollapsed ? [] : evalCellIds);
+  }
+
+  function clearEvalOutputs() {
+    setAdapterComparison(null);
+    setComparison(null);
+    setStreamResult(null);
+    setExportResult(null);
+    setErrorMsg(null);
+  }
 
   return (
     <div className="studio-stack">
@@ -1254,6 +2164,12 @@ export function EvalLabPage({
         onSelect={setActiveCell}
         ariaLabel={t("eval.cellsAria")}
         runtimeBadge={`${downloadedAdapters.length} adapters · ${vectors.length} vectors`}
+        allCollapsed={allEvalCollapsed}
+        onToggleCollapseAll={toggleCollapseAllEval}
+        collapseAllLabel={t("studio.collapseAll")}
+        expandAllLabel={t("studio.expandAll")}
+        onClearOutputs={clearEvalOutputs}
+        clearOutputsLabel={t("studio.clearOutputs")}
       />
       {errorMsg && <div className="action-error" role="alert">{errorMsg}</div>}
       {(activeCell === "all" || activeCell === "adapters") && (
@@ -1262,6 +2178,14 @@ export function EvalLabPage({
         index={1}
         status={adapterComparison ? "done" : selectableAdapters.length > 0 ? "active" : "idle"}
         ariaLabelledBy="eval-adapters-title"
+        onRun={() => void runAdapterCompare()}
+        runDisabled={busy || !selectedRunId || !adapterPrompt.trim()}
+        runLabel={`${t("studio.cellRun")}: ${t("eval.adaptersTitle")}`}
+        collapsed={collapsedCells.includes("adapters")}
+        onToggleCollapse={() => toggleEvalCell("adapters")}
+        collapseLabel={t("studio.cellCollapse")}
+        expandLabel={t("studio.cellExpand")}
+        collapsedTitle={t("eval.adaptersTitle")}
       >
         <h2 id="eval-adapters-title">{t("eval.adaptersTitle")}</h2>
         {downloadedAdapters.length === 0 ? (
@@ -1324,6 +2248,12 @@ export function EvalLabPage({
                     value={adapterPrompt}
                     placeholder={adapterBatchMode ? t("eval.batchPromptPlaceholder") : t("eval.adapterPromptPlaceholder")}
                     onChange={(e) => setAdapterPrompt(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        void runAdapterCompare();
+                      }
+                    }}
                     disabled={busy}
                   />
                 </label>
@@ -1350,7 +2280,24 @@ export function EvalLabPage({
                   <div className="studio-stack" aria-live="polite">
                     <div className="d5-toolbar">
                       <h3>{t("eval.adapterComparisonTitle")}</h3>
-                      <div className="welcome-actions-row">
+                      <div className="welcome-actions-row eval-diff-controls">
+                        <label className="studio-checkbox">
+                          <input
+                            type="checkbox"
+                            checked={highlightDiff}
+                            onChange={(e) => setHighlightDiff(e.currentTarget.checked)}
+                          />
+                          <span>{t("eval.highlightDiff")}</span>
+                        </label>
+                        {adapterSingleDiff && (
+                          <span className="d5-badge eval-diff-stats">
+                            {t("eval.diffSummary", {
+                              added: adapterSingleDiff.stats.added,
+                              removed: adapterSingleDiff.stats.removed,
+                              pct: adapterSingleDiff.stats.changePct,
+                            })}
+                          </span>
+                        )}
                         <span className="d5-badge">{adapterComparison.mode}</span>
                         {adapterComparison.batch_summary && adapterBatchRows.length > 1 && (
                           <span className="d5-badge">
@@ -1375,18 +2322,23 @@ export function EvalLabPage({
                             </tr>
                           </thead>
                           <tbody>
-                            {adapterBatchRows.map((row) => (
-                              <tr key={`adp-batch-${row.index}`}>
-                                <td><pre className="eval-batch-pre">{row.prompt}</pre></td>
-                                <td><pre className="eval-batch-pre">{row.base_output}</pre></td>
-                                <td><pre className="eval-batch-pre">{row.finetuned_output}</pre></td>
-                                <td>
-                                  <span className="d5-badge">
-                                    {row.changed ? t("eval.changedYes") : t("eval.changedNo")}
-                                  </span>
-                                </td>
-                              </tr>
-                            ))}
+                            {adapterBatchRows.map((row) => {
+                              const rowDiff = highlightDiff
+                                ? computeWordDiff(row.base_output, row.finetuned_output)
+                                : null;
+                              return (
+                                <tr key={`adp-batch-${row.index}`}>
+                                  <td><pre className="eval-batch-pre">{row.prompt}</pre></td>
+                                  <td><pre className="eval-batch-pre">{rowDiff ? <DiffText segments={rowDiff.left} /> : row.base_output}</pre></td>
+                                  <td><pre className="eval-batch-pre">{rowDiff ? <DiffText segments={rowDiff.right} /> : row.finetuned_output}</pre></td>
+                                  <td>
+                                    <span className="d5-badge">
+                                      {row.changed ? t("eval.changedYes") : t("eval.changedNo")}
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -1394,11 +2346,23 @@ export function EvalLabPage({
                       <div className="eval-ab-grid">
                         <article className="eval-card">
                           <h3>{t("eval.baseOutput")}</h3>
-                          <pre className="eval-pre">{adapterComparison.base_output}</pre>
+                          <pre className="eval-pre">
+                            {highlightDiff && adapterSingleDiff ? (
+                              <DiffText segments={adapterSingleDiff.left} />
+                            ) : (
+                              adapterComparison.base_output
+                            )}
+                          </pre>
                         </article>
                         <article className="eval-card eval-card-steered">
                           <h3>{t("eval.finetunedOutput")}</h3>
-                          <pre className="eval-pre">{adapterComparison.finetuned_output}</pre>
+                          <pre className="eval-pre">
+                            {highlightDiff && adapterSingleDiff ? (
+                              <DiffText segments={adapterSingleDiff.right} />
+                            ) : (
+                              adapterComparison.finetuned_output
+                            )}
+                          </pre>
                         </article>
                       </div>
                     )}
@@ -1417,6 +2381,7 @@ export function EvalLabPage({
       <WeightInspectorSection
         runs={finetuneRuns}
         selectedAdapterRunId={selectedRunId}
+        droppedWeightPath={droppedWeightPath}
         onOverviewChanged={refreshOverview}
         onAdapterEdited={(id) => setSelectedRunId(id)}
         busy={busy}
@@ -1428,6 +2393,21 @@ export function EvalLabPage({
         index={2}
         status={streamResult ? "done" : streamingBusy ? "active" : "idle"}
         ariaLabelledBy="stream-surgery-title"
+        onRun={() => void runStreamSurgery()}
+        running={streamingBusy}
+        runDisabled={
+          busy ||
+          streamingBusy ||
+          !streamSourcePath.trim() ||
+          streamSubmodules.length === 0 ||
+          (streamMode !== "layer_scale" && !streamVectorId)
+        }
+        runLabel={`${t("studio.cellRun")}: ${t("eval.streamSurgeryTitle")}`}
+        collapsed={collapsedCells.includes("surgery")}
+        onToggleCollapse={() => toggleEvalCell("surgery")}
+        collapseLabel={t("studio.cellCollapse")}
+        expandLabel={t("studio.cellExpand")}
+        collapsedTitle={t("eval.streamSurgeryTitle")}
       >
         <div className="d5-toolbar">
           <div>
@@ -1587,6 +2567,14 @@ export function EvalLabPage({
         index={3}
         status={comparison ? "done" : selectedVectorId ? "active" : "idle"}
         ariaLabelledBy="eval-controls-title"
+        onRun={() => void runCompare()}
+        runDisabled={busy || !selectedVectorId || !prompt.trim()}
+        runLabel={`${t("studio.cellRun")}: ${t("eval.controlsTitle")}`}
+        collapsed={collapsedCells.includes("steering")}
+        onToggleCollapse={() => toggleEvalCell("steering")}
+        collapseLabel={t("studio.cellCollapse")}
+        expandLabel={t("studio.cellExpand")}
+        collapsedTitle={t("eval.controlsTitle")}
       >
         <h2 id="eval-controls-title">{t("eval.controlsTitle")}</h2>
         <div className="studio-form-grid">
@@ -1637,6 +2625,12 @@ export function EvalLabPage({
             value={prompt}
             placeholder={steeringBatchMode ? t("eval.batchPromptPlaceholder") : t("eval.promptPlaceholder")}
             onChange={(e) => setPrompt(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                e.preventDefault();
+                void runCompare();
+              }
+            }}
             disabled={busy}
           />
         </label>
@@ -1671,7 +2665,24 @@ export function EvalLabPage({
         <section className="d5-panel" aria-labelledby="eval-results-title">
           <div className="d5-toolbar">
             <h2 id="eval-results-title">{t("eval.comparisonTitle")}</h2>
-            <div className="welcome-actions-row">
+            <div className="welcome-actions-row eval-diff-controls">
+              <label className="studio-checkbox">
+                <input
+                  type="checkbox"
+                  checked={highlightDiff}
+                  onChange={(e) => setHighlightDiff(e.currentTarget.checked)}
+                />
+                <span>{t("eval.highlightDiff")}</span>
+              </label>
+              {steeringSingleDiff && (
+                <span className="d5-badge eval-diff-stats">
+                  {t("eval.diffSummary", {
+                    added: steeringSingleDiff.stats.added,
+                    removed: steeringSingleDiff.stats.removed,
+                    pct: steeringSingleDiff.stats.changePct,
+                  })}
+                </span>
+              )}
               <span className="d5-badge">
                 {comparison.mode} · Δ {comparison.trait_score_delta >= 0 ? `+${comparison.trait_score_delta}` : comparison.trait_score_delta}
               </span>
@@ -1698,18 +2709,23 @@ export function EvalLabPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {steeringBatchRows.map((row) => (
-                    <tr key={`steer-batch-${row.index}`}>
-                      <td><pre className="eval-batch-pre">{row.prompt}</pre></td>
-                      <td><pre className="eval-batch-pre">{row.base_output}</pre></td>
-                      <td><pre className="eval-batch-pre">{row.steered_output}</pre></td>
-                      <td>
-                        <span className="d5-badge">
-                          {row.trait_score_delta >= 0 ? `+${row.trait_score_delta}` : row.trait_score_delta}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {steeringBatchRows.map((row) => {
+                    const rowDiff = highlightDiff
+                      ? computeWordDiff(row.base_output, row.steered_output)
+                      : null;
+                    return (
+                      <tr key={`steer-batch-${row.index}`}>
+                        <td><pre className="eval-batch-pre">{row.prompt}</pre></td>
+                        <td><pre className="eval-batch-pre">{rowDiff ? <DiffText segments={rowDiff.left} /> : row.base_output}</pre></td>
+                        <td><pre className="eval-batch-pre">{rowDiff ? <DiffText segments={rowDiff.right} /> : row.steered_output}</pre></td>
+                        <td>
+                          <span className="d5-badge">
+                            {row.trait_score_delta >= 0 ? `+${row.trait_score_delta}` : row.trait_score_delta}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1717,11 +2733,23 @@ export function EvalLabPage({
             <div className="eval-ab-grid">
               <article className="eval-card">
                 <h3>{t("eval.baseOutput")} ({comparison.trait_score_base})</h3>
-                <pre className="eval-pre">{comparison.base_output}</pre>
+                <pre className="eval-pre">
+                  {highlightDiff && steeringSingleDiff ? (
+                    <DiffText segments={steeringSingleDiff.left} />
+                  ) : (
+                    comparison.base_output
+                  )}
+                </pre>
               </article>
               <article className="eval-card eval-card-steered">
                 <h3>{t("eval.steeredOutput")} (α={comparison.alpha}, {comparison.trait_score_steered})</h3>
-                <pre className="eval-pre">{comparison.steered_output}</pre>
+                <pre className="eval-pre">
+                  {highlightDiff && steeringSingleDiff ? (
+                    <DiffText segments={steeringSingleDiff.right} />
+                  ) : (
+                    comparison.steered_output
+                  )}
+                </pre>
               </article>
             </div>
           )}
@@ -1752,6 +2780,14 @@ export function EvalLabPage({
         index={4}
         status={exportResult ? "done" : exportRunId || effectiveExportVectorId ? "active" : "idle"}
         ariaLabelledBy="eval-export-title"
+        onRun={() => void runModelExport()}
+        runDisabled={busy || (!exportRunId && !effectiveExportVectorId)}
+        runLabel={`${t("studio.cellRun")}: ${t("eval.exportTitle")}`}
+        collapsed={collapsedCells.includes("export")}
+        onToggleCollapse={() => toggleEvalCell("export")}
+        collapseLabel={t("studio.cellCollapse")}
+        expandLabel={t("studio.cellExpand")}
+        collapsedTitle={t("eval.exportTitle")}
       >
         <div className="d5-toolbar">
           <div>

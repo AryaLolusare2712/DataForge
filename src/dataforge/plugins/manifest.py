@@ -30,7 +30,7 @@ _DEPENDENCY = re.compile(r"^[A-Za-z0-9_.-]+==[A-Za-z0-9][A-Za-z0-9.+!-]*$")
 _CONSTRAINT = re.compile(r"^(>=|>|<=|<|==)(\d+\.\d+\.\d+)$")
 
 
-def load_manifest(path: str | Path, *, dataforge_version: str = "0.1.0") -> PluginManifest:
+def load_manifest(path: str | Path, *, dataforge_version: str = "0.2.0") -> PluginManifest:
     try:
         with Path(path).open("rb") as stream:
             document = tomllib.load(stream)

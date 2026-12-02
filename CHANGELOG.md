@@ -4,6 +4,19 @@ All notable changes to **DataForge** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- **VS Code × Google Colab Hybrid Desktop Workbench:** Editor tab strip with close/reopen (`+`), sticky breadcrumbs, collapsible sidebar, bottom status bar (workspace switcher, local engine status, quick `EN`/`VI` toggle, `Auto`/`Light`/`Dark` theme cycler), Split View, invalid workspace recovery card, and in-app CLI overlay.
+- **Pure-CLI Agent v2 (`dforge` · `dataforge.live.v1`) & Embedded Terminal:** Complete **67/67 RPC** parity via Desktop Live IPC or `--headless` bundled sidecar, on-demand `agent-brief` / `schema`, token-saving output filters (`--fields`, `--limit`, `--max-bytes`, `--summary`, `-c`), `--dry-run` / `--yes` confirmation guardrails on 9 destructive RPCs, `--wait` NDJSON polling, `$steps[i]` batch chaining, semantic exit codes (`0/1/2/3/4/5/10`), and one-click CLI installation from Settings.
+- **Live Studio Telemetry, Cancellation & Batch Evaluation:** Real-time WebSocket/IPC run progress updates, cooperative run cancellation, persistent UI/Studio drafts, SFT `.jsonl`/`.csv`/`.tsv` import with QA diagnostics, and batch `--prompts` comparison across `eval steer`, `eval adapter`, and `studio compare-adapter`.
+- **In-App Update Checker & Installer (`Settings`):** Check GitHub Releases (`v*`), verify release host and SHA-256 metadata, and install updates in-app.
+
+### Fixed
+- **Batch `--prompts` Comparison & CLI Forwarding:** Allowed empty `prompt` when `prompts` batch inputs are supplied on `studio.steering.compare` / `studio.adapter.compare` and wired `--prompts` across `eval steer`, `eval adapter`, and `studio compare-adapter`.
+- **Fail-Closed `--yes` Guardrail on Plugin Admin RPCs:** Marked `plugin.developer_mode.set`, `plugin.repository.install`, `plugin.capability.install`, and `plugin.trust_revision` as destructive so CLI invocations require explicit `-y` / `--yes` confirmation.
+- **Plugin Compatibility Range:** Updated built-in plugin manifests (`dataforge_compatibility = ">=0.1.0,<1.0.0"`) and passed `DATAFORGE_VERSION` explicitly to `PluginRegistry`.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

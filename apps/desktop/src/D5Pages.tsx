@@ -2,6 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DesktopIpcError, desktopIpc } from "./desktopIpc";
 import { useI18n } from "./i18n";
 import type { TranslationKey } from "./i18n";
+import {
+  appendOutput,
+  pushToast,
+  requestWorkspacePick,
+  subscribeRefreshScopes,
+} from "./workbenchBus";
 import type {
   BackendStatus,
   DatasetListResult,
@@ -77,6 +83,12 @@ function useDatasets(ready: boolean, t: (key: TranslationKey) => string) {
     finally { setLoading(false); }
   }, [ready, t]);
   useEffect(() => { void load(""); }, [load]);
+  useEffect(() => {
+    if (!ready) return;
+    return subscribeRefreshScopes(["datasets", "search", "export", "workspace"], () => {
+      void load(cursor);
+    });
+  }, [ready, cursor, load]);
   const next = () => {
     if (!page?.nextCursor) return;
     setHistory((items) => [...items, cursor]);
@@ -95,12 +107,19 @@ function Empty({ children }: { children: string }) {
   return <p className="d5-empty">{children}</p>;
 }
 
+function readSearchQueryFromHash(): string {
+  const hash = window.location.hash;
+  const qIdx = hash.indexOf("?");
+  if (qIdx < 0) return "";
+  return new URLSearchParams(hash.slice(qIdx + 1)).get("q") ?? "";
+}
+
 export function SearchPage({ ready }: { ready: boolean }) {
   const { t } = useI18n();
   const listing = useDatasets(ready, t);
   const [selected, setSelected] = useState("");
   const [selectedNameResult, setSelectedNameResult] = useState<DatasetSummary | null>(null);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(readSearchQueryFromHash);
   const [submitted, setSubmitted] = useState("");
   const [result, setResult] = useState<SearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -120,6 +139,15 @@ export function SearchPage({ ready }: { ready: boolean }) {
   const pickerDatasets = dataset && !listing.datasets.some((item) => item.manifestArtifactId === selected)
     ? [dataset, ...listing.datasets]
     : listing.datasets;
+
+  useEffect(() => {
+    const syncQuery = () => {
+      const next = readSearchQueryFromHash();
+      if (next) setQuery(next);
+    };
+    window.addEventListener("hashchange", syncQuery);
+    return () => window.removeEventListener("hashchange", syncQuery);
+  }, []);
 
   useEffect(() => {
     const requestId = ++nameSearchSequence.current;
@@ -186,7 +214,7 @@ export function SearchPage({ ready }: { ready: boolean }) {
     return () => { window.clearTimeout(timer); requestSequence.current += 1; };
   }, [query, dataset, search]);
 
-  if (!ready) return <section className="d5-panel"><Empty>{t("search.localWorkspace")}</Empty></section>;
+  if (!ready) return <section className="d5-panel"><Empty>{t("search.localWorkspace")}</Empty><button type="button" className="primary-action empty-inline-action" onClick={requestWorkspacePick}>{t("workbench.chooseWorkspace")}</button></section>;
   return <section className="d5-page" aria-label={t("search.localCorpus")}>
     <div className="d5-panel">
       <p className="d5-explainer"><strong>{t("search.matchingRecords")}</strong> — {t("search.explainer")}</p>
@@ -292,7 +320,12 @@ export function ExportPage({ ready }: { ready: boolean }) {
     setLoading(true);
     setError(null);
     setResult(null);
-    try { setResult(await desktopIpc.runExport(dataset.manifestArtifactId, dataset.manifestContentHash)); }
+    try {
+      const exportResult = await desktopIpc.runExport(dataset.manifestArtifactId, dataset.manifestContentHash);
+      setResult(exportResult);
+      pushToast({ kind: "success", title: t("toast.exportComplete"), detail: exportResult.outputName });
+      appendOutput({ level: "success", source: "export", message: exportResult.outputName });
+    }
     catch (reason) {
       setError(safeError(reason, t));
       if (reason instanceof DesktopIpcError && reason.diagnostic.code === "DF612") setDestination(null);
@@ -300,7 +333,7 @@ export function ExportPage({ ready }: { ready: boolean }) {
     finally { setLoading(false); }
   }
 
-  if (!ready) return <section className="d5-panel"><Empty>{t("export.localWorkspace")}</Empty></section>;
+  if (!ready) return <section className="d5-panel"><Empty>{t("export.localWorkspace")}</Empty><button type="button" className="primary-action empty-inline-action" onClick={requestWorkspacePick}>{t("workbench.chooseWorkspace")}</button></section>;
   const previewCounts = prepared?.verificationState === "VALID" ? prepared.splitCounts : dataset?.splitCounts;
   const files = previewCounts
     ? [...["train", "validation", "test"].filter((name) => Object.hasOwn(previewCounts, name)).map((name) => `${name}.jsonl`), "manifest.json"]
@@ -571,6 +604,12 @@ export function DiagnosticsPage({ backend, workspace }: { backend: BackendStatus
     finally { setLoading(false); }
   }, [ready, t]);
   useEffect(() => { void refreshAll(); }, [refreshAll]);
+  useEffect(() => {
+    if (!ready) return;
+    return subscribeRefreshScopes(["diagnostics", "workspace"], () => {
+      void refreshAll();
+    });
+  }, [ready, refreshAll]);
 
   const runDoctor = useCallback(async () => {
     setLoading(true); setError(null); setConfirmFix(false); setFixAcknowledged(false);
@@ -594,6 +633,7 @@ export function DiagnosticsPage({ backend, workspace }: { backend: BackendStatus
     try {
       const result = await desktopIpc.diagnosticFixSafe(doctor.safeFixCandidateCount);
       setFixResults(result); setDoctor(await desktopIpc.diagnosticDoctor()); setStatus(await desktopIpc.diagnosticStatus());
+      appendOutput({ level: "info", source: "diagnostics", message: `Safe fix applied (${result.appliedCount} applied)` });
     } catch (reason) { setError(safeError(reason, t)); }
     finally { setLoading(false); }
   }

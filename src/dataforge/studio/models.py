@@ -232,6 +232,7 @@ class ColabConfig:
     allow_gpu_fallback: bool = False
     local_python: str = ""
     local_device: LocalDevicePreference = "auto"
+    idle_timeout_minutes: int = 30
 
     def __post_init__(self) -> None:
         if self.execution_mode not in {"colab_api", "notebook_fallback", "local"}:
@@ -247,6 +248,13 @@ class ColabConfig:
             raise StudioError("DF618", "local_python must be a bounded valid path string")
         if self.local_device not in {"auto", "cuda", "mps", "cpu"}:
             raise StudioError("DF618", "local_device must be auto, cuda, mps, or cpu")
+        if (
+            isinstance(self.idle_timeout_minutes, bool)
+            or not isinstance(self.idle_timeout_minutes, int)
+            or self.idle_timeout_minutes < 0
+            or self.idle_timeout_minutes > 240
+        ):
+            raise StudioError("DF618", "idle_timeout_minutes must be an integer between 0 and 240")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -258,12 +266,23 @@ class ColabConfig:
             "allow_gpu_fallback": self.allow_gpu_fallback,
             "local_python": self.local_python,
             "local_device": self.local_device,
+            "idle_timeout_minutes": self.idle_timeout_minutes,
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ColabConfig:
         mode = str(raw.get("execution_mode") or "notebook_fallback")
         local_device = str(raw.get("local_device") or "auto").strip().lower() or "auto"
+        raw_idle = raw.get("idle_timeout_minutes", 30)
+        if isinstance(raw_idle, bool):
+            raise StudioError("DF618", "idle_timeout_minutes must be an integer between 0 and 240")
+        if raw_idle is None or raw_idle == "":
+            idle_timeout = 30
+        else:
+            try:
+                idle_timeout = int(raw_idle)
+            except (TypeError, ValueError):
+                raise StudioError("DF618", "idle_timeout_minutes must be an integer between 0 and 240") from None
         return cls(
             client_id=str(raw.get("client_id") or "").strip(),
             default_spec=str(raw.get("default_spec") or "gpu_t4").strip(),
@@ -273,6 +292,7 @@ class ColabConfig:
             allow_gpu_fallback=bool(raw.get("allow_gpu_fallback", False)),
             local_python=str(raw.get("local_python") or "").strip(),
             local_device=local_device,  # type: ignore[arg-type]
+            idle_timeout_minutes=idle_timeout,
         )
 
 

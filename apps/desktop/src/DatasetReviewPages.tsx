@@ -11,6 +11,7 @@ import type {
 } from "./desktopIpc";
 import { useI18n } from "./i18n";
 import type { TranslationKey } from "./i18n";
+import { appendOutput, pushToast, requestWorkspacePick, subscribeRefreshScopes } from "./workbenchBus";
 
 const splitKeys = { train: "datasets.split.train", validation: "datasets.split.validation", test: "datasets.split.test" } as const;
 
@@ -26,8 +27,7 @@ export function HomeDataSummary({ ready }: { ready: boolean }) {
   const [reviews, setReviews] = useState<ReviewSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
+  const loadSummary = useCallback(() => {
     if (!ready) {
       setDatasets([]);
       setReviews([]);
@@ -35,14 +35,23 @@ export function HomeDataSummary({ ready }: { ready: boolean }) {
     }
     void Promise.all([desktopIpc.listDatasets("5"), desktopIpc.listReviews("OPEN", "5")])
       .then(([datasetResult, reviewResult]) => {
-        if (!active) return;
         setDatasets(datasetResult.datasets);
         setReviews(reviewResult.items);
         setError(null);
       })
-      .catch((reason: unknown) => { if (active) setError(safeError(reason, t)); });
-    return () => { active = false; };
+      .catch((reason: unknown) => { setError(safeError(reason, t)); });
   }, [ready, t]);
+
+  useEffect(() => {
+    loadSummary();
+  }, [loadSummary]);
+
+  useEffect(() => {
+    if (!ready) return;
+    return subscribeRefreshScopes(["datasets", "review", "workspace"], () => {
+      loadSummary();
+    });
+  }, [ready, loadSummary]);
 
   return (
     <section className="recent-jobs" aria-label={t("home.dataAndReview")}>
@@ -60,9 +69,17 @@ export function HomeDataSummary({ ready }: { ready: boolean }) {
   );
 }
 
+function readHashParam(key: string): string {
+  const hash = window.location.hash;
+  const qIdx = hash.indexOf("?");
+  if (qIdx < 0) return "";
+  return new URLSearchParams(hash.slice(qIdx + 1)).get(key) ?? "";
+}
+
 export function DatasetsPage({ ready }: { ready: boolean }) {
   const { t } = useI18n();
   const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
+  const [requestedDatasetId, setRequestedDatasetId] = useState<string>(() => readHashParam("dataset"));
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<DatasetDetail | null>(null);
   const [split, setSplit] = useState<DatasetPageResult["split"]>("train");
@@ -95,6 +112,25 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
   }, [ready, t]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  useEffect(() => {
+    const syncRequestedDataset = () => setRequestedDatasetId(readHashParam("dataset"));
+    window.addEventListener("hashchange", syncRequestedDataset);
+    return () => window.removeEventListener("hashchange", syncRequestedDataset);
+  }, []);
+
+  useEffect(() => {
+    if (requestedDatasetId && datasets.some((item) => item.manifestArtifactId === requestedDatasetId)) {
+      setSelected(requestedDatasetId);
+    }
+  }, [requestedDatasetId, datasets]);
+
+  useEffect(() => {
+    if (!ready) return;
+    return subscribeRefreshScopes(["datasets", "workspace"], () => {
+      void refresh();
+    });
+  }, [ready, refresh]);
 
   useEffect(() => {
     const query = nameQuery.trim();
@@ -181,7 +217,7 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
     }
   };
 
-  if (!ready) return <Empty message={t("datasets.chooseWorkspace")} />;
+  if (!ready) return <Empty message={t("datasets.chooseWorkspace")} actionLabel={t("workbench.chooseWorkspace")} onAction={requestWorkspacePick} />;
   return (
     <section className="data-page" aria-label={t("datasets.aria")} aria-busy={loading || nameSearching}>
       <p className="visually-hidden" role="status" aria-live="polite">{loading || nameSearching ? t("datasets.loading") : ""}</p>
@@ -238,10 +274,18 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
   );
 }
 
+function readReviewItemParamFromHash(): string {
+  const hash = window.location.hash;
+  const qIdx = hash.indexOf("?");
+  if (qIdx < 0) return "";
+  return new URLSearchParams(hash.slice(qIdx + 1)).get("item") ?? "";
+}
+
 export function ReviewPage({ ready }: { ready: boolean }) {
   const { t, language } = useI18n();
   const [items, setItems] = useState<ReviewSummary[]>([]);
   const [filter, setFilter] = useState("OPEN");
+  const [requestedItemId, setRequestedItemId] = useState<string>(readReviewItemParamFromHash);
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<ReviewDetail | null>(null);
   const [pending, setPending] = useState<"ACCEPT" | "REJECT" | "EDIT" | null>(null);
@@ -287,13 +331,38 @@ export function ReviewPage({ ready }: { ready: boolean }) {
     try {
       const result = await desktopIpc.listReviews(filter, "20");
       setItems(result.items);
-      setSelected((current) => current && result.items.some((item) => item.reviewId === current) ? current : result.items[0]?.reviewId ?? null);
+      setSelected((current) => {
+        if (requestedItemId && result.items.some((item) => item.reviewId === requestedItemId)) {
+          return requestedItemId;
+        }
+        return current && result.items.some((item) => item.reviewId === current)
+          ? current
+          : result.items[0]?.reviewId ?? null;
+      });
       setError(null);
     } catch (reason) { setError(safeError(reason, t)); }
     finally { setLoading(false); }
-  }, [ready, filter, t]);
+  }, [ready, filter, requestedItemId, t]);
+
+  useEffect(() => {
+    const syncRequestedItem = () => setRequestedItemId(readReviewItemParamFromHash());
+    window.addEventListener("hashchange", syncRequestedItem);
+    return () => window.removeEventListener("hashchange", syncRequestedItem);
+  }, []);
+
+  useEffect(() => {
+    if (requestedItemId && items.some((item) => item.reviewId === requestedItemId)) {
+      setSelected(requestedItemId);
+    }
+  }, [requestedItemId, items]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (!ready) return;
+    return subscribeRefreshScopes(["review", "workspace"], () => {
+      void refresh();
+    });
+  }, [ready, refresh]);
   useEffect(() => {
     let active = true;
     if (!ready || !selected) { setDetail(null); return; }
@@ -348,6 +417,8 @@ export function ReviewPage({ ready }: { ready: boolean }) {
       setDetail(updated);
       setWatchReplacement(Boolean(updated.replacementJobId));
       setError(null);
+      pushToast({ kind: "success", title: t("toast.reviewSaved"), detail: updated.reviewId });
+      appendOutput({ level: "success", source: "review", message: `${updated.reviewId} -> ${updated.state}` });
     } catch (reason) {
       if (reason instanceof DesktopIpcError && reason.diagnostic.code === "DF436") {
         setPending(null);
@@ -372,7 +443,52 @@ export function ReviewPage({ ready }: { ready: boolean }) {
     setPending(action);
   }
 
-  if (!ready) return <Empty message={t("review.openWorkspace")} />;
+  useEffect(() => {
+    if (!ready || !selected) return;
+    document.querySelector(".data-list .data-list-item.selected")?.scrollIntoView?.({ block: "nearest" });
+  }, [ready, selected]);
+
+  useEffect(() => {
+    if (!ready || pending || loading || items.length === 0) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable)) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (event.key === "ArrowDown" || key === "j") {
+        event.preventDefault();
+        const idx = items.findIndex((item) => item.reviewId === selected);
+        const nextItem = items[idx < 0 ? 0 : Math.min(items.length - 1, idx + 1)];
+        if (nextItem) {
+          setSelected(nextItem.reviewId);
+          setPending(null);
+          setWatchReplacement(false);
+        }
+      } else if (event.key === "ArrowUp" || key === "k") {
+        event.preventDefault();
+        const idx = items.findIndex((item) => item.reviewId === selected);
+        const prevItem = items[idx <= 0 ? 0 : idx - 1];
+        if (prevItem) {
+          setSelected(prevItem.reviewId);
+          setPending(null);
+          setWatchReplacement(false);
+        }
+      } else if (key === "a" && detail && (detail.state === "OPEN" || detail.state === "CLAIMED")) {
+        event.preventDefault();
+        setPending("ACCEPT");
+      } else if (key === "r" && detail && (detail.state === "OPEN" || detail.state === "CLAIMED")) {
+        event.preventDefault();
+        setPending("REJECT");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [ready, pending, loading, items, selected, detail]);
+
+  if (!ready) return <Empty message={t("review.openWorkspace")} actionLabel={t("workbench.chooseWorkspace")} onAction={requestWorkspacePick} />;
   return (
     <section className="data-page" aria-label={t("review.workspace")} aria-busy={loading}>
       <p className="visually-hidden" role="status" aria-live="polite">{loading ? t("review.updating") : ""}</p>
@@ -386,6 +502,7 @@ export function ReviewPage({ ready }: { ready: boolean }) {
       {error && <p className="data-error" role="alert">{error} · {t("review.refreshBeforeRetry")}</p>}
       <div className="review-filters" role="group" aria-label={t("review.status")}>
         {(["OPEN", "CLAIMED", "DECIDED", "CANCELLED", "INVALID"] as const).map((state) => <button key={state} className={filter === state ? "selected" : ""} aria-pressed={filter === state} onClick={() => { setFilter(state); setPending(null); setWatchReplacement(false); }}>{reviewStateLabel(state, t)}</button>)}
+        <span className="review-shortcuts-hint">{t("review.shortcutsHint")}</span>
       </div>
       <div className="data-layout review-layout">
         <div className="data-list" aria-label={t("review.items")}>{items.length === 0 ? <Empty message={t("review.noItems")} /> : items.map((item) => <button key={item.reviewId} className={`data-list-item${selected === item.reviewId ? " selected" : ""}`} aria-pressed={selected === item.reviewId} onClick={() => { setSelected(item.reviewId); setPending(null); setWatchReplacement(false); }}><strong>{qaStatusLabel(item.qaStatus, t)} · {t(item.mode === "source_only" ? "review.sourceAndOutput" : "review.expectedOutput")}</strong><span>{item.sourcePreview ?? t("common.emptyValue")}</span><small>{new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US").format(new Date(item.updatedAt))}</small></button>)}</div>
@@ -406,8 +523,25 @@ export function ReviewPage({ ready }: { ready: boolean }) {
   );
 }
 
-function Empty({ message }: { message: string }) {
-  return <div className="empty-inline">{message}</div>;
+function Empty({
+  message,
+  actionLabel,
+  onAction,
+}: {
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <div className="empty-inline">
+      <span>{message}</span>
+      {actionLabel && onAction && (
+        <button type="button" className="primary-action empty-inline-action" onClick={onAction}>
+          {actionLabel}
+        </button>
+      )}
+    </div>
+  );
 }
 
 function qaStatusLabel(status: string, t: (key: TranslationKey) => string): string {

@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -480,7 +481,20 @@ def _post_token_form(
     body = urlencode(dict(form)).encode("utf-8")
     status, _resp_headers, raw = http("POST", GOOGLE_OAUTH_TOKEN_URL, headers, body)
     if status >= 400:
-        raise StudioError("DF099", f"Google OAuth token endpoint returned HTTP {status}")
+        detail = ""
+        try:
+            err_body = json.loads(raw.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            err_body = None
+        if isinstance(err_body, Mapping):
+            err_code = str(err_body.get("error") or "").strip()
+            err_desc = str(err_body.get("error_description") or "").strip()
+            joined = f"{err_code}: {err_desc}".strip(": ") if (err_code or err_desc) else ""
+            cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", joined).strip()
+            if cleaned:
+                detail = cleaned[:160]
+        suffix = f" ({detail})" if detail else ""
+        raise StudioError("DF099", f"Google OAuth token endpoint returned HTTP {status}{suffix}")
     try:
         decoded = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -546,28 +560,28 @@ def _handle_oauth_callback_path(
     if oauth_err:
         return (
             400,
-            b"<h1>Data-Forge OAuth Failed</h1><p>You may close this tab.</p>",
+            b"<h1>DataForge OAuth Failed</h1><p>You may close this tab.</p>",
             None,
             f"Google OAuth returned error: {oauth_err}",
         )
     if got_state != expected_state:
         return (
             400,
-            b"<h1>Data-Forge OAuth State Mismatch</h1><p>You may close this tab.</p>",
+            b"<h1>DataForge OAuth State Mismatch</h1><p>You may close this tab.</p>",
             None,
             "OAuth state mismatch; login aborted",
         )
     if not got_code:
         return (
             400,
-            b"<h1>Data-Forge OAuth Missing Code</h1><p>You may close this tab.</p>",
+            b"<h1>DataForge OAuth Missing Code</h1><p>You may close this tab.</p>",
             None,
             "OAuth callback missing authorization code",
         )
     return (
         200,
         (
-            b"<h1>Data-Forge Connected to Google Colab</h1>"
+            b"<h1>DataForge Connected to Google Colab</h1>"
             b"<p>Authentication succeeded. You may close this browser tab.</p>"
         ),
         got_code,
@@ -807,11 +821,27 @@ def extract_jupyter_ws_result(
                 stderr_parts.append(text)
             else:
                 stdout_parts.append(text)
+        elif mtype == "execute_result":
+            data = content.get("data")
+            if isinstance(data, Mapping):
+                plain = data.get("text/plain")
+                if isinstance(plain, str) and plain:
+                    stdout_parts.append(plain if plain.endswith("\n") else plain + "\n")
         elif mtype == "error":
             ename = str(content.get("ename") or "KernelError")
             evalue = str(content.get("evalue") or "")
             exec_status = "error"
             kernel_error = f"{ename}: {evalue}".strip(": ")
+            tb_raw = content.get("traceback")
+            if isinstance(tb_raw, list) and tb_raw:
+                cleaned_tb = [
+                    re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(line))
+                    for line in tb_raw
+                    if isinstance(line, str)
+                ]
+                tb_text = "\n".join(line for line in cleaned_tb if line.strip())[:4096]
+                if tb_text:
+                    stderr_parts.append(tb_text if tb_text.endswith("\n") else tb_text + "\n")
         elif mtype == "execute_reply":
             reply_status = str(content.get("status") or "ok")
             exec_status = reply_status
@@ -838,6 +868,7 @@ def _execute_via_jupyter_ws(
     *,
     timeout_s: float = 1800.0,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> dict[str, Any]:
     """Execute Python code over RFC 6455 TLS WebSocket /api/kernels/{id}/channels."""
     parsed = urlparse(base_url)
@@ -851,14 +882,14 @@ def _execute_via_jupyter_ws(
         hashlib.sha1((key_b64 + _WS_MAGIC_GUID).encode("ascii")).digest()
     ).decode("ascii")
 
-    ctx = ssl.create_default_context()
+    ctx = ssl_context or ssl.create_default_context()
     raw_sock = socket.create_connection((host, port), timeout=30)
     sock = ctx.wrap_socket(raw_sock, server_hostname=host)
     sock.settimeout(min(60.0, max(5.0, float(timeout_s))))
     try:
         req_lines = [
             f"GET {ws_path} HTTP/1.1",
-            f"Host: {host}",
+            f"Host: {parsed.netloc}",
             "Upgrade: websocket",
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {key_b64}",
@@ -1250,6 +1281,7 @@ class ColabApiClient:
         *,
         kernel_name: str = "python3",
         job_tag: str = "studio_job",
+        timeout_s: float = 1800.0,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Upload runner script and execute via Jupyter session + WebSocket channels."""
@@ -1284,6 +1316,7 @@ class ColabApiClient:
                     session_id,
                     j_headers,
                     code,
+                    timeout_s=timeout_s,
                     on_event=on_event,
                 )
             else:
@@ -1300,6 +1333,8 @@ class ColabApiClient:
                 "runner_path": runner_path,
                 "status": str(exec_resp.get("status") or "ok"),
                 "stdout": stdout,
+                "stderr": str(exec_resp.get("stderr") or ""),
+                "error": exec_resp.get("error"),
                 "events": list(exec_resp.get("events") or parse_dataforge_events(stdout)),
                 "result": exec_resp.get("result") or {},
             }
@@ -1322,6 +1357,8 @@ class ColabApiClient:
             "runner_path": runner_path,
             "status": str(exec_resp.get("status") or "ok"),
             "stdout": stdout,
+            "stderr": str(exec_resp.get("stderr") or ""),
+            "error": exec_resp.get("error"),
             "events": events,
             "result": exec_resp.get("result") or {},
         }
