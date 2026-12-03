@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID
 
+from dataforge.security.secrets import is_allowed_secret_slot
+
 from .errors import ProtocolFault
 
 PROTOCOL_VERSION = "dataforge.desktop.v1"
@@ -81,6 +83,16 @@ _REQUEST_METHODS = frozenset(
         "studio.notebook.export",
         "studio.runs.list",
         "studio.runs.cancel",
+        "studio.hf.status",
+        "studio.hf.auth",
+        "studio.hf.search",
+        "studio.hf.pull",
+        "studio.hf.push",
+        "studio.ssh.configure",
+        "studio.ssh.probe",
+        "secrets.status",
+        "secrets.set",
+        "secrets.delete",
         "shutdown",
     }
 )
@@ -172,6 +184,16 @@ _PAYLOAD_KEYS = {
     "studio.notebook.export": frozenset({"workspace", "base_model"}),
     "studio.runs.list": frozenset({"workspace"}),
     "studio.runs.cancel": frozenset({"workspace", "run_id"}),
+    "studio.hf.status": frozenset({"workspace"}),
+    "studio.hf.auth": frozenset({"workspace", "action"}),
+    "studio.hf.search": frozenset({"workspace", "query"}),
+    "studio.hf.pull": frozenset({"workspace", "repo_id", "revision"}),
+    "studio.hf.push": frozenset({"workspace", "repo_id", "artifact_kind", "confirmation"}),
+    "studio.ssh.configure": frozenset({"workspace"}),
+    "studio.ssh.probe": frozenset({"workspace"}),
+    "secrets.status": frozenset({"workspace"}),
+    "secrets.set": frozenset({"workspace", "slot", "value"}),
+    "secrets.delete": frozenset({"workspace", "slot"}),
     "shutdown": frozenset(),
 }
 _OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
@@ -213,6 +235,37 @@ _OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
     "studio.vector.edit": frozenset(
         {"new_trait_name", "clamp_abs", "zero_neuron_indices", "keep_top_k"}
     ),
+    "studio.hf.status": frozenset({"verify"}),
+    "studio.hf.auth": frozenset({"token"}),
+    "studio.hf.search": frozenset({"kind", "limit", "safetensors_only"}),
+    "studio.hf.pull": frozenset({"kind", "files"}),
+    "studio.hf.push": frozenset(
+        {
+            "run_id",
+            "vector_id",
+            "source_path",
+            "private",
+            "license",
+            "commit_message",
+            "branch",
+        }
+    ),
+    "studio.ssh.configure": frozenset(
+        {
+            "host_id",
+            "hostname",
+            "port",
+            "username",
+            "remote_work_dir",
+            "remote_python",
+            "host_key_policy",
+            "known_hosts_path",
+            "connect_timeout_s",
+            "set_as_default_mode",
+        }
+    ),
+    "studio.ssh.probe": frozenset({"host_id"}),
+    "secrets.status": frozenset({"slot"}),
 }
 _PATH_FIELDS = frozenset({"workspace", "source", "destination_root", "path", "source_path"})
 _IDENTIFIER_FIELDS = frozenset({"materialization_id", "job_id"})
@@ -226,6 +279,7 @@ _CONFIRMATIONS = {
     "plugin.capability.install": "INSTALL_FIRST_PARTY_CAPABILITY",
     "plugin.trust_revision": "TRUST_EXACT_PLUGIN_REVISION",
     "plugin.remove": "REMOVE_PLUGIN_RUNTIME_ONLY",
+    "studio.hf.push": "PUSH_HUGGINGFACE_HUB",
 }
 
 
@@ -395,10 +449,37 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 method == "studio.model.export"
                 and key in {"run_id", "vector_id", "output_name"}
             )
+            or (method == "studio.hf.status" and key == "verify")
+            or (method == "studio.hf.auth" and key == "token")
+            or (method == "studio.hf.search" and key in {"kind", "safetensors_only"})
+            or (method == "studio.hf.pull" and key in {"kind", "files"})
+            or (
+                method == "studio.hf.push"
+                and key
+                in {"run_id", "vector_id", "source_path", "private", "license", "commit_message", "branch"}
+            )
             or (
                 method.startswith("studio.")
                 and key in {"vaccine_vector_id", "runtime_spec", "execution_mode"}
             )
+            or (
+                method == "studio.ssh.configure"
+                and key
+                in {
+                    "host_id",
+                    "hostname",
+                    "port",
+                    "username",
+                    "remote_work_dir",
+                    "remote_python",
+                    "host_key_policy",
+                    "known_hosts_path",
+                    "connect_timeout_s",
+                    "set_as_default_mode",
+                }
+            )
+            or (method == "studio.ssh.probe" and key == "host_id")
+            or (method == "secrets.status" and key == "slot")
         )
         max_item_len = 65536 if key in {"code", "scratchpad_code"} else 16384
         if (
@@ -440,8 +521,12 @@ def parse_request(payload: bytes) -> DesktopRequest:
             raise ProtocolFault("DF618")
         if key == "query" and len(item) > 512:
             raise ProtocolFault("DF618")
-        if key == "kind" and item not in {"run", "artifact"}:
-            raise ProtocolFault("DF618")
+        if key == "kind":
+            if method in {"studio.hf.search", "studio.hf.pull"}:
+                if item and item not in {"model", "dataset"}:
+                    raise ProtocolFault("DF618")
+            elif item not in {"run", "artifact"}:
+                raise ProtocolFault("DF618")
         if key == "identifier" and len(item) > 256:
             raise ProtocolFault("DF618")
         if key == "install_id" and _CANONICAL_UUID.fullmatch(item) is None:
@@ -464,8 +549,12 @@ def parse_request(payload: bytes) -> DesktopRequest:
             raise ProtocolFault("DF618")
         if key == "plugin_id" and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", item):
             raise ProtocolFault("DF618")
-        if key == "revision" and not re.fullmatch(r"[0-9a-f]{40,64}", item):
-            raise ProtocolFault("DF618")
+        if key == "revision":
+            if method == "studio.hf.pull":
+                if not re.fullmatch(r"[0-9a-f]{40}", item):
+                    raise ProtocolFault("DF618")
+            elif not re.fullmatch(r"[0-9a-f]{40,64}", item):
+                raise ProtocolFault("DF618")
         if key in {"manifest_sha256", "tree_sha256"} and not re.fullmatch(r"[0-9a-f]{64}", item):
             raise ProtocolFault("DF618")
         if key == "enabled" and item not in {"true", "false"}:
@@ -481,7 +570,7 @@ def parse_request(payload: bytes) -> DesktopRequest:
         if key == "confirmation" and method == "plugin.remove" and item != "REMOVE_PLUGIN_RUNTIME_ONLY":
             raise ProtocolFault("DF618")
         if method.startswith("studio."):
-            if key == "execution_mode" and item and item not in {"colab_api", "notebook_fallback", "local"}:
+            if key == "execution_mode" and item and item not in {"colab_api", "notebook_fallback", "local", "local_mlx", "ssh_remote"}:
                 raise ProtocolFault("DF618")
             if key == "local_device" and item and item not in {"auto", "cuda", "mps", "cpu"}:
                 raise ProtocolFault("DF618")
@@ -534,6 +623,35 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 except ValueError:
                     raise ProtocolFault("DF618") from None
             if key == "keep_top_k" and item and (not item.isdecimal() or int(item) < 1):
+                raise ProtocolFault("DF618")
+            if method == "studio.hf.status" and key == "verify" and item and item not in {"true", "false"}:
+                raise ProtocolFault("DF618")
+            if method == "studio.hf.auth" and key == "action" and item not in {"set", "clear", "verify"}:
+                raise ProtocolFault("DF618")
+            if method == "studio.hf.search" and key == "safetensors_only" and item and item not in {"true", "false"}:
+                raise ProtocolFault("DF618")
+            if method == "studio.hf.push":
+                if key == "artifact_kind" and item not in {"lora_adapter", "steering_vector", "gguf", "hf_merged"}:
+                    raise ProtocolFault("DF618")
+                if key == "private" and item and item not in {"true", "false"}:
+                    raise ProtocolFault("DF618")
+            if method == "studio.ssh.configure":
+                if key == "host_key_policy" and item and item not in {"strict", "accept_new"}:
+                    raise ProtocolFault("DF618")
+                if key == "port" and item and (not item.isdecimal() or not 1 <= int(item) <= 65535):
+                    raise ProtocolFault("DF618")
+                if key == "connect_timeout_s" and item and (not item.isdecimal() or not 3 <= int(item) <= 120):
+                    raise ProtocolFault("DF618")
+                if key == "set_as_default_mode" and item and item not in {"true", "false"}:
+                    raise ProtocolFault("DF618")
+                if key == "known_hosts_path" and item and not Path(item).is_absolute():
+                    raise ProtocolFault("DF618")
+                if key in {"hostname", "username"} and item and item.startswith("-"):
+                    raise ProtocolFault("DF618")
+        if method.startswith("secrets."):
+            if key == "slot" and item and not is_allowed_secret_slot(item):
+                raise ProtocolFault("DF618")
+            if method == "secrets.set" and key == "value" and not item.strip():
                 raise ProtocolFault("DF618")
     return DesktopRequest(request_id, method, request_payload)
 

@@ -1,0 +1,27 @@
+title = "DataForge Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic dummy tokens inside unit test fixtures only"
+paths = [
+    '''^tests/studio/test_colab_bridge\.py$''',
+    '''^tests/studio/test_security_week1\.py$''',
+    '''^tests/studio/test_ssh_compute\.py$''',
+    '''^tests/desktop/test_protocol\.py$''',
+    '''^tests/desktop/test_studio_ipc\.py$''',
+    '''^apps/desktop/src/StudioPages\.test\.tsx$''',
+    '''^apps/desktop/src-tauri/src/secrets\.rs$''',
+    '''^apps/desktop/src-tauri/src/lib\.rs$''',
+    '''^apps/desktop/src-tauri/src/live_ipc\.rs$''',
+]
+regexes = [
+    '''ya29\.super-secret-token-value''',
+    '''1//0g-secret-refresh-value''',
+    '''hf_super_secret_token_987654321''',
+    '''secret-test-token-123''',
+    '''RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3''',
+    '''-----BEGIN OPENSSH PRIVATE KEY-----\r?\nabc\r?\n-----END OPENSSH PRIVATE KEY-----''',
+    '''-----BEGIN OPENSSH PRIVATE KEY-----\r?\ntest\r?\n-----END OPENSSH PRIVATE KEY-----''',
+]

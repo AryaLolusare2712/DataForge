@@ -269,7 +269,7 @@ def _build_parser() -> argparse.ArgumentParser:
     studio_ft.add_argument("--lora-r", type=int, default=16)
     studio_ft.add_argument("--learning-rate", type=float, default=2e-4)
     studio_ft.add_argument("--runtime-spec", default=None)
-    studio_ft.add_argument("--execution-mode", choices=("colab_api", "notebook_fallback"), default=None)
+    studio_ft.add_argument("--execution-mode", choices=("colab_api", "notebook_fallback", "local", "local_mlx", "ssh_remote"), default=None)
     studio_ft.add_argument("--vaccine-vector-id", default=None)
     _add_output_options(studio_ft)
 
@@ -279,7 +279,7 @@ def _build_parser() -> argparse.ArgumentParser:
     studio_steer_ext.add_argument("--trait", required=True)
     studio_steer_ext.add_argument("--layer-fraction", type=float, default=0.6)
     studio_steer_ext.add_argument("--runtime-spec", default=None)
-    studio_steer_ext.add_argument("--execution-mode", choices=("colab_api", "notebook_fallback"), default=None)
+    studio_steer_ext.add_argument("--execution-mode", choices=("colab_api", "notebook_fallback", "local", "local_mlx", "ssh_remote"), default=None)
     _add_output_options(studio_steer_ext)
 
     studio_steer_cmp = studio_commands.add_parser("steer-compare")
@@ -288,7 +288,7 @@ def _build_parser() -> argparse.ArgumentParser:
     studio_steer_cmp.add_argument("--prompt", required=True)
     studio_steer_cmp.add_argument("--alpha", type=float, default=1.0)
     studio_steer_cmp.add_argument("--bake-mode", choices=("none", "orthogonalize", "bias_shift"), default="none")
-    studio_steer_cmp.add_argument("--execution-mode", choices=("colab_api", "notebook_fallback"), default=None)
+    studio_steer_cmp.add_argument("--execution-mode", choices=("colab_api", "notebook_fallback", "local", "local_mlx", "ssh_remote"), default=None)
     _add_output_options(studio_steer_cmp)
 
     live = commands.add_parser("live", help="synchronize and control the running DataForge Desktop App")

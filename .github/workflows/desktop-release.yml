@@ -4,19 +4,22 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Optional tag to create or update GitHub Release assets (e.g. v0.2.0)
+        description: Optional tag to create or update GitHub Release assets (e.g. v0.3.0)
         required: false
         default: ""
   push:
     tags:
       - "v*"
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build-desktop:
     name: Build (${{ matrix.os_label }})
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +44,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Linux WebKitGTK & AppImage dependencies
         if: runner.os == 'Linux'
@@ -62,19 +67,19 @@ jobs:
             libfuse2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/desktop/package-lock.json
+          package-manager-cache: false
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Setup uv & Python 3.12.14
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           python-version: "3.12.14"
+          enable-cache: false
 
       - name: Install frontend npm dependencies
         working-directory: apps/desktop
@@ -92,6 +97,7 @@ jobs:
         working-directory: apps/desktop
         env:
           NO_STRIP: "true"
+          DATAFORGE_MINISIGN_PUBKEY: ${{ vars.DATAFORGE_MINISIGN_PUBKEY }}
         run: uv run --python 3.12.14 --no-project python scripts/build_release.py
 
       - name: Smoke-test frozen native sidecar (hello + workspace.init + source.ingest_file + shutdown)
@@ -201,7 +207,7 @@ jobs:
           PY
 
       - name: Upload built desktop installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.bundle_globs }}
@@ -212,18 +218,21 @@ jobs:
     needs: build-desktop
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Compute SHA256SUMS.txt & upload to GitHub Release
+      - name: Compute SHA256SUMS.txt & sign if key configured
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.event.inputs.release_tag }}
+          MINISIGN_KEY: ${{ secrets.DATAFORGE_MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.DATAFORGE_MINISIGN_PASSWORD }}
         run: |
           cd release-assets
           mkdir -p /tmp/flat-assets
@@ -235,7 +244,27 @@ jobs:
           sha256sum * > /tmp/SHA256SUMS.txt
           mv /tmp/SHA256SUMS.txt ./SHA256SUMS.txt
           cat SHA256SUMS.txt
+          if [ -n "${MINISIGN_KEY:-}" ]; then
+            sudo apt-get update && sudo apt-get install -y minisign
+            printf '%s\n' "$MINISIGN_KEY" > /tmp/minisign.key
+            printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s /tmp/minisign.key -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig
+            rm -f /tmp/minisign.key
+          fi
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.event.inputs.release_tag }}
+        run: |
+          cd release-assets
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "${{ github.sha }}" --title "DataForge $TAG" --generate-notes
+            gh release create "$TAG" --target "$TARGET_SHA" --title "DataForge $TAG" --generate-notes
           fi
           gh release upload "$TAG" * --clobber

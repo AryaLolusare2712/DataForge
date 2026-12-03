@@ -1,3 +1,4 @@
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
@@ -449,6 +450,98 @@ const P_VECTOR_EDIT: &[ParamSpec] = &[
     p_opt("new_trait_name", "string", None, "Optional derived vector trait name"),
 ];
 const P_RUN_ID: &[ParamSpec] = &[p_req("run_id", "string", "Studio run ID")];
+const P_HF_STATUS: &[ParamSpec] = &[p_opt(
+    "verify",
+    "boolean",
+    Some("false"),
+    "Verify stored Hugging Face token with /api/whoami-v2",
+)];
+const P_HF_AUTH: &[ParamSpec] = &[
+    p_req("action", "string", "Auth action (set|clear|verify)"),
+    p_opt(
+        "token",
+        "string",
+        Some(""),
+        "Hugging Face access token (used when action=set)",
+    ),
+];
+const P_HF_SEARCH: &[ParamSpec] = &[
+    p_req("query", "string", "Search query"),
+    p_opt("kind", "string", Some("model"), "Repository kind (model|dataset)"),
+    p_opt("limit", "integer", Some("10"), "Maximum results (1..20)"),
+    p_opt(
+        "safetensors_only",
+        "boolean",
+        Some("true"),
+        "Filter models to safetensors format",
+    ),
+];
+const P_HF_PULL: &[ParamSpec] = &[
+    p_req("repo_id", "string", "Hugging Face repository ID (owner/name)"),
+    p_req(
+        "revision",
+        "string",
+        "Pinned 40-character hexadecimal Commit-SHA revision",
+    ),
+    p_opt("kind", "string", Some("model"), "Repository kind (model|dataset)"),
+    p_opt(
+        "files",
+        "string",
+        Some(""),
+        "Optional comma-separated or JSON list of files",
+    ),
+];
+const P_HF_PUSH: &[ParamSpec] = &[
+    p_req("repo_id", "string", "Target Hugging Face repository ID (owner/name)"),
+    p_req(
+        "artifact_kind",
+        "string",
+        "Artifact kind (lora_adapter|steering_vector|gguf|hf_merged)",
+    ),
+    p_opt("run_id", "string", Some(""), "Source Studio run ID"),
+    p_opt("vector_id", "string", Some(""), "Source steering vector ID"),
+    p_opt(
+        "source_path",
+        "path",
+        Some(""),
+        "Optional absolute path to artifact file or directory",
+    ),
+    p_opt("private", "boolean", Some("true"), "Create private Hugging Face repo"),
+    p_opt("license", "string", Some("apache-2.0"), "Model Card license identifier"),
+    p_opt("commit_message", "string", Some(""), "Optional commit summary"),
+    p_opt("branch", "string", Some("main"), "Target Hugging Face repository branch"),
+    p_opt(
+        "confirmation",
+        "string",
+        Some("PUSH_HUGGINGFACE_HUB"),
+        "Confirmation phrase PUSH_HUGGINGFACE_HUB",
+    ),
+];
+const P_SSH_CONFIGURE: &[ParamSpec] = &[
+    p_opt("host_id", "string", None, "SSH host profile identifier (default: default)"),
+    p_opt("hostname", "string", None, "Remote GPU host IP or DNS name"),
+    p_opt("port", "integer", None, "Remote SSH port (1..65535, default 22)"),
+    p_opt("username", "string", None, "Remote SSH login user (default root)"),
+    p_opt("remote_work_dir", "string", None, "Remote working directory for scripts and artifacts"),
+    p_opt("remote_python", "string", None, "Remote Python interpreter binary path"),
+    p_opt("host_key_policy", "string", None, "Host key policy (strict|accept_new)"),
+    p_opt("known_hosts_path", "path", None, "Optional absolute known_hosts file path"),
+    p_opt("connect_timeout_s", "integer", None, "SSH connect timeout in seconds (3..120)"),
+    p_opt("set_as_default_mode", "boolean", None, "Switch Studio execution_mode to ssh_remote"),
+];
+const P_SSH_PROBE: &[ParamSpec] = &[
+    p_opt("host_id", "string", Some(""), "Optional SSH host profile identifier"),
+];
+const P_SECRETS_STATUS: &[ParamSpec] = &[
+    p_opt("slot", "string", Some(""), "Optional secret slot name to inspect"),
+];
+const P_SECRETS_SET: &[ParamSpec] = &[
+    p_req("slot", "string", "Secret slot identifier (for example ssh_key:default)"),
+    p_req("value", "string", "Secret material to store in OS Keychain"),
+];
+const P_SECRETS_DELETE: &[ParamSpec] = &[
+    p_req("slot", "string", "Secret slot identifier to delete"),
+];
 
 pub const RPC_METHODS: &[MethodSpec] = &[
     spec("health.ping", false, "home", &[], false, false, false, "Check sidecar health and version", NO_PARAMS, r#"dforge rpc health.ping"#),
@@ -518,6 +611,16 @@ pub const RPC_METHODS: &[MethodSpec] = &[
     spec("studio.vector.edit", true, "eval", &["eval", "studio"], false, true, false, "Scale, clamp, or prune neurons in a steering vector", P_VECTOR_EDIT, r#"dforge studio vector-edit <vector_id> --scale 1.2"#),
     spec("studio.runs.list", true, "studio", &["studio", "eval"], false, false, false, "List all Studio fine-tune and evaluation runs", NO_PARAMS, r#"dforge studio runs"#),
     spec("studio.runs.cancel", true, "studio", &["studio", "eval"], false, true, false, "Cancel a running Studio job", P_RUN_ID, r#"dforge studio cancel <run_id>"#),
+    spec("studio.hf.status", true, "studio", &["studio"], false, false, false, "Get Hugging Face Hub Keychain auth status, pulled items, and push history", P_HF_STATUS, r#"dforge studio hf-status --verify"#),
+    spec("studio.hf.auth", true, "studio", &["studio"], false, true, false, "Store, verify, or clear Hugging Face token in OS Keychain", P_HF_AUTH, r#"dforge studio hf-auth verify"#),
+    spec("studio.hf.search", true, "studio", &["studio"], false, false, false, "Search Hugging Face Hub models or datasets with safetensors & Commit-SHA metadata", P_HF_SEARCH, r#"dforge studio hf-search Qwen2.5 --kind model --limit 10"#),
+    spec("studio.hf.pull", true, "studio", &["studio"], true, true, false, "Pull a pinned 40-char Commit-SHA model or dataset safely", P_HF_PULL, r#"dforge studio hf-pull Qwen/Qwen2.5-0.5B-Instruct --revision <40-char-sha>"#),
+    spec("studio.hf.push", true, "eval", &["eval", "studio"], true, true, true, "Verify artifact, generate Model Card README.md, and push to Hugging Face Hub", P_HF_PUSH, r#"dforge --yes studio hf-push user/my-model --kind lora_adapter --run <run_id>"#),
+    spec("studio.ssh.configure", true, "studio", &["studio", "eval"], false, true, false, "Configure SSH remote GPU host profile without storing secrets in config JSON", P_SSH_CONFIGURE, r#"dforge studio ssh-config --hostname gpu.example.com --user root --default"#),
+    spec("studio.ssh.probe", true, "studio", &["studio"], false, false, false, "Probe configured SSH remote GPU host connectivity, CUDA, VRAM, and ML packages", P_SSH_PROBE, r#"dforge studio ssh-probe"#),
+    spec("secrets.status", true, "studio", &["studio"], false, false, false, "Check workspace secret presence across OS Keychain slots without reading plaintext", P_SECRETS_STATUS, r#"dforge secrets status"#),
+    spec("secrets.set", true, "studio", &["studio"], false, true, false, "Store a workspace secret or SSH private key in OS Keychain without echoing value", P_SECRETS_SET, r#"dforge secrets set ssh_key:default --value-file ~/.ssh/id_ed25519"#),
+    spec("secrets.delete", true, "studio", &["studio"], false, true, false, "Remove a workspace secret slot from OS Keychain", P_SECRETS_DELETE, r#"dforge secrets delete ssh_key:default"#),
 ];
 
 pub fn find_method_spec(method: &str) -> Option<&'static MethodSpec> {
@@ -735,7 +838,7 @@ struct LiveInner {
     enabled: bool,
     host: String,
     port: u16,
-    token: String,
+    token: SecretString,
     discovery_path: Option<PathBuf>,
     active_route: String,
     split_route: Option<String>,
@@ -750,7 +853,7 @@ impl Default for LiveInner {
             enabled: false,
             host: "127.0.0.1".to_owned(),
             port: 0,
-            token: String::new(),
+            token: SecretString::from(String::new()),
             discovery_path: None,
             active_route: "home".to_owned(),
             split_route: None,
@@ -827,7 +930,8 @@ impl LiveState {
 
     fn verify_token(&self, candidate: &str) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        !guard.token.is_empty() && constant_time_eq(guard.token.as_bytes(), candidate.as_bytes())
+        let expected = guard.token.expose_secret();
+        !expected.is_empty() && constant_time_eq(expected.as_bytes(), candidate.as_bytes())
     }
 
     fn subscribe(&self) -> mpsc::Receiver<String> {
@@ -911,6 +1015,24 @@ impl<'a> RpcTarget<'a> {
     fn invoke_sidecar(&self, spec: &MethodSpec, payload: &Value) -> Result<Value, String> {
         match self {
             RpcTarget::App { app, bridge, .. } => {
+                if matches!(
+                    spec.canonical,
+                    "secrets.status" | "secrets.set" | "secrets.delete"
+                ) && crate::use_rust_native_keychain()
+                {
+                    let ws = payload
+                        .get("workspace")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "DF618: workspace is required for secrets RPC".to_owned())?;
+                    return crate::secrets::handle_secret_rpc(
+                        Path::new(ws),
+                        spec.canonical,
+                        payload,
+                    )
+                    .map_err(|(code, msg)| format!("{code}: {msg}"));
+                }
                 let executable = crate::resource_sidecar_path(app)
                     .map_err(|diag| format!("{}: {}", diag.code, diag.summary))?;
                 let timeout = if spec.long_timeout {
@@ -921,6 +1043,7 @@ impl<'a> RpcTarget<'a> {
                     crate::WEIGHTS_OP_TIMEOUT
                 } else if spec.canonical == "source.url.inspect"
                     || spec.canonical == "studio.local.probe"
+                    || spec.canonical == "studio.ssh.probe"
                 {
                     crate::URL_INSPECT_TIMEOUT
                 } else {
@@ -1011,7 +1134,7 @@ pub fn start_live_server(app: tauri::AppHandle) {
         guard.enabled = true;
         guard.host = "127.0.0.1".to_owned();
         guard.port = port;
-        guard.token = token;
+        guard.token = SecretString::from(token);
         guard.discovery_path = discovery_path;
     }
 
@@ -1768,7 +1891,7 @@ fn handle_live_rpc_with_ws(
                 "needsConfirmation": spec.destructive,
                 "route": spec.route,
                 "refreshScopes": spec.refresh_scopes,
-                "normalizedPayload": normalized,
+                "normalizedPayload": redact_rpc_payload_for_preview(spec.canonical, &normalized),
             }),
         );
     }
@@ -2413,6 +2536,25 @@ pub fn normalize_rpc_payload(
             map.entry("scale").or_insert_with(|| Value::String("1.0".to_owned()));
             map.entry("normalize").or_insert_with(|| Value::String("false".to_owned()));
         }
+        "studio.hf.status" => {
+            map.entry("verify").or_insert_with(|| Value::String("false".to_owned()));
+        }
+        "studio.hf.auth" => {}
+        "studio.hf.search" => {
+            map.entry("kind").or_insert_with(|| Value::String("model".to_owned()));
+            map.entry("limit").or_insert_with(|| Value::String("10".to_owned()));
+            map.entry("safetensors_only").or_insert_with(|| Value::String("true".to_owned()));
+        }
+        "studio.hf.pull" => {
+            map.entry("kind").or_insert_with(|| Value::String("model".to_owned()));
+        }
+        "studio.hf.push" => {
+            map.entry("confirmation").or_insert_with(|| Value::String("PUSH_HUGGINGFACE_HUB".to_owned()));
+            map.entry("private").or_insert_with(|| Value::String("true".to_owned()));
+            map.entry("license").or_insert_with(|| Value::String("apache-2.0".to_owned()));
+            map.entry("branch").or_insert_with(|| Value::String("main".to_owned()));
+        }
+        "studio.ssh.configure" | "studio.ssh.probe" | "secrets.status" | "secrets.set" | "secrets.delete" => {}
         _ => {}
     }
 
@@ -2502,6 +2644,18 @@ fn derive_target_query(method: &str, payload: &Value, result: Option<&Value>) ->
     None
 }
 
+fn redact_rpc_payload_for_preview(method: &str, payload: &Value) -> Value {
+    let mut cloned = payload.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if method == "secrets.set" && obj.contains_key("value") {
+            obj.insert("value".to_owned(), Value::String("[REDACTED]".to_owned()));
+        } else if method == "studio.hf.auth" && obj.contains_key("token") {
+            obj.insert("token".to_owned(), Value::String("[REDACTED]".to_owned()));
+        }
+    }
+    cloned
+}
+
 fn summarize_rpc(method: &str, payload: &Value) -> String {
     for key in [
         "review_id",
@@ -2513,6 +2667,9 @@ fn summarize_rpc(method: &str, payload: &Value) -> String {
         "base_model",
         "query",
         "plugin_id",
+        "slot",
+        "hostname",
+        "host_id",
     ] {
         if let Some(val) = payload.get(key).and_then(Value::as_str) {
             if !val.is_empty() {
@@ -2736,7 +2893,7 @@ mod tests {
             let mut g = live.inner.lock().unwrap();
             g.enabled = true;
             g.port = 45678;
-            g.token = "secret-test-token-123".to_owned();
+            g.token = SecretString::from("secret-test-token-123");
         }
         let prefs = Mutex::new(crate::WorkspacePreference {
             workspace: Some(PathBuf::from("/tmp/df-test-ws")),
@@ -2874,8 +3031,16 @@ mod tests {
         let doc = schema_document();
         let methods = doc["methods"].as_array().unwrap();
         assert_eq!(methods.len(), RPC_METHODS.len());
-        assert!(methods.len() >= 60);
+        assert!(methods.len() >= 77);
         assert!(methods.iter().any(|m| m["method"] == "studio.finetune.launch"));
+        assert!(methods.iter().any(|m| m["method"] == "studio.hf.search"));
+        assert!(methods.iter().any(|m| m["method"] == "studio.hf.pull"));
+        assert!(methods.iter().any(|m| m["method"] == "studio.hf.push"));
+        assert!(methods.iter().any(|m| m["method"] == "studio.ssh.configure"));
+        assert!(methods.iter().any(|m| m["method"] == "studio.ssh.probe"));
+        assert!(methods.iter().any(|m| m["method"] == "secrets.status"));
+        assert!(methods.iter().any(|m| m["method"] == "secrets.set"));
+        assert!(methods.iter().any(|m| m["method"] == "secrets.delete"));
         assert!(methods.iter().any(|m| m["method"] == "review.accept"));
     }
 
@@ -3407,5 +3572,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rej_norm["reason_code"], "NOT_USABLE");
+    }
+
+    #[test]
+    fn secrets_set_dry_run_redacts_secret_value() {
+        let (live, prefs) = test_live_and_prefs();
+        let seen = std::sync::Mutex::new(Vec::<String>::new());
+        let handler = |method: &str, _payload: &Value| {
+            seen.lock().unwrap().push(method.to_owned());
+            Ok(serde_json::json!({ "ok": true }))
+        };
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+        let dry = handle_live_request(
+            &serde_json::json!({
+                "protocol": LIVE_PROTOCOL,
+                "id": "sec-dry-1",
+                "token": "secret-test-token-123",
+                "op": "live.rpc",
+                "payload": {
+                    "method": "secrets.set",
+                    "payload": {
+                        "slot": "ssh_key:default",
+                        "value": "-----BEGIN OPENSSH PRIVATE KEY-----\nsuper-secret-key\n-----END OPENSSH PRIVATE KEY-----"
+                    },
+                    "dryRun": true
+                }
+            }),
+            &live,
+            &target,
+        );
+        assert_eq!(dry["ok"], true);
+        assert_eq!(dry["result"]["dryRun"], true);
+        assert_eq!(dry["result"]["normalizedPayload"]["slot"], "ssh_key:default");
+        assert_eq!(dry["result"]["normalizedPayload"]["value"], "[REDACTED]");
+        assert!(!dry.to_string().contains("super-secret-key"));
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

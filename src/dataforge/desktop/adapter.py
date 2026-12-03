@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from dataforge.desktop.protocol import DesktopRequest
 
-DATAFORGE_VERSION = "0.2.0"
+DATAFORGE_VERSION = "0.3.0"
 _MAX_PATH_CHARS = 4096
 _TEXT_SUFFIXES = frozenset({".txt", ".md"})
 _SUBTITLE_SUFFIXES = frozenset({".srt", ".vtt", ".ass", ".ssa"})
@@ -169,7 +169,7 @@ class DesktopAdapter:
             return {"capabilities": CapabilityRegistry().snapshot()}
         if request.method.startswith("plugin."):
             return self._plugin_request(request.method, request.payload)
-        if request.method.startswith("studio."):
+        if request.method.startswith(("studio.", "secrets.")):
             return self._studio_request(request.method, request.payload)
         if request.method == "job.submit":
             return self._submit_job(
@@ -905,6 +905,94 @@ class DesktopAdapter:
                 return service.runs_list()
             if method == "studio.runs.cancel":
                 return service.cancel_run(run_id=str(payload["run_id"]))
+            if method == "studio.hf.status":
+                verify = str(payload.get("verify") or "false").strip().lower() == "true"
+                return service.hf_status(verify=verify)
+            if method == "studio.hf.auth":
+                return service.hf_auth(
+                    action=str(payload["action"]),
+                    token=str(payload.get("token") or ""),
+                )
+            if method == "studio.hf.search":
+                raw_limit = str(payload.get("limit") or "10").strip()
+                limit = int(raw_limit) if raw_limit.isdecimal() else 10
+                raw_st = str(payload.get("safetensors_only") or "true").strip().lower()
+                return service.hf_search(
+                    query=str(payload["query"]),
+                    kind=str(payload.get("kind") or "model").strip() or "model",
+                    limit=limit,
+                    safetensors_only=(raw_st != "false"),
+                )
+            if method == "studio.hf.pull":
+                raw_files = str(payload.get("files") or "").strip()
+                parsed_files: list[str] | None = None
+                if raw_files:
+                    if raw_files.startswith("["):
+                        try:
+                            loaded = json.loads(raw_files)
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            raise ProtocolFault("DF618") from None
+                        if not isinstance(loaded, list) or not all(
+                            isinstance(x, str) and x.strip() for x in loaded
+                        ):
+                            raise ProtocolFault("DF618")
+                        parsed_files = [x.strip() for x in loaded]
+                    else:
+                        parsed_files = [s.strip() for s in raw_files.split(",") if s.strip()]
+                return service.hf_pull(
+                    repo_id=str(payload["repo_id"]),
+                    revision=str(payload["revision"]),
+                    kind=str(payload.get("kind") or "model").strip() or "model",
+                    files=parsed_files,
+                )
+            if method == "studio.hf.push":
+                raw_private = str(payload.get("private") or "true").strip().lower()
+                return service.hf_push(
+                    repo_id=str(payload["repo_id"]),
+                    artifact_kind=str(payload["artifact_kind"]),
+                    run_id=str(payload.get("run_id") or ""),
+                    vector_id=str(payload.get("vector_id") or ""),
+                    source_path=str(payload.get("source_path") or ""),
+                    private=(raw_private != "false"),
+                    license_id=str(payload.get("license") or "apache-2.0").strip() or "apache-2.0",
+                    commit_message=str(payload.get("commit_message") or ""),
+                    branch=str(payload.get("branch") or "main").strip() or "main",
+                )
+            if method == "studio.ssh.configure":
+                raw_port = str(payload.get("port") or "").strip()
+                raw_timeout = str(payload.get("connect_timeout_s") or "").strip()
+                raw_policy = str(payload.get("host_key_policy") or "").strip().lower()
+                return service.ssh_configure(
+                    host_id=str(payload["host_id"]) if "host_id" in payload else None,
+                    hostname=str(payload["hostname"]) if "hostname" in payload else None,
+                    port=int(raw_port) if raw_port else None,
+                    username=str(payload["username"]) if "username" in payload else None,
+                    remote_work_dir=(
+                        str(payload["remote_work_dir"]) if "remote_work_dir" in payload else None
+                    ),
+                    remote_python=(
+                        str(payload["remote_python"]) if "remote_python" in payload else None
+                    ),
+                    host_key_policy=(raw_policy or None) if "host_key_policy" in payload else None,  # type: ignore[arg-type]
+                    known_hosts_path=(
+                        str(payload["known_hosts_path"]) if "known_hosts_path" in payload else None
+                    ),
+                    connect_timeout_s=int(raw_timeout) if raw_timeout else None,
+                    set_as_default_mode=(
+                        str(payload.get("set_as_default_mode") or "").strip().lower() == "true"
+                    ),
+                )
+            if method == "studio.ssh.probe":
+                return service.ssh_probe(host_id=str(payload.get("host_id") or ""))
+            if method == "secrets.status":
+                return service.secrets_status(slot=str(payload.get("slot") or ""))
+            if method == "secrets.set":
+                return service.secrets_set(
+                    slot=str(payload["slot"]),
+                    value=str(payload["value"]),
+                )
+            if method == "secrets.delete":
+                return service.secrets_delete(slot=str(payload["slot"]))
         except StudioError as exc:
             raise ProtocolFault(exc.code) from None
         raise ProtocolFault("DF619")

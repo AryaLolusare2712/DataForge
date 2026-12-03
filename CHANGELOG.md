@@ -4,6 +4,21 @@ All notable changes to **DataForge** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **4-Layer Security Hardening:**
+  - **OS Keychain & RAM Secret Vault (`security/secrets.py`, Rust `secrets.rs`):** Cross-language `dfsec1:` Keychain interoperability across native macOS Keychain, Windows Credential Manager, and Linux Secret Service, paired with `secrecy`/`zeroize` memory protection, token redaction, RPC management (`secrets.{status,set,delete}`), and legacy plaintext migration.
+  - **OS Kernel Subprocess Sandboxing (`security/sandbox.py`):** macOS Seatbelt SBPL profiles, Linux Landlock syscalls (`PR_SET_NO_NEW_PRIVS` + ruleset enforcement), and credential-stripped subprocess environments.
+  - **Model Supply-Chain Guards (`security/supply_chain.py`):** `.safetensors` header-first safety checks, pickle opcode inspection, GGUF bounds checks, Jinja2 SSTI scanning, and 40-char Hugging Face commit-SHA pinning.
+  - **CI Supply-Chain & Release Provenance:** Automated `cargo-deny`, `osv-scanner`, `gitleaks`, `zizmor`, zero-AGPL/GPL license gate, Minisign verification, and SLSA build provenance attestation.
+- **Modular Studio Compute Architecture:** Unified stdlib `ComputeBackend` protocol & registry (`compute.py`, `telemetry.py`) and clean module splits (`finetune_templates.py`, `finetune_export.py`, `weights_codec.py`, `weights_streaming.py`, `service_weights.py`) preserving full API and RPC parity.
+- **Colab Chunked Streaming Downloads (>512 MiB) & SHA-256 Verification:** Streaming 8 MiB range/chunk downloads over `/files/...` with live progress telemetry, transient error retries, atomic file rename, SHA-256 verification, and large-checkpoint fallback guidance.
+- **Apple Silicon Native MLX Backend (`execution_mode="local_mlx"`, `finetune_mlx.py`):** Native `mlx-lm` LoRA/QLoRA fine-tuning, adapter evaluation/comparison, and fused/GGUF export on Apple Silicon Macs with capability probing and automatic fallback diagnostics.
+- **SSH Remote GPU Backend (`execution_mode="ssh_remote"`, `ssh.py`):** Configure and probe remote Linux GPU hosts (`studio.ssh.{configure,probe}`), upload datasets, execute isolated remote training/steering/eval jobs, stream telemetry, and zero-wipe ephemeral SSH key files.
+- **Hugging Face Hub Integration (`huggingface.py`, `HuggingFaceHubPanel.tsx`):** Search Hub models, manage tokens securely via OS Keychain (`studio.hf.{status,auth}`), pin exact 40-character commit SHAs, scan artifacts before download (`studio.hf.pull`), and upload adapters/models (`studio.hf.push`).
+- **Complete 77-RPC Live IPC & Pure-CLI v2 Parity:** Updated `dforge` CLI (`cli_fast.rs`), Rust `live_ipc.rs`, Python `protocol.py`, and Tauri Desktop UI with strict fail-closed `--yes` / secret redaction guardrails (`--value` argv blocking).
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

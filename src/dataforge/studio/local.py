@@ -16,8 +16,14 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .colab import consume_dataforge_event_lines
+from dataforge.security.sandbox import (
+    SandboxPolicy,
+    prepare_sandboxed_command,
+    sanitized_subprocess_env,
+)
+
 from .models import StudioError, require_text
+from .telemetry import consume_dataforge_event_lines, extract_emitted_artifact_targets
 
 _LOCAL_PACKAGES = (
     "torch",
@@ -29,6 +35,7 @@ _LOCAL_PACKAGES = (
     "safetensors",
     "bitsandbytes",
     "unsloth",
+    "mlx",
     "mlx_lm",
     "numpy",
 )
@@ -41,21 +48,35 @@ _FINETUNE_REQUIRED_PACKAGES = (
     "accelerate",
     "safetensors",
 )
+_MLX_REQUIRED_PACKAGES = ("mlx", "mlx_lm")
 _STEERING_REQUIRED_PACKAGES = ("torch", "transformers", "safetensors")
 _MAX_STDOUT_TAIL_CHARS = 64 * 1024
 _PROBE_SNIPPET = """
 import importlib.metadata, importlib.util, json, sys
 pkgs = {}
-for name in ("torch", "transformers", "peft", "trl", "datasets", "accelerate", "safetensors", "bitsandbytes", "unsloth", "mlx_lm", "numpy"):
-    try:
-        pkgs[name] = importlib.metadata.version(name)
-    except Exception:
-        pkgs[name] = name if importlib.util.find_spec(name) is not None else None
+for name in ("torch", "transformers", "peft", "trl", "datasets", "accelerate", "safetensors", "bitsandbytes", "unsloth", "mlx", "mlx_lm", "numpy"):
+    dist_names = ("mlx-lm", "mlx_lm") if name == "mlx_lm" else (name,)
+    ver = None
+    for dist in dist_names:
+        try:
+            ver = importlib.metadata.version(dist)
+            break
+        except Exception:
+            continue
+    if ver is None:
+        if name == "mlx":
+            ver = name if (importlib.util.find_spec("mlx.core") is not None or importlib.util.find_spec("mlx") is not None) else None
+        else:
+            ver = name if importlib.util.find_spec(name) is not None else None
+    pkgs[name] = ver
 cuda_avail = False
 cuda_bf16 = False
 cuda_name = None
 cuda_vram_gb = 0.0
 mps_avail = False
+mlx_avail = False
+mlx_metal_avail = False
+mlx_dev = None
 if pkgs.get("torch") is not None:
     try:
         import torch
@@ -70,6 +91,18 @@ if pkgs.get("torch") is not None:
             mps_avail = bool(mps_mod.is_available())
     except Exception:
         pass
+if pkgs.get("mlx") is not None:
+    try:
+        import mlx.core as mx
+        mlx_avail = True
+        mlx_dev = str(mx.default_device())
+        metal_mod = getattr(mx, "metal", None)
+        if metal_mod is not None and callable(getattr(metal_mod, "is_available", None)):
+            mlx_metal_avail = bool(metal_mod.is_available())
+        else:
+            mlx_metal_avail = "gpu" in mlx_dev.lower()
+    except Exception:
+        pass
 print(json.dumps({
     "python_version": sys.version.split()[0],
     "packages": pkgs,
@@ -78,6 +111,9 @@ print(json.dumps({
     "cuda_device_name": cuda_name,
     "cuda_vram_gb": cuda_vram_gb,
     "mps_available": mps_avail,
+    "mlx_available": mlx_avail,
+    "mlx_metal_available": mlx_metal_avail,
+    "mlx_device": mlx_dev,
 }))
 """.strip()
 
@@ -216,6 +252,7 @@ def _build_tier_recommendations(
     effective_mem_gb: float,
     system_ram_gb: float,
     cuda_bf16: bool,
+    mlx_ready: bool = False,
 ) -> list[dict[str, str]]:
     recs: list[dict[str, str]] = []
     if accelerator == "cuda":
@@ -233,7 +270,20 @@ def _build_tier_recommendations(
             ft_7 = f"Tight on {effective_mem_gb:.0f} GB VRAM: use batch=1, LISA=2, short seq_len"
             ft_30 = "Backprop infeasible in 8 GB VRAM without severe swap/PCIe slowdown; use Streaming Weight Surgery or Colab"
     elif accelerator == "mps":
-        if system_ram_gb >= 32:
+        if mlx_ready:
+            if system_ram_gb >= 32:
+                ft_03 = "Fast Apple Silicon MLX 4-bit LoRA on Unified Memory"
+                ft_7 = "Comfortable Apple Silicon MLX 4-bit LoRA (Unified Memory)"
+                ft_30 = "14B–30B MoE 4-bit MLX QLoRA viable on >=32 GB Unified Memory"
+            elif system_ram_gb >= 16:
+                ft_03 = "Fast Apple Silicon MLX 4-bit LoRA (recommended for 0.5B–3B)"
+                ft_7 = "Apple Silicon MLX 4-bit LoRA supported on 16 GB Unified Memory (batch=1 avoids PyTorch MPS swap thrashing)"
+                ft_30 = "Backprop infeasible on 16 GB RAM; use Streaming Weight Surgery (peak ~1 tensor) or Colab"
+            else:
+                ft_03 = "Light 0.5B–1B MLX 4-bit LoRA; watch Unified Memory pressure"
+                ft_7 = "Avoid local fine-tune on <16 GB RAM (heavy OS swap thrashing)"
+                ft_30 = "Use Streaming Weight Surgery (O(1) tensor RAM) or Colab"
+        elif system_ram_gb >= 32:
             ft_03 = "Fast LoRA FP16 on Apple MPS"
             ft_7 = "Supported via MPS FP16 LoRA (enable LISA=2 to trim optimizer memory)"
             ft_30 = "Fine-tune exceeds practical 32 GB Unified Memory; use Streaming Weight Surgery"
@@ -255,7 +305,14 @@ def _build_tier_recommendations(
     recs.append(
         {
             "tier": "14B–30B MoE Finetune",
-            "status": "ready" if (accelerator == "cuda" and effective_mem_gb >= 18) else "limited",
+            "status": (
+                "ready"
+                if (
+                    (accelerator == "cuda" and effective_mem_gb >= 18)
+                    or (accelerator == "mps" and mlx_ready and system_ram_gb >= 32)
+                )
+                else "limited"
+            ),
             "note": ft_30,
         }
     )
@@ -289,6 +346,9 @@ def probe_local_compute(python_executable: str = "") -> dict[str, Any]:
         "cuda_device_name": None,
         "cuda_vram_gb": 0.0,
         "mps_available": False,
+        "mlx_available": False,
+        "mlx_metal_available": False,
+        "mlx_device": None,
     }
 
     if explicit and not resolved_py:
@@ -325,6 +385,16 @@ def probe_local_compute(python_executable: str = "") -> dict[str, Any]:
     mps_available = bool(py_info.get("mps_available"))
     apple_silicon = sys_name == "Darwin" and arch.lower() in {"arm64", "aarch64"}
 
+    mlx_available = bool(py_info.get("mlx_available")) or bool(
+        apple_silicon and packages.get("mlx") is not None
+    )
+    mlx_metal_available = bool(py_info.get("mlx_metal_available")) or bool(
+        apple_silicon and mlx_available
+    )
+    mlx_device = py_info.get("mlx_device")
+    mlx_missing_packages = [pkg for pkg in _MLX_REQUIRED_PACKAGES if packages.get(pkg) is None]
+    mlx_ready = bool(apple_silicon and resolved_py and not probe_error and not mlx_missing_packages)
+
     if cuda_available or cuda_vram_gb > 0:
         accelerator = "cuda"
         effective_mem_gb = cuda_vram_gb or system_ram_gb
@@ -343,16 +413,23 @@ def probe_local_compute(python_executable: str = "") -> dict[str, Any]:
         and all(packages.get(pkg) is not None for pkg in _STEERING_REQUIRED_PACKAGES)
     )
 
+    target_py = resolved_py or "python3"
+    mlx_install_hint = (
+        f"uv pip install --python {target_py} mlx mlx-lm"
+        if (apple_silicon and mlx_missing_packages)
+        else ""
+    )
+
     install_hint = ""
     if missing_packages:
         extras = list(missing_packages)
         if accelerator == "cuda" and sys_name != "Darwin" and packages.get("bitsandbytes") is None:
             extras.append("bitsandbytes")
-        target_py = resolved_py or "python3"
         install_hint = f"uv pip install --python {target_py} " + " ".join(extras)
     elif accelerator == "cuda" and packages.get("unsloth") is None and sys_name != "Darwin":
-        target_py = resolved_py or "python3"
         install_hint = f"Optional faster CUDA QLoRA: uv pip install --python {target_py} unsloth"
+    elif apple_silicon and not mlx_ready:
+        install_hint = f"Optional faster Apple Silicon MLX: uv pip install --python {target_py} mlx mlx-lm"
 
     return {
         "os": sys_name,
@@ -365,12 +442,19 @@ def probe_local_compute(python_executable: str = "") -> dict[str, Any]:
         "python_version": py_info.get("python_version"),
         "probe_error": probe_error,
         "accelerator": accelerator,
+        "apple_silicon": apple_silicon,
         "cuda_available": cuda_available,
         "cuda_bf16_supported": cuda_bf16,
         "cuda_device_name": cuda_name,
         "cuda_vram_gb": cuda_vram_gb,
         "cuda_free_vram_gb": nvsmi_free_gb,
         "mps_available": mps_available,
+        "mlx_available": mlx_available,
+        "mlx_metal_available": mlx_metal_available,
+        "mlx_device": mlx_device,
+        "mlx_ready": mlx_ready,
+        "mlx_missing_packages": mlx_missing_packages,
+        "mlx_install_hint": mlx_install_hint,
         "effective_memory_gb": effective_mem_gb,
         "packages": packages,
         "missing_packages": missing_packages,
@@ -383,6 +467,7 @@ def probe_local_compute(python_executable: str = "") -> dict[str, Any]:
             effective_mem_gb=effective_mem_gb,
             system_ram_gb=system_ram_gb,
             cuda_bf16=cuda_bf16,
+            mlx_ready=mlx_ready,
         ),
     }
 
@@ -417,37 +502,7 @@ def _resolve_emitted_artifact(work_dir_resolved: Path, raw_path: str) -> Path:
 
 
 def _extract_artifact_targets(events: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
-    targets: list[tuple[str, str]] = []
-    completed_ev = next(
-        (ev for ev in reversed(events) if isinstance(ev, Mapping) and ev.get("stage") == "training_completed"),
-        {},
-    )
-    for local_key, remote_key in (
-        ("adapter_zip_path", "adapter_zip_path"),
-        ("training_summary_path", "summary_path"),
-    ):
-        val = completed_ev.get(remote_key)
-        if isinstance(val, str) and val.strip():
-            targets.append((local_key, val))
-
-    extracted_ev = next(
-        (ev for ev in reversed(events) if isinstance(ev, Mapping) and ev.get("stage") == "steering_extracted"),
-        {},
-    )
-    vec_p = extracted_ev.get("vector_json_path")
-    if isinstance(vec_p, str) and vec_p.strip():
-        targets.append(("vector_json_path", vec_p))
-
-    exported_ev = next(
-        (ev for ev in reversed(events) if isinstance(ev, Mapping) and ev.get("stage") == "model_exported"),
-        {},
-    )
-    modelfile_p = exported_ev.get("modelfile_path")
-    if isinstance(modelfile_p, str) and modelfile_p.strip():
-        targets.append(("modelfile_path", modelfile_p))
-    export_p = exported_ev.get("artifact_path")
-    if isinstance(export_p, str) and export_p.strip():
-        targets.append(("exported_model_path", export_p))
+    targets, _meta = extract_emitted_artifact_targets(events)
     return targets
 
 
@@ -503,6 +558,20 @@ def terminate_local_process_tree(proc: subprocess.Popen[Any]) -> None:
         proc.kill()
 
 
+def _collect_local_cache_dirs() -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    for key in ("HF_HOME", "HUGGINGFACE_HUB_CACHE", "TORCH_HOME", "XDG_CACHE_HOME", "MLX_CACHE_DIR"):
+        raw = str(os.environ.get(key) or "").strip()
+        if raw:
+            candidates.append(Path(raw))
+    home = Path.home()
+    for sub in (".cache/huggingface", ".cache/torch", ".cache/mlx"):
+        cand = home / sub
+        if cand.exists():
+            candidates.append(cand)
+    return tuple(candidates)
+
+
 def run_local_script(
     *,
     script: str,
@@ -511,12 +580,16 @@ def run_local_script(
     python_executable: str = "",
     job_tag: str = "local_job",
     device_preference: str = "auto",
+    execution_mode: str = "local",
     download_dir: Path | None = None,
     on_stage: Callable[[str], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     timeout_s: float = 14400.0,
     cancel_event: threading.Event | None = None,
     on_process_start: Callable[[subprocess.Popen[Any]], None] | None = None,
+    workspace_dir: Path | None = None,
+    allow_network: bool = True,
+    sandbox_policy: SandboxPolicy | None = None,
 ) -> dict[str, Any]:
     """Execute a rendered Studio training/eval script in a local Python subprocess."""
     if cancel_event is not None and cancel_event.is_set():
@@ -524,6 +597,9 @@ def run_local_script(
     clean_device = str(device_preference or "auto").strip().lower()
     if clean_device not in {"auto", "cuda", "mps", "cpu"}:
         raise StudioError("DF618", "local_device must be auto, cuda, mps, or cpu")
+    clean_mode = str(execution_mode or "local").strip().lower()
+    if clean_mode not in {"local", "local_mlx"}:
+        raise StudioError("DF618", "execution_mode must be local or local_mlx")
 
     explicit = python_executable.strip()
     resolved_py = resolve_local_python(explicit)
@@ -555,26 +631,49 @@ def run_local_script(
     if cancel_event is not None and cancel_event.is_set():
         raise StudioRunCancelled("Cancelled by user")
 
-    env = dict(os.environ)
-    env["PYTHONUNBUFFERED"] = "1"
-    env["DATAFORGE_LOCAL_MODE"] = "1"
-    env["DATAFORGE_LOCAL_DEVICE"] = clean_device
+    sandbox_tmp = work_dir_resolved / ".tmp"
+    sandbox_tmp.mkdir(parents=True, exist_ok=True)
+    env = sanitized_subprocess_env(
+        extra_env={
+            "PYTHONUNBUFFERED": "1",
+            "DATAFORGE_LOCAL_MODE": "1",
+            "DATAFORGE_EXECUTION_MODE": clean_mode,
+            "DATAFORGE_LOCAL_DEVICE": clean_device,
+            "TMPDIR": str(sandbox_tmp),
+            "TEMP": str(sandbox_tmp),
+            "TMP": str(sandbox_tmp),
+        }
+    )
 
     if on_stage is not None:
         on_stage("running_training")
 
-    proc = subprocess.Popen(
-        [resolved_py, "-u", str(script_path)],
-        cwd=str(work_dir_resolved),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        env=env,
-        start_new_session=(os.name != "nt"),
+    active_policy = sandbox_policy or SandboxPolicy(
+        workspace_dir=(workspace_dir.resolve() if workspace_dir is not None else work_dir_resolved),
+        writable_dirs=(work_dir_resolved, *_collect_local_cache_dirs()),
+        allow_network=allow_network,
     )
+    launch = prepare_sandboxed_command(
+        [resolved_py, "-u", str(script_path)],
+        active_policy,
+        extra_executable_paths=(Path(resolved_py),),
+    )
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(work_dir_resolved),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+        "env": env,
+        "start_new_session": (os.name != "nt"),
+    }
+    if launch.preexec_fn is not None and os.name == "posix":
+        popen_kwargs["preexec_fn"] = launch.preexec_fn
+
+    proc = subprocess.Popen(launch.argv, **popen_kwargs)
     if on_process_start is not None:
         on_process_start(proc)
 
@@ -615,6 +714,7 @@ def run_local_script(
         returncode = proc.wait()
     finally:
         timer.cancel()
+        launch.cleanup()
 
     if cancel_event is not None and cancel_event.is_set():
         raise StudioRunCancelled("Cancelled by user")
@@ -649,7 +749,8 @@ def run_local_script(
         "stdout": tail_buf,
         "events": events,
         "downloaded_artifacts": downloaded,
-        "resolved_runtime_spec": f"local_{clean_device}",
+        "resolved_runtime_spec": "local_mlx" if clean_mode == "local_mlx" else f"local_{clean_device}",
         "local_compute": True,
         "gpu_auto_shutdown": False,
+        "sandbox": launch.status,
     }

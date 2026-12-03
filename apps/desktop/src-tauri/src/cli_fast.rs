@@ -396,6 +396,7 @@ enum WaitOutcome {
     Done { exit_code: i32, status: String },
 }
 
+#[derive(Debug)]
 enum DispatchPlan {
     LiveOp { op: String, payload: Value },
     Rpc { method: String, payload: Value },
@@ -1378,7 +1379,7 @@ fn build_command_dispatch(
                                 .filter(|a| !a.starts_with("--"))
                                 .cloned()
                         })
-                        .ok_or("usage: dataforge studio cell <code> [--mode local|colab_api] [--spec gpu_t4] [--timeout 120] [--reset]")?;
+                        .ok_or("usage: dataforge studio cell <code> [--mode local|local_mlx|colab_api|ssh_remote] [--spec gpu_t4] [--timeout 120] [--reset]")?;
                     let mut obj = Map::new();
                     obj.insert("code".to_owned(), Value::String(code));
                     if let Some(m) = flag_value(rest_args, "--mode") {
@@ -1436,7 +1437,244 @@ fn build_command_dispatch(
                         payload: Value::Object(obj),
                     }
                 }
+                "hf-status" => {
+                    let rest = &args[1..];
+                    let verify = rest.iter().any(|a| a == "--verify");
+                    DispatchPlan::Rpc {
+                        method: "studio.hf.status".to_owned(),
+                        payload: serde_json::json!({
+                            "verify": if verify { "true" } else { "false" },
+                        }),
+                    }
+                }
+                "hf-auth" => {
+                    let action = args
+                        .get(1)
+                        .ok_or("usage: dataforge studio hf-auth <set|clear|verify> [--token-stdin | --token-env <VAR> | --token <TOK>]")?
+                        .as_str();
+                    let rest = if args.len() > 2 { &args[2..] } else { &[] };
+                    let mut obj = Map::new();
+                    obj.insert("action".to_owned(), Value::String(action.to_owned()));
+                    if action == "set" {
+                        let token = if rest.iter().any(|a| a == "--token-stdin") {
+                            let mut buf = String::new();
+                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                                .map_err(|e| format!("failed reading --token-stdin: {e}"))?;
+                            buf.trim().to_owned()
+                        } else if let Some(var_name) = flag_value(rest, "--token-env") {
+                            std::env::var(&var_name).map_err(|_| {
+                                format!("environment variable '{var_name}' is not set")
+                            })?
+                        } else if let Some(tok) = flag_value(rest, "--token") {
+                            tok
+                        } else {
+                            return Err("usage: dataforge studio hf-auth set --token-stdin | --token-env <VAR> | --token <TOK>".to_owned());
+                        };
+                        if token.trim().is_empty() {
+                            return Err("Hugging Face token cannot be empty".to_owned());
+                        }
+                        obj.insert("token".to_owned(), Value::String(token.trim().to_owned()));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.hf.auth".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                "hf-search" => {
+                    let query = args
+                        .get(1)
+                        .ok_or("usage: dataforge studio hf-search <query> [--kind model|dataset] [--limit N] [--all-formats]")?;
+                    let rest = if args.len() > 2 { &args[2..] } else { &[] };
+                    let mut obj = Map::new();
+                    obj.insert("query".to_owned(), Value::String(query.clone()));
+                    if let Some(kind) = flag_value(rest, "--kind") {
+                        obj.insert("kind".to_owned(), Value::String(kind));
+                    }
+                    if let Some(limit) = flag_value(rest, "--limit") {
+                        obj.insert("limit".to_owned(), Value::String(limit));
+                    }
+                    if rest.iter().any(|a| a == "--all-formats") {
+                        obj.insert("safetensors_only".to_owned(), Value::String("false".to_owned()));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.hf.search".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                "hf-pull" => {
+                    let repo_id = args
+                        .get(1)
+                        .ok_or("usage: dataforge studio hf-pull <repo_id> --revision <40-char-sha> [--kind model|dataset] [--files f1,f2]")?;
+                    let rest = if args.len() > 2 { &args[2..] } else { &[] };
+                    let revision = flag_value(rest, "--revision")
+                        .ok_or("--revision <40-char-sha> is required for hf-pull")?;
+                    let mut obj = Map::new();
+                    obj.insert("repo_id".to_owned(), Value::String(repo_id.clone()));
+                    obj.insert("revision".to_owned(), Value::String(revision));
+                    if let Some(kind) = flag_value(rest, "--kind") {
+                        obj.insert("kind".to_owned(), Value::String(kind));
+                    }
+                    if let Some(files) = flag_value(rest, "--files") {
+                        obj.insert("files".to_owned(), Value::String(files));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.hf.pull".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                "hf-push" => {
+                    let repo_id = args
+                        .get(1)
+                        .ok_or("usage: dataforge --yes studio hf-push <repo_id> --kind <lora_adapter|steering_vector|gguf|hf_merged> [--run ID] [--vector ID] [--source /abs/path]")?;
+                    let rest = if args.len() > 2 { &args[2..] } else { &[] };
+                    let kind = flag_value(rest, "--kind")
+                        .ok_or("--kind <lora_adapter|steering_vector|gguf|hf_merged> is required")?;
+                    let mut obj = Map::new();
+                    obj.insert("repo_id".to_owned(), Value::String(repo_id.clone()));
+                    obj.insert("artifact_kind".to_owned(), Value::String(kind));
+                    obj.insert(
+                        "confirmation".to_owned(),
+                        Value::String("PUSH_HUGGINGFACE_HUB".to_owned()),
+                    );
+                    if let Some(run_id) = flag_value(rest, "--run") {
+                        obj.insert("run_id".to_owned(), Value::String(run_id));
+                    }
+                    if let Some(vec_id) = flag_value(rest, "--vector") {
+                        obj.insert("vector_id".to_owned(), Value::String(vec_id));
+                    }
+                    if let Some(src) = flag_value(rest, "--source") {
+                        obj.insert("source_path".to_owned(), Value::String(resolve_abs_path_str(&src)));
+                    }
+                    if rest.iter().any(|a| a == "--public") {
+                        obj.insert("private".to_owned(), Value::String("false".to_owned()));
+                    } else if rest.iter().any(|a| a == "--private") {
+                        obj.insert("private".to_owned(), Value::String("true".to_owned()));
+                    }
+                    if let Some(lic) = flag_value(rest, "--license") {
+                        obj.insert("license".to_owned(), Value::String(lic));
+                    }
+                    if let Some(msg) = flag_value(rest, "--message") {
+                        obj.insert("commit_message".to_owned(), Value::String(msg));
+                    }
+                    if let Some(branch) = flag_value(rest, "--branch") {
+                        obj.insert("branch".to_owned(), Value::String(branch));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.hf.push".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                "ssh-config" => {
+                    let rest = &args[1..];
+                    let mut obj = Map::new();
+                    if let Some(v) = flag_value(rest, "--host") {
+                        obj.insert("host_id".to_owned(), Value::String(v));
+                    }
+                    if let Some(v) = flag_value(rest, "--hostname") {
+                        obj.insert("hostname".to_owned(), Value::String(v));
+                    }
+                    if let Some(v) = flag_value(rest, "--port") {
+                        obj.insert("port".to_owned(), Value::String(v));
+                    }
+                    if let Some(v) = flag_value(rest, "--user") {
+                        obj.insert("username".to_owned(), Value::String(v));
+                    }
+                    if let Some(v) = flag_value(rest, "--work-dir") {
+                        obj.insert("remote_work_dir".to_owned(), Value::String(v));
+                    }
+                    if let Some(v) = flag_value(rest, "--python") {
+                        obj.insert("remote_python".to_owned(), Value::String(v));
+                    }
+                    if let Some(v) = flag_value(rest, "--host-key-policy") {
+                        obj.insert("host_key_policy".to_owned(), Value::String(v));
+                    }
+                    if let Some(v) = flag_value(rest, "--known-hosts") {
+                        obj.insert("known_hosts_path".to_owned(), Value::String(resolve_abs_path_str(&v)));
+                    }
+                    if let Some(v) = flag_value(rest, "--connect-timeout").or_else(|| opts.timeout_s.map(|n| n.to_string())) {
+                        obj.insert("connect_timeout_s".to_owned(), Value::String(v));
+                    }
+                    if rest.iter().any(|a| a == "--default") {
+                        obj.insert("set_as_default_mode".to_owned(), Value::String("true".to_owned()));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.ssh.configure".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                "ssh-probe" => {
+                    let rest = &args[1..];
+                    let mut obj = Map::new();
+                    if let Some(v) = flag_value(rest, "--host") {
+                        obj.insert("host_id".to_owned(), Value::String(v));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "studio.ssh.probe".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
                 _ => return Err(format!("unknown studio subcommand: {sub}")),
+            }
+        }
+        "secrets" | "sec" => {
+            let sub = args.first().map(String::as_str).unwrap_or("status");
+            match sub {
+                "status" | "st" | "ls" => {
+                    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+                    let mut obj = Map::new();
+                    if let Some(slot) = flag_value(rest, "--slot").or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned()) {
+                        obj.insert("slot".to_owned(), Value::String(slot));
+                    }
+                    DispatchPlan::Rpc {
+                        method: "secrets.status".to_owned(),
+                        payload: Value::Object(obj),
+                    }
+                }
+                "set" => {
+                    let slot = args
+                        .get(1)
+                        .filter(|a| !a.starts_with("--"))
+                        .cloned()
+                        .ok_or("usage: dataforge secrets set <slot> (--stdin | --value-file <path>)")?;
+                    let rest = &args[2..];
+                    if rest.iter().any(|a| a == "--value" || a.starts_with("--value=")) {
+                        return Err("Refusing --value on CLI argv (exposes secret in process list/shell history); pass --stdin or --value-file <path> instead.".to_owned());
+                    }
+                    let secret_val = if rest.iter().any(|a| a == "--stdin") {
+                        let mut buf = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                            .map_err(|e| format!("failed reading --stdin: {e}"))?;
+                        buf.trim().to_owned()
+                    } else if let Some(path_str) = flag_value(rest, "--value-file") {
+                        let raw = std::fs::read_to_string(&path_str)
+                            .map_err(|e| format!("failed reading --value-file '{path_str}': {e}"))?;
+                        raw.trim().to_owned()
+                    } else {
+                        return Err("usage: dataforge secrets set <slot> (--stdin | --value-file <path>)".to_owned());
+                    };
+                    if secret_val.is_empty() {
+                        return Err("Secret value cannot be empty".to_owned());
+                    }
+                    DispatchPlan::Rpc {
+                        method: "secrets.set".to_owned(),
+                        payload: serde_json::json!({
+                            "slot": slot,
+                            "value": secret_val,
+                        }),
+                    }
+                }
+                "delete" | "del" | "rm" => {
+                    let slot = args
+                        .get(1)
+                        .filter(|a| !a.starts_with("--"))
+                        .cloned()
+                        .ok_or("usage: dataforge secrets delete <slot>")?;
+                    DispatchPlan::Rpc {
+                        method: "secrets.delete".to_owned(),
+                        payload: serde_json::json!({ "slot": slot }),
+                    }
+                }
+                _ => return Err(format!("unknown secrets subcommand: {sub}")),
             }
         }
         "diag" | "doctor" => {
@@ -2466,6 +2704,7 @@ _dataforge() {
     'find:Search records in a verified dataset'
     'exp:Prepare and export verified datasets'
     'studio:Control Model Studio workflows & runs'
+    'secrets:Manage workspace OS Keychain secrets (status, set, delete)'
     'eval:Run and inspect Eval Lab comparisons, exports, weights, and vectors'
     'diag:Run workspace status, doctor, verify, and safe fixes'
     'plugin:Inspect, install, trust, configure, and remove plugins'
@@ -2515,7 +2754,10 @@ _dataforge() {
           _values 'subcommand' ls submit status cancel resume retry wait
           ;;
         studio|s)
-          _values 'subcommand' overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel
+          _values 'subcommand' overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel hf-status hf-auth hf-search hf-pull hf-push ssh-config ssh-probe
+          ;;
+        secrets|sec)
+          _values 'subcommand' status set delete
           ;;
         eval)
           _values 'subcommand' runs wait steer adapter export weights vector
@@ -2542,7 +2784,7 @@ pub fn bash_completions() -> &'static str {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ $COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "status st ws go ui gpu src job ds rev find exp studio eval diag plugin rpc batch watch schema agent-brief install-cli completions --json --compact --fields --limit --max-bytes --summary --dry-run --yes --wait --interval-ms --timeout --ws --actor --no-follow --headless --launch" -- "$cur") )
+    COMPREPLY=( $(compgen -W "status st ws go ui gpu src job ds rev find exp studio secrets eval diag plugin rpc batch watch schema agent-brief install-cli completions --json --compact --fields --limit --max-bytes --summary --dry-run --yes --wait --interval-ms --timeout --ws --actor --no-follow --headless --launch" -- "$cur") )
     return 0
   fi
   case "$prev" in
@@ -2556,7 +2798,10 @@ pub fn bash_completions() -> &'static str {
       COMPREPLY=( $(compgen -W "ls submit status cancel resume retry wait" -- "$cur") )
       ;;
     studio|s)
-      COMPREPLY=( $(compgen -W "overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel" -- "$cur") )
+      COMPREPLY=( $(compgen -W "overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel hf-status hf-auth hf-search hf-pull hf-push ssh-config ssh-probe" -- "$cur") )
+      ;;
+    secrets|sec)
+      COMPREPLY=( $(compgen -W "status set delete" -- "$cur") )
       ;;
     eval)
       COMPREPLY=( $(compgen -W "runs wait steer adapter export weights vector" -- "$cur") )
@@ -2577,13 +2822,14 @@ complete -F _dataforge_complete dataforge dforge dataforge-cli
 }
 
 pub fn fish_completions() -> &'static str {
-    r#"set -l df_cmds status st ws go ui gpu src job ds rev find exp studio eval diag plugin rpc batch watch schema agent-brief install-cli completions
+    r#"set -l df_cmds status st ws go ui gpu src job ds rev find exp studio secrets eval diag plugin rpc batch watch schema agent-brief install-cli completions
 for bin in dataforge dforge dataforge-cli
   complete -c $bin -f -n "not __fish_seen_subcommand_from $df_cmds" -a "$df_cmds"
   complete -c $bin -f -n "__fish_seen_subcommand_from go" -a "home sources jobs datasets review search export studio eval diagnostics settings"
   complete -c $bin -f -n "__fish_seen_subcommand_from gpu" -a "on off toggle"
   complete -c $bin -f -n "__fish_seen_subcommand_from job jobs" -a "ls submit status cancel resume retry wait"
-  complete -c $bin -f -n "__fish_seen_subcommand_from studio s" -a "overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel"
+  complete -c $bin -f -n "__fish_seen_subcommand_from studio s" -a "overview local colab colab-config colab-login specs cell disconnect nb pairs pairs-add pairs-del pairs-from-ds pairs-import ft extract steer compare-adapter export weights weights-edit bake vector vector-edit runs wait cancel hf-status hf-auth hf-search hf-pull hf-push ssh-config ssh-probe"
+  complete -c $bin -f -n "__fish_seen_subcommand_from secrets sec" -a "status set delete"
   complete -c $bin -f -n "__fish_seen_subcommand_from eval" -a "runs wait steer adapter export weights vector"
   complete -c $bin -f -n "__fish_seen_subcommand_from diag doctor" -a "status doctor verify fix"
   complete -c $bin -f -n "__fish_seen_subcommand_from plugin plugins" -a "ls dev invoke repo-inspect repo-install cap-install install-status install-wait cap-path trust enable disable rm"
@@ -2946,11 +3192,11 @@ fn emit_error(json_mode: bool, compact: bool, message: &str) {
 
 pub fn agent_brief_text() -> &'static str {
     "DataForge Pure-CLI Agent v2 (dataforge.live.v1)
-- Prefer: `dforge -c <cmd>` for single-line compact JSON across 67 RPC methods (`studio`, `eval`, `plugin`, `diag`, `job`, `ds`, `rev`).
+- Prefer: `dforge -c <cmd>` for single-line compact JSON across 77 RPC methods (`studio`, `secrets`, `eval`, `plugin`, `diag`, `job`, `ds`, `rev`).
 - Inspect 1 method schema before guessing payload: `dforge -c schema <method|ns>` (use `schema` for index).
 - Shrink LLM context: `--fields a,b.c`, `--limit N`, `--max-bytes N`, `--summary`.
 - Async wait: `job wait <id>`, `studio wait <run_id>`, `plugin install-wait <id>`, or `--wait [--interval-ms N] [--timeout S]`.
-- Safety guardrails: preview mutations with `--dry-run`; destructive/owner-confirmed ops (`plugin.remove`, `plugin.developer_mode.set`, `plugin.repository.install`, `plugin.capability.install`, `plugin.trust_revision`, `studio.weights.stream_bake`, `studio.colab.disconnect`, `studio.pairs.delete`, `diagnostics.fix_safe`) require `--yes` (`-y`).
+- Safety guardrails: preview mutations with `--dry-run`; destructive/owner-confirmed ops (`plugin.remove`, `plugin.developer_mode.set`, `plugin.repository.install`, `plugin.capability.install`, `plugin.trust_revision`, `studio.weights.stream_bake`, `studio.colab.disconnect`, `studio.pairs.delete`, `studio.hf.push`, `diagnostics.fix_safe`) require `--yes` (`-y`).
 - Pipeline chaining: `dforge -c batch --stop-on-error` supports `$steps[i].result.<path>` (or `$steps[i].<field>`).
 - Exit codes: 0=ok, 1=backend, 2=validation/usage, 3=workspace/missing, 4=auth/ipc-offline, 5=timeout/cancel, 10=confirm-required."
 }
@@ -2988,7 +3234,7 @@ LIVE SYNC & UI CONTROL:
   ui state | split <ROUTE|off> | follow <on|off> | toast <TITLE>
   gpu <on|off|toggle> [--target <KEY>]
   watch | w             Stream real-time Desktop + Agent events as NDJSON
-  schema [M|NS] [--full] Print schema index or detailed params/example for 67 RPC methods
+  schema [M|NS] [--full] Print schema index or detailed params/example for 77 RPC methods
   agent-brief           Print compact AI agent quick-reference (~350 tokens)
 
 DATA, STUDIO, EVAL & PLUGIN SHORTCUTS:
@@ -2998,11 +3244,12 @@ DATA, STUDIO, EVAL & PLUGIN SHORTCUTS:
   rev ls [--state OPEN] | get <ID> | accept <ID> <VER> | reject <ID> <VER> | edit <ID> <VER> <TEXT>
   find <MANIFEST_ID> <HASH> <QUERY>
   exp prepare <ID> <HASH> | run <ID> <HASH> <DEST_DIR>
-  studio|s overview|local|colab|colab-config|colab-login|specs|cell|disconnect|nb|pairs|pairs-add|pairs-del|pairs-from-ds|pairs-import|ft|extract|steer|compare-adapter|export|weights|weights-edit|bake|vector|vector-edit|runs|wait|cancel
+  studio|s overview|local|colab|colab-config|colab-login|specs|cell|disconnect|nb|pairs|pairs-add|pairs-del|pairs-from-ds|pairs-import|ft|extract|steer|compare-adapter|export|weights|weights-edit|bake|vector|vector-edit|runs|wait|cancel|hf-status|hf-auth|hf-search|hf-pull|hf-push|ssh-config|ssh-probe
+  secrets|sec status [--slot S] | set <SLOT> (--stdin|--value-file F) | delete <SLOT>
   eval runs|wait|steer|adapter|export|weights|vector
   diag status | doctor | verify <run|artifact> <ID> | fix --confirm PHRASE --expected N
   plugin ls|dev|invoke|repo-inspect|repo-install|cap-install|install-status|install-wait|cap-path|trust|enable|disable|rm
-  rpc <METHOD> [JSON|-] Execute any of 67 sidecar methods directly
+  rpc <METHOD> [JSON|-] Execute any of 77 sidecar methods directly
   batch | b [--file F]  Execute multiple ops/RPCs in 1 round-trip (JSON array or NDJSON)
   install-cli           Create dataforge & dforge symlinks in ~/.local/bin
   completions <SHELL>   Print zsh | bash | fish completions"
@@ -4081,8 +4328,86 @@ mod tests {
             }
             _ => panic!("expected Rpc"),
         }
-        assert!(help_text().contains("67 RPC methods"));
+        assert!(help_text().contains("77 RPC methods"));
         assert!(help_text().contains("cell|disconnect|nb"));
+        assert!(help_text().contains("hf-status|hf-auth|hf-search|hf-pull|hf-push|ssh-config|ssh-probe"));
+        assert!(help_text().contains("secrets|sec status"));
+
+        match build_command_dispatch("studio", &["hf-status".into(), "--verify".into()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.hf.status");
+                assert_eq!(payload["verify"], "true");
+            }
+            _ => panic!("expected studio.hf.status Rpc"),
+        }
+        std::env::set_var("DF_TEST_HF_TOK", "hf_env_test_123456");
+        match build_command_dispatch(
+            "studio",
+            &["hf-auth".into(), "set".into(), "--token-env".into(), "DF_TEST_HF_TOK".into()],
+            &opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.hf.auth");
+                assert_eq!(payload["action"], "set");
+                assert_eq!(payload["token"], "hf_env_test_123456");
+            }
+            _ => panic!("expected studio.hf.auth Rpc"),
+        }
+        std::env::remove_var("DF_TEST_HF_TOK");
+
+        match build_command_dispatch(
+            "studio",
+            &["hf-search".into(), "Qwen2.5".into(), "--kind".into(), "model".into(), "--limit".into(), "5".into()],
+            &opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.hf.search");
+                assert_eq!(payload["query"], "Qwen2.5");
+                assert_eq!(payload["limit"], "5");
+            }
+            _ => panic!("expected studio.hf.search Rpc"),
+        }
+        let sha40 = "0123456789abcdef0123456789abcdef01234567";
+        match build_command_dispatch(
+            "studio",
+            &["hf-pull".into(), "Qwen/Qwen2.5-0.5B".into(), "--revision".into(), sha40.into()],
+            &opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.hf.pull");
+                assert_eq!(payload["revision"], sha40);
+            }
+            _ => panic!("expected studio.hf.pull Rpc"),
+        }
+        match build_command_dispatch(
+            "studio",
+            &[
+                "hf-push".into(),
+                "user/my-lora".into(),
+                "--kind".into(),
+                "lora_adapter".into(),
+                "--run".into(),
+                "ft-1".into(),
+                "--public".into(),
+            ],
+            &opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.hf.push");
+                assert_eq!(payload["confirmation"], "PUSH_HUGGINGFACE_HUB");
+                assert_eq!(payload["private"], "false");
+                assert_eq!(payload["run_id"], "ft-1");
+            }
+            _ => panic!("expected studio.hf.push Rpc"),
+        }
     }
 
     #[test]
@@ -4092,7 +4417,7 @@ mod tests {
         match build_command_dispatch("ws", &["init".into(), "/tmp/ws-new".into()], &h_opts).unwrap() {
             DispatchPlan::Rpc { method, payload } => {
                 assert_eq!(method, "workspace.init");
-                assert_eq!(payload["workspace"], "/tmp/ws-new");
+                assert_eq!(payload["workspace"], resolve_abs_path_str("/tmp/ws-new"));
             }
             _ => panic!("expected workspace.init Rpc in headless mode"),
         }
@@ -4589,8 +4914,106 @@ mod tests {
         assert_eq!(calls[0].0, "health.ping");
         assert!(calls[0].1.get("workspace").is_none());
         assert_eq!(calls[1].0, "dataset.list");
-        assert_eq!(calls[1].1["workspace"], "/tmp/ws");
+        assert_eq!(calls[1].1["workspace"], resolve_abs_path_str("/tmp/ws"));
         assert_eq!(calls[2].0, "plugin.list");
         assert!(calls[2].1.get("workspace").is_none());
+    }
+
+    #[test]
+    fn secrets_and_ssh_cli_shortcuts_enforce_no_argv_secrets() {
+        let opts = CliGlobalOpts::default();
+
+        match build_command_dispatch("secrets", &["status".into()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, .. } => assert_eq!(method, "secrets.status"),
+            _ => panic!("expected secrets.status Rpc"),
+        }
+
+        // Raw --value flag on argv MUST be rejected
+        let err = build_command_dispatch(
+            "secrets",
+            &["set".into(), "ssh_key:default".into(), "--value".into(), "secret-pem".into()],
+            &opts,
+        )
+        .unwrap_err();
+        assert!(err.contains("--stdin") || err.contains("--value-file"));
+
+        let err_eq = build_command_dispatch(
+            "secrets",
+            &["set".into(), "ssh_key:default".into(), "--value=secret-pem".into()],
+            &opts,
+        )
+        .unwrap_err();
+        assert!(err_eq.contains("--stdin"));
+
+        // --value-file loads multi-line PEM safely
+        let key_file = std::env::temp_dir().join(format!(
+            "df-cli-secret-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&key_file, "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n").unwrap();
+        let set_plan = build_command_dispatch(
+            "secrets",
+            &[
+                "set".into(),
+                "ssh_key:default".into(),
+                "--value-file".into(),
+                key_file.to_string_lossy().into_owned(),
+            ],
+            &opts,
+        );
+        let _ = std::fs::remove_file(&key_file);
+        match set_plan.unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "secrets.set");
+                assert_eq!(payload["slot"], "ssh_key:default");
+                assert!(payload["value"].as_str().unwrap().contains("OPENSSH PRIVATE KEY"));
+            }
+            _ => panic!("expected secrets.set Rpc"),
+        }
+
+        match build_command_dispatch("secrets", &["delete".into(), "ssh_key:default".into()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "secrets.delete");
+                assert_eq!(payload["slot"], "ssh_key:default");
+            }
+            _ => panic!("expected secrets.delete Rpc"),
+        }
+
+        match build_command_dispatch(
+            "studio",
+            &[
+                "ssh-config".into(),
+                "--hostname".into(),
+                "gpu.example.net".into(),
+                "--port".into(),
+                "2222".into(),
+                "--user".into(),
+                "ubuntu".into(),
+                "--host-key-policy".into(),
+                "accept_new".into(),
+                "--default".into(),
+            ],
+            &opts,
+        )
+        .unwrap()
+        {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.ssh.configure");
+                assert_eq!(payload["hostname"], "gpu.example.net");
+                assert_eq!(payload["port"], "2222");
+                assert_eq!(payload["username"], "ubuntu");
+                assert_eq!(payload["host_key_policy"], "accept_new");
+                assert_eq!(payload["set_as_default_mode"], "true");
+            }
+            _ => panic!("expected studio.ssh.configure Rpc"),
+        }
+
+        match build_command_dispatch("studio", &["ssh-probe".into(), "--host".into(), "pod1".into()], &opts).unwrap() {
+            DispatchPlan::Rpc { method, payload } => {
+                assert_eq!(method, "studio.ssh.probe");
+                assert_eq!(payload["host_id"], "pod1");
+            }
+            _ => panic!("expected studio.ssh.probe Rpc"),
+        }
     }
 }

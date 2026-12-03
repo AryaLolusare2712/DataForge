@@ -24,10 +24,17 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
-from .models import StudioError, atomic_write_text
+from dataforge.security.secrets import (
+    SECRET_COLAB_TOKEN,
+    WorkspaceSecretVault,
+    secure_wipe_file,
+)
+
+from .models import StudioError
+from .telemetry import consume_dataforge_event_lines, parse_dataforge_events
 
 COLAB_API_BASE = "https://colaboratory.googleapis.com/v1beta"
 COLAB_SCOPE_FULL = "https://www.googleapis.com/auth/colaboratory"
@@ -61,6 +68,15 @@ _LEGACY_TO_V1BETA_KEY: dict[str, dict[str, str]] = {
 
 GPU_FALLBACK_ORDER: tuple[str, ...] = ("gpu_t4", "gpu_t4_highmem", "gpu_l4", "gpu_g4")
 _JUPYTER_UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024
+JUPYTER_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+_JUPYTER_STREAM_READ_BYTES = 1024 * 1024
+_TRANSIENT_DOWNLOAD_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ColabStreamingUnavailableError(StudioError):
+    """Raised when Colab runtime `/files/` streaming is unavailable and contents fallback is unsafe."""
 
 _TRANSIENT_RUNTIME_ERROR_MARKERS: tuple[str, ...] = (
     "NO_RUNTIMES",
@@ -304,11 +320,17 @@ def load_google_desktop_client_json(path: str | Path) -> tuple[str, str]:
 
 
 class ColabTokenStore:
-    """Secret-safe local OAuth token store under <workspace>/.secrets/colab_token.json."""
+    """Secret-safe OAuth token store backed by OS Keychain with 0o600 `.secrets/` fallback."""
 
-    def __init__(self, workspace: str | Path) -> None:
+    def __init__(
+        self,
+        workspace: str | Path,
+        *,
+        vault: WorkspaceSecretVault | None = None,
+    ) -> None:
         self.workspace = Path(workspace)
         self.path = self.workspace / ".secrets" / "colab_token.json"
+        self.vault = vault or WorkspaceSecretVault(self.workspace)
 
     def save_token(
         self,
@@ -335,19 +357,16 @@ class ColabTokenStore:
             "client_id": client_id.strip() if client_id and client_id.strip() else None,
             "client_secret": client_secret.strip() if client_secret and client_secret.strip() else None,
         }
-        atomic_write_text(self.path, json.dumps(record, indent=2) + "\n")
-        os.chmod(self.path.parent, 0o700)
-        os.chmod(self.path, 0o600)
+        self.vault.set_json(SECRET_COLAB_TOKEN, record)
+        if self.vault.backend_name != "file_fallback" and self.path.is_file():
+            secure_wipe_file(self.path)
         return self.redacted_status()
 
     def load_token_record(self) -> dict[str, Any] | None:
         """Internal-only full token record getter. Never expose to UI/IPC."""
-        if not self.path.is_file():
-            return None
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
+        if self.vault.backend_name != "file_fallback":
+            self.vault.migrate_legacy_file(SECRET_COLAB_TOKEN, self.path)
+        data = self.vault.get_json(SECRET_COLAB_TOKEN)
         return dict(data) if isinstance(data, Mapping) else None
 
     def load_access_token(self) -> str | None:
@@ -415,21 +434,14 @@ class ColabTokenStore:
 
     def redacted_status(self) -> dict[str, Any]:
         """Return P2-05 redacted OAuth state (zero raw tokens or secrets)."""
-        if not self.path.is_file():
+        data = self.load_token_record()
+        if not data:
             return {
                 "connected": False,
                 "has_refresh_token": False,
                 "expires_at": None,
                 "scopes": [],
-            }
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return {
-                "connected": False,
-                "has_refresh_token": False,
-                "expires_at": None,
-                "scopes": [],
+                "storage_backend": self.vault.backend_name,
             }
         has_access = bool(isinstance(data.get("access_token"), str) and data["access_token"].strip())
         has_refresh = bool(
@@ -442,11 +454,12 @@ class ColabTokenStore:
             "has_refresh_token": has_refresh,
             "expires_at": str(data["expires_at"]) if data.get("expires_at") else None,
             "scopes": scopes,
+            "storage_backend": self.vault.backend_name,
         }
 
     def clear(self) -> None:
-        if self.path.is_file():
-            self.path.unlink()
+        self.vault.delete(SECRET_COLAB_TOKEN)
+        secure_wipe_file(self.path)
 
 
 def _urllib_transport(
@@ -466,6 +479,64 @@ def _urllib_transport(
         return int(err.code), dict(err.headers.items()), err.read()
     except URLError as err:
         raise StudioError("DF099", f"Colab network error: {type(err.reason).__name__}") from None
+
+
+def _parse_content_range(header_value: str | None) -> tuple[int, int, int | None] | None:
+    """Parse HTTP ``Content-Range: bytes <start>-<end>/<total|*>`` header."""
+    if not isinstance(header_value, str) or not header_value.strip():
+        return None
+    match = _CONTENT_RANGE_RE.match(header_value.strip())
+    if match is None:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    raw_total = match.group(3)
+    total = None if raw_total == "*" else int(raw_total)
+    if end < start:
+        return None
+    if total is not None and end >= total:
+        return None
+    return start, end, total
+
+
+def _normalize_sha256_hex(expected: str | None) -> str | None:
+    """Validate and normalize an optional SHA-256 hex digest string."""
+    if expected is None:
+        return None
+    clean = str(expected).strip().lower()
+    if clean.startswith("sha256:"):
+        clean = clean.removeprefix("sha256:").strip()
+    if not clean:
+        return None
+    if not _SHA256_HEX_RE.fullmatch(clean):
+        raise StudioError("DF618", "Invalid expected_sha256 digest")
+    return clean
+
+
+def _urllib_open_stream(
+    url: str,
+    headers: dict[str, str],
+    *,
+    timeout_s: float = 120.0,
+) -> tuple[int, dict[str, str], Any]:
+    """Open an HTTPS GET response stream without buffering the full body in RAM."""
+    if not url.startswith("https://"):
+        raise StudioError("DF618", "Colab API endpoints must use https://")
+    req = Request(url=url, headers=headers, method="GET")
+    try:
+        resp = urlopen(req, timeout=timeout_s)
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        return int(resp.status), resp_headers, resp
+    except HTTPError as err:
+        resp_headers = {k.lower(): v for k, v in err.headers.items()}
+        code = int(err.code)
+        with contextlib.suppress(Exception):
+            err.close()
+        return code, resp_headers, None
+    except URLError as err:
+        raise StudioError("DF099", f"Colab network error: {type(err.reason).__name__}") from None
+    except (TimeoutError, OSError) as err:
+        raise StudioError("DF099", f"Colab network error: {type(err).__name__}") from None
 
 
 def _post_token_form(
@@ -718,43 +789,6 @@ def run_loopback_oauth_login(
         client_id=clean_client,
         client_secret=client_secret,
     )
-
-
-def parse_dataforge_events(text: str) -> list[dict[str, Any]]:
-    """Parse structured DATAFORGE_EVENT:{...} telemetry lines from runner output."""
-    events: list[dict[str, Any]] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("DATAFORGE_EVENT:"):
-            continue
-        payload = line.removeprefix("DATAFORGE_EVENT:").strip()
-        try:
-            parsed = json.loads(payload)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            events.append(parsed)
-    return events
-
-
-def consume_dataforge_event_lines(
-    buffer: str,
-    chunk: str,
-    *,
-    flush: bool = False,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Append a stdout chunk to `buffer` and return `(remainder, parsed_events)`."""
-    combined = buffer + chunk
-    complete_lines: list[str] = []
-    while "\n" in combined:
-        line, combined = combined.split("\n", 1)
-        complete_lines.append(line)
-    if flush and combined:
-        complete_lines.append(combined)
-        combined = ""
-    if not complete_lines:
-        return combined, []
-    return combined, parse_dataforge_events("\n".join(complete_lines))
 
 
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -1273,6 +1307,314 @@ class ColabApiClient:
         if isinstance(content, str):
             return content.encode("utf-8")
         return json.dumps(content, ensure_ascii=False).encode("utf-8")
+
+    def download_file_to_path(
+        self,
+        connection_info: Mapping[str, Any],
+        remote_path: str,
+        destination: str | Path,
+        *,
+        chunk_size: int = JUPYTER_DOWNLOAD_CHUNK_BYTES,
+        expected_sha256: str | None = None,
+        expected_size_bytes: int | None = None,
+        allow_contents_fallback: bool = True,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        max_chunk_retries: int = 2,
+        retry_backoff_s: float = 0.5,
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]:
+        """Stream a remote Colab file directly to disk using bounded chunks and SHA-256 verification."""
+        base_url, j_headers = self._jupyter_base_and_headers(connection_info)
+        clean_path = remote_path.lstrip("/")
+        if not clean_path:
+            raise StudioError("DF618", "remote_path cannot be empty")
+        chunk_bytes = max(1, int(chunk_size))
+        norm_expected_sha = _normalize_sha256_hex(expected_sha256)
+        if cancel_event is not None and cancel_event.is_set():
+            raise StudioError("DF099", "Download cancelled")
+
+        dest = Path(destination)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        files_url = f"{base_url}/files/{quote(clean_path, safe='/')}?download=1"
+
+        def _emit_progress(
+            done: int,
+            total: int | None,
+            idx: int,
+            mode: str,
+            complete: bool,
+        ) -> None:
+            if on_progress is None:
+                return
+            pct: float | None
+            if total == 0 and complete:
+                pct = 100.0
+            elif isinstance(total, int) and total > 0:
+                pct = round(min(100.0, (done * 100.0) / total), 2)
+            else:
+                pct = None
+            with contextlib.suppress(Exception):
+                on_progress(
+                    {
+                        "stage": "download_progress",
+                        "artifact_name": dest.name,
+                        "remote_path": clean_path,
+                        "bytes_downloaded": done,
+                        "total_bytes": total,
+                        "percent": pct,
+                        "chunk_index": idx,
+                        "transfer_mode": mode,
+                        "complete": complete,
+                    }
+                )
+
+        def _request_range_chunk(
+            offset: int,
+            end: int,
+        ) -> tuple[int, dict[str, str], Any, bytes | None]:
+            req_headers = {**j_headers, "Range": f"bytes={offset}-{end}"}
+            retries = max(0, int(max_chunk_retries))
+            for attempt in range(retries + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StudioError("DF099", "Download cancelled")
+                try:
+                    if self._is_default_transport:
+                        status, resp_headers, stream_obj = _urllib_open_stream(
+                            files_url,
+                            req_headers,
+                            timeout_s=timeout_s,
+                        )
+                        raw_body: bytes | None = None
+                    else:
+                        status, raw_hdrs, raw_body = self._transport("GET", files_url, req_headers, None)
+                        resp_headers = {str(k).lower(): str(v) for k, v in raw_hdrs.items()}
+                        stream_obj = None
+                except StudioError as exc:
+                    non_retryable = "https://" in exc.message or "cancelled" in exc.message.lower()
+                    if non_retryable or attempt >= retries:
+                        raise
+                    if retry_backoff_s > 0:
+                        time.sleep(min(5.0, float(retry_backoff_s) * (attempt + 1)))
+                    continue
+                if status in _TRANSIENT_DOWNLOAD_HTTP_STATUSES:
+                    if stream_obj is not None:
+                        with contextlib.suppress(Exception):
+                            stream_obj.close()
+                    if attempt < retries:
+                        if retry_backoff_s > 0:
+                            time.sleep(min(5.0, float(retry_backoff_s) * (attempt + 1)))
+                        continue
+                    raise StudioError("DF099", f"Colab HTTP {status} downloading {clean_path}")
+                return status, resp_headers, stream_obj, raw_body
+            raise StudioError("DF099", f"Colab download failed for {clean_path}")
+
+        hasher = hashlib.sha256()
+        bytes_downloaded = 0
+        total_bytes: int | None = None
+        chunk_index = 0
+        transfer_mode = "chunked_stream"
+        used_contents_fallback = False
+
+        try:
+            with tmp_path.open("wb") as fh:
+                while True:
+                    offset = bytes_downloaded
+                    end = offset + chunk_bytes - 1
+                    status, resp_headers, stream_obj, raw_bytes = _request_range_chunk(offset, end)
+                    try:
+                        if status in (404, 405) and bytes_downloaded == 0:
+                            if allow_contents_fallback:
+                                used_contents_fallback = True
+                                break
+                            raise ColabStreamingUnavailableError(
+                                "DF099",
+                                f"Colab streaming download endpoint unavailable (HTTP {status}) for {clean_path}",
+                            )
+                        if status == 416:
+                            cr_raw = resp_headers.get("content-range", "")
+                            if bytes_downloaded == 0 and "*/0" in cr_raw:
+                                total_bytes = 0
+                                chunk_index = 1
+                                _emit_progress(0, 0, 1, transfer_mode, True)
+                                break
+                            if bytes_downloaded > 0 and total_bytes is None:
+                                total_bytes = bytes_downloaded
+                                break
+                            raise StudioError(
+                                "DF617",
+                                f"Colab HTTP 416 Range Not Satisfiable at offset {bytes_downloaded}",
+                            )
+                        if status >= 400:
+                            raise StudioError("DF099", f"Colab HTTP {status} downloading {clean_path}")
+
+                        if status == 206:
+                            parsed_range = _parse_content_range(resp_headers.get("content-range"))
+                            expected_chunk_len: int | None = None
+                            if parsed_range is not None:
+                                cr_start, cr_end, cr_total = parsed_range
+                                if cr_start != bytes_downloaded:
+                                    raise StudioError(
+                                        "DF617",
+                                        f"Colab HTTP 206 offset mismatch: expected {bytes_downloaded}, got {cr_start}",
+                                    )
+                                expected_chunk_len = cr_end - cr_start + 1
+                                if cr_total is not None:
+                                    if total_bytes is not None and total_bytes != cr_total:
+                                        raise StudioError(
+                                            "DF617",
+                                            f"Colab HTTP 206 total size mismatch: expected {total_bytes}, got {cr_total}",
+                                        )
+                                    total_bytes = cr_total
+                            chunk_written = 0
+                            if stream_obj is not None:
+                                read_sz = min(_JUPYTER_STREAM_READ_BYTES, chunk_bytes)
+                                while True:
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        raise StudioError("DF099", "Download cancelled")
+                                    buf = stream_obj.read(read_sz)
+                                    if not buf:
+                                        break
+                                    fh.write(buf)
+                                    hasher.update(buf)
+                                    chunk_written += len(buf)
+                            elif raw_bytes:
+                                fh.write(raw_bytes)
+                                hasher.update(raw_bytes)
+                                chunk_written = len(raw_bytes)
+                            if chunk_written == 0 and not (total_bytes is not None and bytes_downloaded >= total_bytes):
+                                raise StudioError(
+                                    "DF617",
+                                    f"Colab HTTP 206 returned empty chunk at offset {bytes_downloaded}",
+                                )
+                            if expected_chunk_len is not None and chunk_written != expected_chunk_len:
+                                raise StudioError(
+                                    "DF617",
+                                    f"Colab HTTP 206 chunk truncated: expected {expected_chunk_len} bytes, got {chunk_written}",
+                                )
+                            bytes_downloaded += chunk_written
+                            chunk_index += 1
+                            done_all = (
+                                (total_bytes is not None and bytes_downloaded >= total_bytes)
+                                or (total_bytes is None and chunk_written < chunk_bytes)
+                            )
+                            reported_total = bytes_downloaded if (done_all and total_bytes is None) else total_bytes
+                            _emit_progress(bytes_downloaded, reported_total, chunk_index, transfer_mode, done_all)
+                            if done_all:
+                                break
+                            continue
+
+                        if status == 200:
+                            if bytes_downloaded > 0:
+                                raise StudioError(
+                                    "DF617",
+                                    f"Colab returned HTTP 200 mid-transfer at offset {bytes_downloaded}",
+                                )
+                            cl_raw = resp_headers.get("content-length")
+                            if isinstance(cl_raw, str) and cl_raw.strip().isdigit():
+                                total_bytes = int(cl_raw.strip())
+                            transfer_mode = "http_stream"
+                            if stream_obj is not None:
+                                read_sz = min(_JUPYTER_STREAM_READ_BYTES, chunk_bytes)
+                                bytes_since_emit = 0
+                                while True:
+                                    if cancel_event is not None and cancel_event.is_set():
+                                        raise StudioError("DF099", "Download cancelled")
+                                    buf = stream_obj.read(read_sz)
+                                    if not buf:
+                                        break
+                                    fh.write(buf)
+                                    hasher.update(buf)
+                                    bytes_downloaded += len(buf)
+                                    bytes_since_emit += len(buf)
+                                    if bytes_since_emit >= chunk_bytes:
+                                        chunk_index += 1
+                                        bytes_since_emit = 0
+                                        _emit_progress(bytes_downloaded, total_bytes, chunk_index, transfer_mode, False)
+                                if total_bytes is not None and bytes_downloaded != total_bytes:
+                                    raise StudioError(
+                                        "DF617",
+                                        f"Colab HTTP 200 stream truncated: expected {total_bytes} bytes, got {bytes_downloaded}",
+                                    )
+                                final_total = total_bytes if total_bytes is not None else bytes_downloaded
+                                if bytes_since_emit > 0 or chunk_index == 0:
+                                    chunk_index += 1
+                                _emit_progress(bytes_downloaded, final_total, chunk_index, transfer_mode, True)
+                            else:
+                                body = raw_bytes or b""
+                                if total_bytes is not None and len(body) != total_bytes:
+                                    raise StudioError(
+                                        "DF617",
+                                        f"Colab HTTP 200 payload size mismatch: expected {total_bytes} bytes, got {len(body)}",
+                                    )
+                                if total_bytes is None:
+                                    total_bytes = len(body)
+                                if not body:
+                                    chunk_index = 1
+                                    _emit_progress(0, 0, 1, transfer_mode, True)
+                                else:
+                                    for pos in range(0, len(body), chunk_bytes):
+                                        if cancel_event is not None and cancel_event.is_set():
+                                            raise StudioError("DF099", "Download cancelled")
+                                        part = body[pos : pos + chunk_bytes]
+                                        fh.write(part)
+                                        hasher.update(part)
+                                        bytes_downloaded += len(part)
+                                        chunk_index += 1
+                                        _emit_progress(
+                                            bytes_downloaded,
+                                            total_bytes,
+                                            chunk_index,
+                                            transfer_mode,
+                                            bytes_downloaded >= len(body),
+                                        )
+                            break
+
+                        raise StudioError("DF099", f"Unexpected HTTP {status} downloading {clean_path}")
+                    finally:
+                        if stream_obj is not None:
+                            with contextlib.suppress(Exception):
+                                stream_obj.close()
+
+            if used_contents_fallback:
+                raw_fallback = self.download_file_from_jupyter(connection_info, clean_path)
+                tmp_path.write_bytes(raw_fallback)
+                hasher = hashlib.sha256()
+                hasher.update(raw_fallback)
+                bytes_downloaded = len(raw_fallback)
+                chunk_index = 1
+                transfer_mode = "jupyter_contents"
+                _emit_progress(bytes_downloaded, bytes_downloaded, 1, transfer_mode, True)
+
+            if expected_size_bytes is not None and bytes_downloaded != expected_size_bytes:
+                raise StudioError(
+                    "DF617",
+                    f"Downloaded size mismatch for {dest.name}: expected {expected_size_bytes} bytes, got {bytes_downloaded}",
+                )
+
+            actual_sha256 = hasher.hexdigest()
+            sha256_verified = False
+            if norm_expected_sha is not None:
+                if actual_sha256 != norm_expected_sha:
+                    raise StudioError(
+                        "DF617",
+                        f"SHA-256 mismatch for {dest.name}: expected {norm_expected_sha}, got {actual_sha256}",
+                    )
+                sha256_verified = True
+
+            tmp_path.replace(dest)
+            return {
+                "path": str(dest),
+                "size_bytes": bytes_downloaded,
+                "sha256": actual_sha256,
+                "sha256_verified": sha256_verified,
+                "chunks": chunk_index,
+                "transfer_mode": transfer_mode,
+            }
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def execute_code_on_jupyter(
         self,

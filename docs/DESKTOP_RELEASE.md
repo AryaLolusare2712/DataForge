@@ -56,7 +56,7 @@ Generated outputs appear under `apps/desktop/src-tauri/target/release/bundle/`:
 
 ## Automated 3-OS GitHub Actions Pipeline
 
-[`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-release.yml) builds natively on `macos-15`, `windows-latest`, and `ubuntu-22.04`, smoke-tests the frozen sidecar IPC (`hello`, `workspace.init`, `source.ingest_file`, `shutdown`), uploads per-OS artifacts, and attaches combined installers + `SHA256SUMS.txt` when triggered with a `v*` tag or `workflow_dispatch` `release_tag`.
+[`.github/workflows/desktop-release.yml`](../.github/workflows/desktop-release.yml) builds natively on `macos-15`, `windows-latest`, and `ubuntu-22.04`, smoke-tests the frozen sidecar IPC (`hello`, `workspace.init`, `source.ingest_file`, `shutdown`), generates SLSA build provenance (`actions/attest-build-provenance`), and attaches combined installers + `SHA256SUMS.txt` (plus `SHA256SUMS.txt.minisig` when `DATAFORGE_MINISIGN_SECRET_KEY` / `DATAFORGE_MINISIGN_PUBKEY` are configured in repository settings). [`.github/workflows/security-audit.yml`](../.github/workflows/security-audit.yml) enforces `cargo-deny` (zero CVE & zero AGPL/GPL), `osv-scanner`, `gitleaks`, and `zizmor`.
 
 ---
 

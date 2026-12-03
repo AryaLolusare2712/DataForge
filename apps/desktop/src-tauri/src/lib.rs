@@ -1,5 +1,6 @@
 pub mod cli_fast;
 mod live_ipc;
+pub mod secrets;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1884,6 +1885,47 @@ fn workspace_request_with_timeout<T: DeserializeOwned + Serialize>(
         .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
     object.insert("workspace".to_owned(), serde_json::json!(workspace));
     call_sidecar_with_timeout(app, bridge, method, payload, timeout)
+}
+
+pub(crate) fn use_rust_native_keychain() -> bool {
+    !matches!(
+        std::env::var("DATAFORGE_SECRET_BACKEND")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("file") | Some("file_fallback")
+    )
+}
+
+async fn workspace_secret_rpc_async(
+    app: tauri::AppHandle,
+    bridge: Arc<Mutex<Bridge>>,
+    preferences: Arc<Mutex<WorkspacePreference>>,
+    method: &'static str,
+    mut payload: Value,
+) -> Result<Value, DesktopDiagnostic> {
+    if use_rust_native_keychain() {
+        return spawn_ipc(move || {
+            let workspace = checked_workspace_path(&preferences)?;
+            let object = payload
+                .as_object_mut()
+                .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
+            object.insert("workspace".to_owned(), serde_json::json!(workspace));
+            secrets::handle_secret_rpc(Path::new(&workspace), method, &payload).map_err(
+                |(code, summary)| {
+                    let diag_code = if code == "DF618" { "DF618" } else { "DF099" };
+                    DesktopDiagnostic {
+                        code: diag_code.to_owned(),
+                        severity: diagnostic_severity(diag_code).to_owned(),
+                        summary,
+                        plugin_invocation: None,
+                    }
+                },
+            )
+        })
+        .await;
+    }
+    workspace_data_request_async(app, bridge, preferences, method, payload).await
 }
 
 async fn workspace_request_with_timeout_async<T: DeserializeOwned + Serialize + Send + 'static>(
@@ -4133,6 +4175,323 @@ async fn studio_notebook_export(
 }
 
 #[tauri::command]
+async fn studio_hf_status(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    verify: Option<bool>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "verify".to_owned(),
+        Value::String(if verify.unwrap_or(false) { "true" } else { "false" }.to_owned()),
+    );
+    workspace_request_with_timeout_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.hf.status",
+        Value::Object(payload),
+        URL_INSPECT_TIMEOUT,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_hf_auth(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    action: String,
+    token: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("action".to_owned(), Value::String(action));
+    if let Some(tok) = token.filter(|s| !s.trim().is_empty()) {
+        payload.insert("token".to_owned(), Value::String(tok));
+    }
+    workspace_request_with_timeout_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.hf.auth",
+        Value::Object(payload),
+        URL_INSPECT_TIMEOUT,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_hf_search(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    query: String,
+    kind: Option<String>,
+    limit: Option<u32>,
+    safetensors_only: Option<bool>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("query".to_owned(), Value::String(query));
+    if let Some(k) = kind.filter(|s| !s.trim().is_empty()) {
+        payload.insert("kind".to_owned(), Value::String(k));
+    }
+    if let Some(lim) = limit {
+        payload.insert("limit".to_owned(), Value::String(lim.to_string()));
+    }
+    if let Some(st) = safetensors_only {
+        payload.insert(
+            "safetensors_only".to_owned(),
+            Value::String(if st { "true" } else { "false" }.to_owned()),
+        );
+    }
+    workspace_request_with_timeout_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.hf.search",
+        Value::Object(payload),
+        URL_INSPECT_TIMEOUT,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_hf_pull(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    repo_id: String,
+    revision: String,
+    kind: Option<String>,
+    files: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("repo_id".to_owned(), Value::String(repo_id));
+    payload.insert("revision".to_owned(), Value::String(revision));
+    if let Some(k) = kind.filter(|s| !s.trim().is_empty()) {
+        payload.insert("kind".to_owned(), Value::String(k));
+    }
+    if let Some(f) = files.filter(|s| !s.trim().is_empty()) {
+        payload.insert("files".to_owned(), Value::String(f));
+    }
+    workspace_long_request_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.hf.pull",
+        Value::Object(payload),
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn studio_hf_push(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    repo_id: String,
+    artifact_kind: String,
+    run_id: Option<String>,
+    vector_id: Option<String>,
+    source_path: Option<String>,
+    private: Option<bool>,
+    license: Option<String>,
+    commit_message: Option<String>,
+    branch: Option<String>,
+    confirmation: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("repo_id".to_owned(), Value::String(repo_id));
+    payload.insert("artifact_kind".to_owned(), Value::String(artifact_kind));
+    payload.insert(
+        "confirmation".to_owned(),
+        Value::String(
+            confirmation
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "PUSH_HUGGINGFACE_HUB".to_owned()),
+        ),
+    );
+    if let Some(id) = run_id.filter(|s| !s.trim().is_empty()) {
+        payload.insert("run_id".to_owned(), Value::String(id));
+    }
+    if let Some(vid) = vector_id.filter(|s| !s.trim().is_empty()) {
+        payload.insert("vector_id".to_owned(), Value::String(vid));
+    }
+    if let Some(src) = source_path.filter(|s| !s.trim().is_empty()) {
+        payload.insert("source_path".to_owned(), Value::String(src));
+    }
+    if let Some(priv_flag) = private {
+        payload.insert(
+            "private".to_owned(),
+            Value::String(if priv_flag { "true" } else { "false" }.to_owned()),
+        );
+    }
+    if let Some(lic) = license.filter(|s| !s.trim().is_empty()) {
+        payload.insert("license".to_owned(), Value::String(lic));
+    }
+    if let Some(msg) = commit_message.filter(|s| !s.trim().is_empty()) {
+        payload.insert("commit_message".to_owned(), Value::String(msg));
+    }
+    if let Some(br) = branch.filter(|s| !s.trim().is_empty()) {
+        payload.insert("branch".to_owned(), Value::String(br));
+    }
+    workspace_long_request_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.hf.push",
+        Value::Object(payload),
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn studio_ssh_configure(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    host_id: Option<String>,
+    hostname: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+    remote_work_dir: Option<String>,
+    remote_python: Option<String>,
+    host_key_policy: Option<String>,
+    known_hosts_path: Option<String>,
+    connect_timeout_s: Option<u16>,
+    set_as_default_mode: Option<bool>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    if let Some(v) = host_id {
+        payload.insert("host_id".to_owned(), Value::String(v));
+    }
+    if let Some(v) = hostname {
+        payload.insert("hostname".to_owned(), Value::String(v));
+    }
+    if let Some(p) = port {
+        payload.insert("port".to_owned(), Value::String(p.to_string()));
+    }
+    if let Some(v) = username {
+        payload.insert("username".to_owned(), Value::String(v));
+    }
+    if let Some(v) = remote_work_dir {
+        payload.insert("remote_work_dir".to_owned(), Value::String(v));
+    }
+    if let Some(v) = remote_python {
+        payload.insert("remote_python".to_owned(), Value::String(v));
+    }
+    if let Some(v) = host_key_policy {
+        payload.insert("host_key_policy".to_owned(), Value::String(v));
+    }
+    if let Some(v) = known_hosts_path {
+        payload.insert("known_hosts_path".to_owned(), Value::String(v));
+    }
+    if let Some(t) = connect_timeout_s {
+        payload.insert("connect_timeout_s".to_owned(), Value::String(t.to_string()));
+    }
+    if let Some(def) = set_as_default_mode {
+        payload.insert(
+            "set_as_default_mode".to_owned(),
+            Value::String(if def { "true" } else { "false" }.to_owned()),
+        );
+    }
+    workspace_data_request_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.ssh.configure",
+        Value::Object(payload),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_ssh_probe(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    host_id: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    if let Some(v) = host_id.filter(|s| !s.trim().is_empty()) {
+        payload.insert("host_id".to_owned(), Value::String(v));
+    }
+    workspace_request_with_timeout_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.ssh.probe",
+        Value::Object(payload),
+        URL_INSPECT_TIMEOUT,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn secrets_status(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    slot: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    if let Some(s) = slot.filter(|v| !v.trim().is_empty()) {
+        payload.insert("slot".to_owned(), Value::String(s));
+    }
+    workspace_secret_rpc_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "secrets.status",
+        Value::Object(payload),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn secrets_set(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    slot: String,
+    value: String,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("slot".to_owned(), Value::String(slot));
+    payload.insert("value".to_owned(), Value::String(value));
+    workspace_secret_rpc_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "secrets.set",
+        Value::Object(payload),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn secrets_delete(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    slot: String,
+) -> Result<Value, DesktopDiagnostic> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("slot".to_owned(), Value::String(slot));
+    workspace_secret_rpc_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "secrets.delete",
+        Value::Object(payload),
+    )
+    .await
+}
+
+#[tauri::command]
 fn shutdown_backend(state: State<'_, Arc<Mutex<Bridge>>>) -> Result<(), DesktopDiagnostic> {
     lock_bridge(state.inner())?
         .shutdown()
@@ -4144,6 +4503,7 @@ const GITHUB_RELEASE_API_URL: &str =
 const GITHUB_DOWNLOAD_PREFIX: &str =
     "https://github.com/rikkurea-boop/DataForge/releases/download/";
 const GITHUB_RELEASE_URL_PREFIX: &str = "https://github.com/rikkurea-boop/DataForge/releases/";
+const DATAFORGE_MINISIGN_PUBKEY: Option<&str> = option_env!("DATAFORGE_MINISIGN_PUBKEY");
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -4267,6 +4627,61 @@ fn fetch_latest_github_release() -> Result<Value, DesktopDiagnostic> {
     }
 
     serde_json::from_slice::<Value>(&output.stdout).map_err(|_| DesktopDiagnostic::new("DF630"))
+}
+
+fn find_release_asset_url(assets: &[Value], exact_name: &str) -> Option<String> {
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name != exact_name {
+            continue;
+        }
+        let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else {
+            continue;
+        };
+        if url.starts_with(GITHUB_DOWNLOAD_PREFIX) {
+            return Some(url.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hex = parts.next()?.trim();
+        let rest = parts.next()?.trim().trim_start_matches('*').trim();
+        let file_name = rest.strip_prefix("./").unwrap_or(rest);
+        if file_name == asset_name
+            && hex.len() == 64
+            && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+        {
+            return Some(hex.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn verify_minisign_bytes(
+    public_key_str: &str,
+    payload: &[u8],
+    signature_str: &str,
+) -> Result<(), DesktopDiagnostic> {
+    let clean_pk = public_key_str.trim();
+    if clean_pk.is_empty() {
+        return Err(DesktopDiagnostic::new("DF632"));
+    }
+    let pk = minisign_verify::PublicKey::from_base64(clean_pk)
+        .map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    let sig = minisign_verify::Signature::decode(signature_str.trim())
+        .map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    pk.verify(payload, &sig, false)
+        .map_err(|_| DesktopDiagnostic::new("DF632"))
 }
 
 fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), DesktopDiagnostic> {
@@ -4532,9 +4947,43 @@ fn install_app_update_sync() -> Result<AppUpdateInstallResult, DesktopDiagnostic
         return Err(DesktopDiagnostic::new("DF631"));
     }
 
-    if let Some(expected_hex) = expected_sha256.as_deref() {
-        verify_file_sha256(&downloaded_file, expected_hex)?;
+    let mut verified_sha256 = expected_sha256.clone();
+    if let Some(pubkey) = DATAFORGE_MINISIGN_PUBKEY.filter(|k| !k.trim().is_empty()) {
+        let sums_url = find_release_asset_url(assets, "SHA256SUMS.txt")
+            .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+        let sig_url = find_release_asset_url(assets, "SHA256SUMS.txt.minisig")
+            .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+        let sums_path = temp_dir.0.join("SHA256SUMS.txt");
+        let sig_path = temp_dir.0.join("SHA256SUMS.txt.minisig");
+        for (url, out_path) in [(&sums_url, &sums_path), (&sig_url, &sig_path)] {
+            let st = Command::new("curl")
+                .args(["-fL", "--max-time", "30", "-o"])
+                .arg(out_path)
+                .arg(url)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|_| DesktopDiagnostic::new("DF632"))?;
+            if !st.success() || !out_path.is_file() {
+                return Err(DesktopDiagnostic::new("DF632"));
+            }
+        }
+        let sums_bytes = fs::read(&sums_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
+        let sig_text = fs::read_to_string(&sig_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
+        verify_minisign_bytes(pubkey, &sums_bytes, &sig_text)?;
+        let sums_text = String::from_utf8_lossy(&sums_bytes);
+        let signed_hex = parse_sha256sums_for_asset(&sums_text, &asset_name)
+            .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+        if let Some(api_hex) = expected_sha256.as_deref() {
+            if api_hex != signed_hex {
+                return Err(DesktopDiagnostic::new("DF632"));
+            }
+        }
+        verified_sha256 = Some(signed_hex);
     }
+
+    let expected_hex = verified_sha256.as_deref().ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+    verify_file_sha256(&downloaded_file, expected_hex)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -4758,6 +5207,16 @@ pub fn run() {
             studio_vector_edit,
             studio_runs_list,
             studio_run_cancel,
+            studio_hf_status,
+            studio_hf_auth,
+            studio_hf_search,
+            studio_hf_pull,
+            studio_hf_push,
+            studio_ssh_configure,
+            studio_ssh_probe,
+            secrets_status,
+            secrets_set,
+            secrets_delete,
             app_update_check,
             app_update_install,
             app_relaunch,
@@ -5543,5 +6002,40 @@ mod tests {
         assert!(changed_kept); // dropped non-existent recent entry, kept active workspace for explicit recovery UI
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn minisign_signature_verification_accepts_valid_and_rejects_tampered() {
+        let pubkey = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        let sig = "untrusted comment: signature from minisign secret key\n\
+                   RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+                   trusted comment: timestamp:1633700835\tfile:test\tprehashed\n\
+                   wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==";
+
+        assert!(verify_minisign_bytes(pubkey, b"test", sig).is_ok());
+        assert_eq!(
+            verify_minisign_bytes(pubkey, b"tampered", sig).unwrap_err().code,
+            "DF632"
+        );
+        assert_eq!(
+            verify_minisign_bytes("", b"test", sig).unwrap_err().code,
+            "DF632"
+        );
+        assert_eq!(
+            verify_minisign_bytes(pubkey, b"test", "corrupt").unwrap_err().code,
+            "DF632"
+        );
+
+        let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  DataForge_0.3.0_aarch64.dmg\n\
+                    fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./DataForge_0.3.0_x64.msi\n";
+        assert_eq!(
+            parse_sha256sums_for_asset(sums, "DataForge_0.3.0_aarch64.dmg").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            parse_sha256sums_for_asset(sums, "DataForge_0.3.0_x64.msi").as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert!(parse_sha256sums_for_asset(sums, "missing.dmg").is_none());
     }
 }

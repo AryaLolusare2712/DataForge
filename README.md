@@ -33,8 +33,9 @@
 ## Features
 
 - **Dataset preparation:** Ingest text, Markdown, subtitles, documents, or SFT files (`.jsonl`, `.csv`, `.tsv`), run quality checks and human review, and export clean training sets.
-- **Hybrid compute:** Run jobs directly on local hardware (MPS, CUDA, CPU) or on your own Google Colab GPU via OAuth 2.0 or exported `.ipynb` notebooks.
-- **Fine-tuning & steering:** Train LoRA adapters (CausalLM and Seq2Seq), extract contrastive steering vectors, and inspect weights/neurons.
+- **Hybrid compute:** Run jobs directly on local hardware (**Apple Silicon MLX**, MPS, CUDA, CPU), over **SSH remote GPU**, or on **Google Colab** via OAuth 2.0 or exported `.ipynb` notebooks.
+- **Fine-tuning & steering:** Train LoRA adapters (CausalLM, Seq2Seq, and native MLX), extract contrastive steering vectors, and inspect weights/neurons.
+- **Hugging Face Hub & security hardening:** Search, commit-SHA-pin, supply-chain-scan, pull, and push Hub models backed by OS Keychain credential storage and kernel subprocess sandboxing.
 - **Low-memory weight surgery:** Edit sharded `.safetensors` checkpoints shard by shard without loading full models into RAM.
 - **Evaluation & export:** Compare base, steered, and fine-tuned outputs (single or batch prompts) and export standalone **GGUF** (Ollama, `llama.cpp`) or **HuggingFace Merged** (MLX, CTranslate2) models.
 - **Zero-bloat core:** Pure Python standard-library core and desktop sidecar; heavy ML dependencies remain in your external Python environment or Colab.
@@ -59,15 +60,15 @@ Mature community frameworks already excel at scale: if you need **multi-node GPU
 
 ### Desktop App (macOS, Windows & Linux)
 
-Installers are built natively per OS via [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) and published on [GitHub Releases (`v0.2.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.2.0) (or built locally from source):
+Installers are built natively per OS via [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) and published on [GitHub Releases (`v0.3.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.3.0) (or built locally from source):
 
 | Platform | Architecture | Installer / Direct Download | First-Launch Notes |
 | :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.2.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.2.0/DataForge_0.2.0_aarch64.dmg) | Ad-hoc signed — right-click `DataForge.app` → **Open** (or `xattr -cr /Applications/DataForge.app`) |
-| **Windows** | `x64` | [`DataForge_0.2.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.2.0/DataForge_0.2.0_x64-setup.exe) · [`DataForge_0.2.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.2.0/DataForge_0.2.0_x64_en-US.msi) | WebView2 bootstrapper included; if SmartScreen prompts on this unsigned build, choose **More info → Run anyway** |
-| **Linux** | `x64` (`amd64`) | [`DataForge_0.2.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.2.0/DataForge_0.2.0_amd64.deb) · [`DataForge_0.2.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.2.0/DataForge_0.2.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.2.0_amd64.deb` · `.AppImage`: `chmod +x` and run (requires WebKitGTK 4.1) |
+| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.3.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_aarch64.dmg) | Ad-hoc signed — right-click `DataForge.app` → **Open** (or `xattr -cr /Applications/DataForge.app`) |
+| **Windows** | `x64` | [`DataForge_0.3.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_x64-setup.exe) · [`DataForge_0.3.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_x64_en-US.msi) | WebView2 bootstrapper included; if SmartScreen prompts on this unsigned build, choose **More info → Run anyway** |
+| **Linux** | `x64` (`amd64`) | [`DataForge_0.3.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_amd64.deb) · [`DataForge_0.3.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.3.0_amd64.deb` · `.AppImage`: `chmod +x` and run (requires WebKitGTK 4.1) |
 
-Verify downloaded installers against [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.2.0/SHA256SUMS.txt). Intel macOS (`x86_64`) and Linux `arm64` can be built natively from source using the instructions below.
+Verify downloaded installers against [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/SHA256SUMS.txt). Intel macOS (`x86_64`) and Linux `arm64` can be built natively from source using the instructions below.
 
 ### CLI & Python Package
 

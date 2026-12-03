@@ -1,0 +1,535 @@
+"""Unified ComputeBackend protocol, registry, and built-in Colab/Local backends."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import os
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from .colab import (
+    DEFAULT_COLAB_SPECS,
+    GPU_FALLBACK_ORDER,
+    ColabApiClient,
+    ColabStreamingUnavailableError,
+    ColabTokenStore,
+    to_colab_runtime_key,
+)
+from .local import probe_local_compute, terminate_local_process_tree
+from .models import ColabConfig, StudioError
+from .telemetry import (
+    DATAFORGE_EVENT_PREFIX,
+    EXPORT_DIRECT_DOWNLOAD_CAP_BYTES,
+    EXPORT_STREAM_DOWNLOAD_CAP_BYTES,
+    LARGE_ARTIFACT_GUIDANCE_THRESHOLD_BYTES,
+    MAX_LIVE_TELEMETRY_EVENTS,
+    build_large_artifact_guidance,
+    consume_dataforge_event_lines,
+    extract_emitted_artifact_targets,
+    format_dataforge_event,
+    parse_dataforge_events,
+    to_jupyter_contents_path,
+)
+
+__all__ = [
+    "DATAFORGE_EVENT_PREFIX",
+    "EXPORT_DIRECT_DOWNLOAD_CAP_BYTES",
+    "EXPORT_STREAM_DOWNLOAD_CAP_BYTES",
+    "LARGE_ARTIFACT_GUIDANCE_THRESHOLD_BYTES",
+    "MAX_LIVE_TELEMETRY_EVENTS",
+    "ColabComputeBackend",
+    "ComputeBackend",
+    "ComputeBackendRegistry",
+    "ComputeLaunchRequest",
+    "ComputeRunHandle",
+    "LocalComputeBackend",
+    "LocalMlxComputeBackend",
+    "build_large_artifact_guidance",
+    "consume_dataforge_event_lines",
+    "extract_emitted_artifact_targets",
+    "format_dataforge_event",
+    "parse_dataforge_events",
+    "to_jupyter_contents_path",
+]
+
+
+def _sample_progress_events(
+    events: list[dict[str, Any]],
+    *,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Bound persisted progress events while always preserving first and final updates."""
+    if len(events) <= limit:
+        return list(events)
+    if limit <= 1:
+        return [events[-1]]
+    indices = [0]
+    step = (len(events) - 1) / (limit - 1)
+    for slot in range(1, limit - 1):
+        indices.append(round(slot * step))
+    indices.append(len(events) - 1)
+    return [events[idx] for idx in dict.fromkeys(indices)]
+
+
+@dataclass(frozen=True)
+class ComputeLaunchRequest:
+    """Normalized execution payload passed to any registered ``ComputeBackend``."""
+
+    script: str
+    uploads: tuple[tuple[str, bytes], ...] = ()
+    job_tag: str = "studio_job"
+    download_dir: Path | None = None
+    runtime_spec: str = ""
+    on_stage: Callable[[str], None] | None = None
+    on_event: Callable[[dict[str, Any]], None] | None = None
+    cancel_event: threading.Event | None = None
+    on_process_start: Callable[[Any], None] | None = None
+    allow_gpu_fallback: bool = False
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ComputeRunHandle:
+    """Active run tracking handle supporting cooperative backend cancellation."""
+
+    run_id: str
+    backend_name: str
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    proc: Any = None
+    cancel_callback: Callable[[], None] | None = None
+
+
+@runtime_checkable
+class ComputeBackend(Protocol):
+    """Common interface implemented by Studio compute backends (local, Colab, MLX, SSH)."""
+
+    name: str
+
+    def probe(self) -> dict[str, Any]:
+        """Return backend readiness and hardware/credential capabilities."""
+        ...
+
+    def launch(self, request: ComputeLaunchRequest) -> dict[str, Any]:
+        """Execute ``request`` on the backend and return events/downloaded artifacts."""
+        ...
+
+    def cancel(self, handle: ComputeRunHandle) -> bool:
+        """Request cooperative/process-level cancellation for an active run handle."""
+        ...
+
+
+class ComputeBackendRegistry:
+    """Registry mapping execution_mode names to concrete ``ComputeBackend`` instances."""
+
+    def __init__(self) -> None:
+        self._backends: dict[str, ComputeBackend] = {}
+
+    def register(self, backend: ComputeBackend) -> None:
+        name = str(getattr(backend, "name", "") or "").strip()
+        if not name:
+            raise StudioError("DF618", "ComputeBackend must define a non-empty name")
+        self._backends[name] = backend
+
+    def get(self, mode: str) -> ComputeBackend:
+        backend = self._backends.get(mode)
+        if backend is None:
+            raise StudioError("DF618", f"Unsupported compute backend: {mode}")
+        return backend
+
+    def has(self, mode: str) -> bool:
+        return mode in self._backends
+
+    def modes(self) -> tuple[str, ...]:
+        return tuple(self._backends.keys())
+
+
+class LocalComputeBackend:
+    """Compute backend executing scripts in an isolated local Python subprocess."""
+
+    name: str = "local"
+
+    def __init__(
+        self,
+        *,
+        workspace: Path,
+        studio_dir: Path,
+        get_config: Callable[[], ColabConfig],
+        runner_getter: Callable[[], Callable[..., dict[str, Any]]],
+    ) -> None:
+        self._workspace = workspace
+        self._studio_dir = studio_dir
+        self._get_config = get_config
+        self._runner_getter = runner_getter
+
+    def probe(self, *, python_executable: str = "") -> dict[str, Any]:
+        cfg = self._get_config()
+        target_py = str(python_executable or "").strip() or cfg.local_python
+        report = probe_local_compute(target_py)
+        return {
+            **report,
+            "configured_local_python": cfg.local_python,
+            "configured_local_device": cfg.local_device,
+            "execution_mode": cfg.execution_mode,
+        }
+
+    def _launch_with_options(
+        self,
+        request: ComputeLaunchRequest,
+        *,
+        device_preference: str,
+        execution_mode: str,
+    ) -> dict[str, Any]:
+        cfg = self._get_config()
+        runner = self._runner_getter()
+        work_dir = self._studio_dir / "local_work" / request.job_tag
+        kwargs: dict[str, Any] = {
+            "script": request.script,
+            "work_dir": work_dir,
+            "uploads": request.uploads,
+            "python_executable": cfg.local_python,
+            "job_tag": request.job_tag,
+            "device_preference": device_preference,
+            "download_dir": request.download_dir,
+            "on_stage": request.on_stage,
+            "on_event": request.on_event,
+        }
+        try:
+            params = inspect.signature(runner).parameters
+            accepts_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            )
+            if accepts_var_kw or "execution_mode" in params:
+                kwargs["execution_mode"] = execution_mode
+            if request.cancel_event is not None and (accepts_var_kw or "cancel_event" in params):
+                kwargs["cancel_event"] = request.cancel_event
+            if request.on_process_start is not None and (accepts_var_kw or "on_process_start" in params):
+                kwargs["on_process_start"] = request.on_process_start
+            if accepts_var_kw or "workspace_dir" in params:
+                kwargs["workspace_dir"] = self._workspace
+        except (TypeError, ValueError):
+            pass
+        return runner(**kwargs)
+
+    def launch(self, request: ComputeLaunchRequest) -> dict[str, Any]:
+        cfg = self._get_config()
+        return self._launch_with_options(
+            request,
+            device_preference=cfg.local_device,
+            execution_mode="local",
+        )
+
+    def cancel(self, handle: ComputeRunHandle) -> bool:
+        handle.cancel_event.set()
+        if handle.proc is not None:
+            terminate_local_process_tree(handle.proc)
+        if handle.cancel_callback is not None:
+            handle.cancel_callback()
+        return True
+
+
+class LocalMlxComputeBackend(LocalComputeBackend):
+    """Compute backend executing Apple Silicon MLX scripts in a sandboxed local Python subprocess."""
+
+    name: str = "local_mlx"
+
+    def probe(self, *, python_executable: str = "") -> dict[str, Any]:
+        report = super().probe(python_executable=python_executable)
+        return {**report, "backend": self.name}
+
+    def launch(self, request: ComputeLaunchRequest) -> dict[str, Any]:
+        result = self._launch_with_options(
+            request,
+            device_preference="mps",
+            execution_mode="local_mlx",
+        )
+        normalized = dict(result)
+        if not normalized.get("resolved_runtime_spec"):
+            normalized["resolved_runtime_spec"] = "local_mlx"
+        if "local_compute" not in normalized:
+            normalized["local_compute"] = True
+        return normalized
+
+
+class ColabComputeBackend:
+    """Compute backend orchestrating ephemeral BYO-account Google Colab GPU runtimes."""
+
+    name: str = "colab_api"
+
+    def __init__(
+        self,
+        *,
+        get_config: Callable[[], ColabConfig],
+        token_store: ColabTokenStore,
+        client_factory_getter: Callable[[], Callable[[str], ColabApiClient]],
+    ) -> None:
+        self._get_config = get_config
+        self._token_store = token_store
+        self._client_factory_getter = client_factory_getter
+
+    def probe(self) -> dict[str, Any]:
+        cfg = self._get_config()
+        return {
+            "backend": self.name,
+            "default_spec": cfg.default_spec,
+            "allow_gpu_fallback": cfg.allow_gpu_fallback,
+            "token": self._token_store.redacted_status(),
+            "specs_count": len(DEFAULT_COLAB_SPECS),
+        }
+
+    def launch(self, request: ComputeLaunchRequest) -> dict[str, Any]:
+        cfg = self._get_config()
+        token = str(request.extra.get("token") or "")
+        if not token:
+            token = self._token_store.ensure_fresh_access_token(client_id=cfg.client_id)
+        spec_id = request.runtime_spec or cfg.default_spec
+        allow_fallback = bool(request.allow_gpu_fallback)
+        if "max_direct_download_bytes" in request.extra:
+            raw_cap = request.extra.get("max_direct_download_bytes")
+            max_direct_bytes = (
+                raw_cap
+                if (isinstance(raw_cap, int) and not isinstance(raw_cap, bool)) or raw_cap is None
+                else EXPORT_DIRECT_DOWNLOAD_CAP_BYTES
+            )
+        else:
+            max_direct_bytes = None
+        raw_stream_cap = request.extra.get("max_stream_download_bytes", EXPORT_STREAM_DOWNLOAD_CAP_BYTES)
+        max_stream_bytes = (
+            raw_stream_cap
+            if (isinstance(raw_stream_cap, int) and not isinstance(raw_stream_cap, bool)) or raw_stream_cap is None
+            else EXPORT_STREAM_DOWNLOAD_CAP_BYTES
+        )
+        raw_fallback_cap = request.extra.get("max_direct_fallback_bytes", EXPORT_DIRECT_DOWNLOAD_CAP_BYTES)
+        max_direct_fallback_bytes = (
+            raw_fallback_cap
+            if isinstance(raw_fallback_cap, int) and not isinstance(raw_fallback_cap, bool)
+            else EXPORT_DIRECT_DOWNLOAD_CAP_BYTES
+        )
+        raw_chunk = request.extra.get("download_chunk_bytes")
+        download_chunk_bytes = (
+            raw_chunk
+            if isinstance(raw_chunk, int) and not isinstance(raw_chunk, bool) and raw_chunk > 0
+            else None
+        )
+
+        client_factory = self._client_factory_getter()
+        client = client_factory(token)
+        if request.on_stage is not None:
+            request.on_stage("allocating_gpu")
+        primary_key = to_colab_runtime_key(spec_id)
+        fallback_keys: list[dict[str, str]] | None = None
+        if allow_fallback and primary_key["variant"] == "VARIANT_GPU":
+            eligible_ids: set[str] | None = None
+            with contextlib.suppress(StudioError):
+                specs = client.list_runtime_specs()
+                if specs:
+                    eligible_ids = {
+                        str(item.get("spec_id") or "")
+                        for item in specs
+                        if item.get("eligible") is True
+                    }
+            candidates = [
+                cand
+                for cand in GPU_FALLBACK_ORDER
+                if cand != spec_id and (eligible_ids is None or cand in eligible_ids)
+            ]
+            if candidates:
+                fallback_keys = [to_colab_runtime_key(cand) for cand in candidates]
+        try:
+            runtime = client.create_runtime(primary_key, fallback_specs=fallback_keys)
+        except StudioError as exc:
+            upper = exc.message.upper()
+            transient = any(
+                marker in upper
+                for marker in ("NO_RUNTIMES", "RESOURCE_EXHAUSTED", "HTTP 429", "HTTP 503", "UNAVAILABLE")
+            )
+            if transient and not allow_fallback:
+                raise StudioError(
+                    exc.code,
+                    f"{exc.message} — Enable Auto GPU fallback or select another eligible GPU (e.g. gpu_t4_highmem, gpu_l4).",
+                ) from None
+            raise
+
+        resolved_spec_id = str(runtime.get("_resolved_spec_id") or spec_id)
+        runtime_name = str(runtime.get("name") or "")
+        connection_info = runtime.get("connectionInfo")
+        if not isinstance(connection_info, Mapping):
+            if runtime_name:
+                with contextlib.suppress(StudioError):
+                    client.delete_runtime(runtime_name)
+            raise StudioError("DF099", "Colab runtime missing connectionInfo")
+
+        had_error = False
+        try:
+            base_url = str(connection_info.get("url") or connection_info.get("baseUrl") or "").lower()
+            in_colab = "colab.dev" in base_url
+            if request.on_stage is not None:
+                request.on_stage("uploading_dataset")
+            for remote_name, content in request.uploads:
+                target_path = to_jupyter_contents_path(remote_name, in_colab=in_colab)
+                client.upload_file_to_jupyter(connection_info, target_path, content)
+            if request.on_stage is not None:
+                request.on_stage("running_training")
+            res = client.execute_code_on_jupyter(
+                connection_info,
+                request.script,
+                job_tag=request.job_tag,
+                on_event=request.on_event,
+            )
+            downloaded: dict[str, str] = {}
+            download_metadata: dict[str, dict[str, Any]] = {}
+            persisted_dl_events: list[dict[str, Any]] = []
+            if request.download_dir is not None:
+                events = res.get("events") or ()
+                targets, target_meta = extract_emitted_artifact_targets(
+                    events,
+                    max_direct_bytes=max_direct_bytes,
+                    max_stream_bytes=max_stream_bytes,
+                )
+                if target_meta.get("download_skipped_reason"):
+                    res["download_skipped_reason"] = target_meta["download_skipped_reason"]
+                if target_meta.get("remote_artifact_path"):
+                    res["remote_artifact_path"] = target_meta["remote_artifact_path"]
+                if target_meta.get("large_artifact_guidance"):
+                    res["large_artifact_guidance"] = target_meta["large_artifact_guidance"]
+
+                artifact_meta_map = target_meta.get("artifact_metadata") or {}
+                if targets:
+                    if request.on_stage is not None:
+                        if target_meta.get("has_training_completed"):
+                            request.on_stage("downloading_adapter")
+                        else:
+                            request.on_stage("downloading_artifacts")
+                    request.download_dir.mkdir(parents=True, exist_ok=True)
+                    for local_key, remote_p in targets:
+                        safe_name = Path(remote_p).name
+                        if not safe_name or safe_name in {".", ".."}:
+                            raise StudioError("DF618", f"Invalid emitted artifact filename: {remote_p}")
+                        local_path = request.download_dir / safe_name
+                        jpath = to_jupyter_contents_path(remote_p, in_colab=in_colab)
+                        ameta = artifact_meta_map.get(local_key) if isinstance(artifact_meta_map, Mapping) else None
+                        expected_sha = ameta.get("sha256") if isinstance(ameta, Mapping) else None
+                        declared_size = ameta.get("size_bytes") if isinstance(ameta, Mapping) else None
+                        use_streaming = (
+                            local_key == "exported_model_path"
+                            or expected_sha is not None
+                            or (
+                                isinstance(declared_size, int)
+                                and not isinstance(declared_size, bool)
+                                and declared_size > max_direct_fallback_bytes
+                            )
+                        )
+                        if use_streaming and hasattr(client, "download_file_to_path"):
+                            allow_fallback = not (
+                                isinstance(declared_size, int)
+                                and not isinstance(declared_size, bool)
+                                and declared_size > max_direct_fallback_bytes
+                            )
+                            artifact_dl_events: list[dict[str, Any]] = []
+
+                            def _on_dl_progress(
+                                ev: dict[str, Any],
+                                bucket: list[dict[str, Any]] = artifact_dl_events,
+                            ) -> None:
+                                bucket.append(ev)
+                                if request.on_event is not None:
+                                    request.on_event(ev)
+
+                            dl_kwargs: dict[str, Any] = {
+                                "expected_sha256": expected_sha,
+                                "allow_contents_fallback": allow_fallback,
+                                "on_progress": _on_dl_progress,
+                                "cancel_event": request.cancel_event,
+                            }
+                            if download_chunk_bytes is not None:
+                                dl_kwargs["chunk_size"] = download_chunk_bytes
+                            try:
+                                dl_info = client.download_file_to_path(
+                                    connection_info,
+                                    jpath,
+                                    local_path,
+                                    **dl_kwargs,
+                                )
+                            except ColabStreamingUnavailableError:
+                                res["download_skipped_reason"] = "streaming_endpoint_unavailable_for_large_artifact"
+                                res["remote_artifact_path"] = remote_p
+                                res["large_artifact_guidance"] = build_large_artifact_guidance(
+                                    remote_p,
+                                    size_bytes=declared_size if isinstance(declared_size, int) else None,
+                                    reason="streaming_endpoint_unavailable_for_large_artifact",
+                                )
+                                continue
+                            downloaded[local_key] = str(dl_info["path"])
+                            download_metadata[local_key] = dict(dl_info)
+                            persisted_dl_events.extend(_sample_progress_events(artifact_dl_events))
+                        else:
+                            raw_bytes = client.download_file_from_jupyter(connection_info, jpath)
+                            tmp_path = local_path.with_name(
+                                f".{local_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                            )
+                            tmp_path.write_bytes(raw_bytes)
+                            tmp_path.replace(local_path)
+                            downloaded[local_key] = str(local_path)
+                if persisted_dl_events:
+                    merged_events = [*list(events), *persisted_dl_events]
+                    if len(merged_events) > MAX_LIVE_TELEMETRY_EVENTS:
+                        del merged_events[:-MAX_LIVE_TELEMETRY_EVENTS]
+                    res["events"] = merged_events
+            if download_metadata:
+                res["download_metadata"] = download_metadata
+            if downloaded:
+                res["downloaded_artifacts"] = downloaded
+            res["resolved_runtime_spec"] = resolved_spec_id
+            res["gpu_auto_shutdown"] = True
+            return res
+        except Exception:
+            had_error = True
+            raise
+        finally:
+            if runtime_name:
+                self.release_runtime(
+                    client=client,
+                    token=token,
+                    runtime_name=runtime_name,
+                    suppress_errors=had_error,
+                )
+
+    def release_runtime(
+        self,
+        *,
+        client: ColabApiClient,
+        token: str,
+        runtime_name: str,
+        suppress_errors: bool,
+    ) -> None:
+        """Delete the ephemeral Colab runtime right after execution, refreshing expired tokens if needed."""
+        try:
+            client.delete_runtime(runtime_name)
+            return
+        except StudioError:
+            cfg_now = self._get_config()
+            fresh_token: str | None = None
+            with contextlib.suppress(StudioError):
+                fresh_token = self._token_store.ensure_fresh_access_token(
+                    client_id=cfg_now.client_id,
+                    within_seconds=4000,
+                )
+            if fresh_token and fresh_token != token:
+                try:
+                    self._client_factory_getter()(fresh_token).delete_runtime(runtime_name)
+                    return
+                except StudioError:
+                    if suppress_errors:
+                        return
+                    raise
+            if not suppress_errors:
+                raise
+
+    def cancel(self, handle: ComputeRunHandle) -> bool:
+        handle.cancel_event.set()
+        if handle.cancel_callback is not None:
+            handle.cancel_callback()
+        return True

@@ -292,10 +292,80 @@ export type PluginManagerResult = {
   recent_plugin_failure?: RecentPluginFailure | null;
 };
 
-export type StudioExecutionMode = "colab_api" | "notebook_fallback" | "local";
+export type StudioExecutionMode = "colab_api" | "notebook_fallback" | "local" | "local_mlx" | "ssh_remote";
 export type StudioLocalDevicePreference = "auto" | "cuda" | "mps" | "cpu";
 export type StudioBakeMode = "none" | "orthogonalize" | "bias_shift";
 export type StudioStreamSurgeryMode = "orthogonalize" | "bias_shift" | "layer_scale";
+export type StudioSshHostKeyPolicy = "strict" | "accept_new";
+
+export type StudioSshHostConfig = {
+  host_id: string;
+  hostname: string;
+  port: number;
+  username: string;
+  remote_work_dir: string;
+  remote_python: string;
+  host_key_policy: StudioSshHostKeyPolicy;
+  known_hosts_path: string;
+  connect_timeout_s: number;
+};
+
+export type StudioSshSummary = {
+  configured: boolean;
+  host_id: string;
+  target: string;
+  host_key_policy: StudioSshHostKeyPolicy;
+  has_key: boolean;
+};
+
+export type StudioSshProbeResult = {
+  backend: "ssh_remote" | string;
+  configured: boolean;
+  reachable: boolean;
+  host: StudioSshHostConfig;
+  target: string;
+  key_slot: string;
+  key_present: boolean;
+  key_backend: string;
+  remote_os: string;
+  python_version: string;
+  cuda_available: boolean;
+  gpu_name: string | null;
+  gpu_vram_gb: number;
+  disk_free_gb: number;
+  packages: Record<string, string | null>;
+  finetune_ready: boolean;
+  steering_ready: boolean;
+  probe_error: string | null;
+};
+
+export type SecretSlotStatus = {
+  slot: string;
+  present: boolean;
+  backend: string;
+};
+
+export type SecretsStatusResult = {
+  backend: string;
+  windows_max_blob_bytes: number;
+  slots: SecretSlotStatus[];
+};
+
+export type SecretsSetResult = {
+  slot: string;
+  present: boolean;
+  backend: string;
+  encoded_bytes: number;
+  windows_compatible: boolean;
+  warning: string | null;
+};
+
+export type SecretsDeleteResult = {
+  slot: string;
+  deleted: boolean;
+  present: boolean;
+  backend: string;
+};
 
 export type StudioActiveRuntime = {
   active: boolean;
@@ -333,6 +403,8 @@ export type StudioColabStatus = {
   specs_count: number;
   active_runtime?: StudioActiveRuntime;
   oauth_checklist?: StudioOauthCheckItem[];
+  ssh_host?: StudioSshHostConfig;
+  ssh?: StudioSshSummary;
 };
 
 export type StudioColabExecCellResult = {
@@ -383,6 +455,13 @@ export type StudioLocalProbeResult = {
   cuda_vram_gb: number;
   cuda_free_vram_gb: number;
   mps_available: boolean;
+  apple_silicon?: boolean;
+  mlx_available?: boolean;
+  mlx_metal_available?: boolean;
+  mlx_device?: string | null;
+  mlx_ready?: boolean;
+  mlx_missing_packages?: string[];
+  mlx_install_hint?: string;
   effective_memory_gb: number;
   packages: Record<string, string | null>;
   missing_packages: string[];
@@ -486,7 +565,97 @@ export type StudioStreamBakeResult = {
   output_dir: string;
 };
 
-export type StudioExportFormat = "hf_merged" | "gguf_q4_k_m" | "gguf_q8_0" | "gguf_f16";
+export type StudioExportFormat = "hf_merged" | "gguf_q4_k_m" | "gguf_q8_0" | "gguf_f16" | "mlx_4bit" | "mlx_8bit";
+
+export type StudioHfArtifactKind = "lora_adapter" | "steering_vector" | "gguf" | "hf_merged";
+
+export type StudioHfPulledItem = {
+  repo_id: string;
+  kind: "model" | "dataset";
+  revision: string;
+  local_dir: string;
+  total_bytes: number;
+  file_count: number;
+  pulled_at: string;
+};
+
+export type StudioHfPushRecord = {
+  repo_id: string;
+  repo_url: string;
+  commit_url: string;
+  commit_oid: string;
+  artifact_kind: StudioHfArtifactKind;
+  run_id: string;
+  vector_id: string;
+  private: boolean;
+  pushed_at: string;
+};
+
+export type StudioHfStatus = {
+  authenticated: boolean;
+  verified: boolean;
+  username: string;
+  fullname: string;
+  auth_type: string;
+  auth_error: string;
+  token_backend: string;
+  token_masked: string;
+  pulled_models: StudioHfPulledItem[];
+  pulled_datasets: StudioHfPulledItem[];
+  push_history: StudioHfPushRecord[];
+};
+
+export type StudioHfSearchItem = {
+  repo_id: string;
+  kind: "model" | "dataset";
+  sha: string;
+  downloads: number;
+  likes: number;
+  private: boolean;
+  gated: boolean;
+  pipeline_tag: string;
+  license: string;
+  tags: string[];
+  has_safetensors: boolean;
+  safetensors_files: string[];
+  unsafe_weight_files: string[];
+  total_safetensors_bytes: number;
+};
+
+export type StudioHfSearchResult = {
+  query: string;
+  kind: "model" | "dataset";
+  safetensors_only: boolean;
+  count: number;
+  results: StudioHfSearchItem[];
+};
+
+export type StudioHfPullResult = {
+  repo_id: string;
+  kind: "model" | "dataset";
+  revision: string;
+  local_dir: string;
+  manifest_path: string;
+  files: Array<{ path: string; size: number; sha256: string }>;
+  skipped_files: Array<{ path: string; reason: string }>;
+  total_bytes: number;
+  security_report: Record<string, unknown>;
+  pulled_at: string;
+};
+
+export type StudioHfPushResult = {
+  repo_id: string;
+  repo_url: string;
+  commit_url: string;
+  commit_oid: string;
+  branch: string;
+  private: boolean;
+  uploaded_files: string[];
+  lfs_files: string[];
+  total_bytes: number;
+  artifact_kind: StudioHfArtifactKind;
+  model_card_preview: string;
+};
 
 export type StudioOverview = {
   pillars: Record<string, string[]>;
@@ -1191,6 +1360,38 @@ type CommandPayloads = {
   };
   studio_runs_list: undefined;
   studio_run_cancel: { runId: string };
+  studio_hf_status: { verify?: boolean };
+  studio_hf_auth: { action: "set" | "clear" | "verify"; token?: string };
+  studio_hf_search: { query: string; kind?: "model" | "dataset"; limit?: number; safetensorsOnly?: boolean };
+  studio_hf_pull: { repoId: string; revision: string; kind?: "model" | "dataset"; files?: string };
+  studio_hf_push: {
+    repoId: string;
+    artifactKind: StudioHfArtifactKind;
+    runId?: string;
+    vectorId?: string;
+    sourcePath?: string;
+    private?: boolean;
+    license?: string;
+    commitMessage?: string;
+    branch?: string;
+    confirmation?: string;
+  };
+  studio_ssh_configure: {
+    hostId?: string;
+    hostname?: string;
+    port?: number;
+    username?: string;
+    remoteWorkDir?: string;
+    remotePython?: string;
+    hostKeyPolicy?: StudioSshHostKeyPolicy;
+    knownHostsPath?: string;
+    connectTimeoutS?: number;
+    setAsDefaultMode?: boolean;
+  };
+  studio_ssh_probe: { hostId?: string };
+  secrets_status: { slot?: string };
+  secrets_set: { slot: string; value: string };
+  secrets_delete: { slot: string };
   app_update_check: undefined;
   app_update_install: undefined;
   app_relaunch: undefined;
@@ -1415,6 +1616,32 @@ export const desktopIpc = {
     call<"studio_vector_edit", VectorEditResult>("studio_vector_edit", payload),
   studioRunsList: () => call<"studio_runs_list", { runs: StudioRun[] }>("studio_runs_list", undefined),
   studioRunCancel: (runId: string) => call<"studio_run_cancel", StudioRunCancelResult>("studio_run_cancel", { runId }),
+  studioHfStatus: (verify = false) =>
+    call<"studio_hf_status", StudioHfStatus>("studio_hf_status", { verify }),
+  studioHfAuth: (action: "set" | "clear" | "verify", token?: string) =>
+    call<"studio_hf_auth", StudioHfStatus>("studio_hf_auth", {
+      action,
+      ...(token !== undefined ? { token } : {}),
+    }),
+  studioHfSearch: (payload: CommandPayloads["studio_hf_search"]) =>
+    call<"studio_hf_search", StudioHfSearchResult>("studio_hf_search", payload),
+  studioHfPull: (payload: CommandPayloads["studio_hf_pull"]) =>
+    call<"studio_hf_pull", StudioHfPullResult>("studio_hf_pull", payload),
+  studioHfPush: (payload: CommandPayloads["studio_hf_push"]) =>
+    call<"studio_hf_push", StudioHfPushResult>("studio_hf_push", {
+      ...payload,
+      confirmation: payload.confirmation ?? "PUSH_HUGGINGFACE_HUB",
+    }),
+  studioSshConfigure: (payload: CommandPayloads["studio_ssh_configure"]) =>
+    call<"studio_ssh_configure", StudioColabStatus>("studio_ssh_configure", payload),
+  studioSshProbe: (hostId?: string) =>
+    call<"studio_ssh_probe", StudioSshProbeResult>("studio_ssh_probe", hostId ? { hostId } : {}),
+  secretsStatus: (slot?: string) =>
+    call<"secrets_status", SecretsStatusResult>("secrets_status", slot ? { slot } : {}),
+  secretsSet: (slot: string, value: string) =>
+    call<"secrets_set", SecretsSetResult>("secrets_set", { slot, value }),
+  secretsDelete: (slot: string) =>
+    call<"secrets_delete", SecretsDeleteResult>("secrets_delete", { slot }),
   appUpdateCheck: () => call<"app_update_check", AppUpdateInfo>("app_update_check", undefined),
   appUpdateInstall: () => call<"app_update_install", AppUpdateInstallResult>("app_update_install", undefined),
   appRelaunch: () => call<"app_relaunch", void>("app_relaunch", undefined),

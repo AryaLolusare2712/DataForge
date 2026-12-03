@@ -5,11 +5,18 @@ import queue
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
+
+from dataforge.security.sandbox import (
+    SandboxPolicy,
+    prepare_sandboxed_command,
+    sanitized_subprocess_env,
+)
 
 from .models import PLUGIN_API_VERSION, PLUGIN_PROTOCOL, PluginError
 from .protocol import (
@@ -810,26 +817,49 @@ class PluginHost:
         for key in optional_keys:
             if value := os.environ.get(key):
                 env[key] = value
-        return env
+        return sanitized_subprocess_env(env, allow_hf_cache=True)
 
     @staticmethod
-    def _spawn_process(command: list[str], *, cwd: Path) -> subprocess.Popen[bytes]:
+    def _spawn_process(
+        command: list[str],
+        *,
+        cwd: Path,
+        sandbox_policy: SandboxPolicy | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.Popen[bytes]:
+        env = PluginHost._plugin_subprocess_env()
+        if extra_env:
+            env.update(extra_env)
+        launch_argv = command
+        cleanup_fn = None
+        preexec_fn = None
+        if sandbox_policy is not None:
+            launch = prepare_sandboxed_command(command, sandbox_policy)
+            launch_argv = launch.argv
+            cleanup_fn = launch.cleanup
+            preexec_fn = launch.preexec_fn
         popen_kwargs: dict[str, object] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "cwd": cwd,
-            "env": PluginHost._plugin_subprocess_env(),
+            "env": env,
             "close_fds": True,
             "start_new_session": os.name == "posix",
         }
+        if preexec_fn is not None and os.name == "posix":
+            popen_kwargs["preexec_fn"] = preexec_fn
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            process = subprocess.Popen(command, **popen_kwargs)  # type: ignore[arg-type]
+            process = subprocess.Popen(launch_argv, **popen_kwargs)  # type: ignore[arg-type]
             process._dataforge_new_session = os.name == "posix"  # type: ignore[attr-defined]
+            if cleanup_fn is not None:
+                process._dataforge_sandbox_cleanup = cleanup_fn  # type: ignore[attr-defined]
             return process
         except OSError:
+            if cleanup_fn is not None:
+                cleanup_fn()
             raise PluginError("process_start_failed") from None
 
     @staticmethod
@@ -853,7 +883,22 @@ class PluginHost:
                 manifest.entrypoint, str(runtime), str(environment),
                 ",".join(manifest.capabilities),
             ]
-        return PluginHost._spawn_process(command, cwd=runtime)
+        storage_root = runtime.parents[1] if runtime.parent.name == "installed" and len(runtime.parents) >= 2 else environment.parent
+        plugin_tmp = storage_root / "tmp" / manifest.plugin_id
+        plugin_tmp.mkdir(parents=True, exist_ok=True)
+        sys_tmp = Path(tempfile.gettempdir())
+        policy = SandboxPolicy(
+            workspace_dir=storage_root,
+            writable_dirs=(plugin_tmp, sys_tmp),
+            readable_dirs=(runtime, environment, storage_root, sys_tmp),
+            allow_network=("network" in manifest.permissions),
+        )
+        return PluginHost._spawn_process(
+            command,
+            cwd=runtime,
+            sandbox_policy=policy,
+            extra_env={"TMPDIR": str(plugin_tmp), "TEMP": str(plugin_tmp), "TMP": str(plugin_tmp)},
+        )
 
     @staticmethod
     def _send(stream: BinaryIO | None, value: dict[str, object]) -> None:
@@ -867,7 +912,12 @@ class PluginHost:
 
     @staticmethod
     def _terminate(process: subprocess.Popen[bytes]) -> bool:
-        process_group = getattr(process, "_dataforge_new_session", False) is True
+        process_group = (
+            getattr(process, "_dataforge_new_session", False) is True
+            and os.name != "nt"
+            and hasattr(os, "killpg")
+            and hasattr(signal, "SIGKILL")
+        )
 
         def signal_group(sig: int) -> bool:
             if not process_group:
@@ -910,6 +960,10 @@ class PluginHost:
             process.wait(timeout=max(0.01, kill_deadline - time.monotonic()))
         except (subprocess.TimeoutExpired, AttributeError):
             return process.poll() is not None and not group_alive()
+        finally:
+            cleanup_fn = getattr(process, "_dataforge_sandbox_cleanup", None)
+            if callable(cleanup_fn):
+                cleanup_fn()
         return process.poll() is not None and not group_alive()
 
 

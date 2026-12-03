@@ -74,6 +74,22 @@ export function buildGpuTargetOptions(
       vramGb: localProbe?.effective_memory_gb,
     });
   }
+  if (
+    localProbe?.apple_silicon ||
+    localProbe?.mlx_available ||
+    localProbe?.mlx_ready ||
+    localProbe?.os === "Darwin" ||
+    localProbe?.execution_mode === "local_mlx"
+  ) {
+    const memHint = localProbe?.effective_memory_gb ? ` · ${localProbe.effective_memory_gb} GB unified` : "";
+    options.push({
+      key: "local_mlx:mlx",
+      label: `Local · Apple Silicon MLX${memHint}`,
+      mode: "local_mlx",
+      localDevice: "mps",
+      vramGb: localProbe?.effective_memory_gb,
+    });
+  }
 
   const specList =
     specs.length > 0
@@ -107,6 +123,10 @@ export function defaultGpuTargetKey(
   localDevice: StudioLocalDevicePreference,
   defaultSpec: string,
 ): string {
+  if (executionMode === "local_mlx") {
+    const exactMlx = options.find((opt) => opt.mode === "local_mlx");
+    if (exactMlx) return exactMlx.key;
+  }
   if (executionMode === "local" && localDevice !== "cpu") {
     const exactLocal = options.find((opt) => opt.mode === "local" && (opt.localDevice === localDevice || localDevice === "auto"));
     if (exactLocal) return exactLocal.key;
@@ -233,21 +253,17 @@ export function ResourceMonitorStrip({
   const ramPct =
     ramUsedGb !== undefined && ramTotalGb && ramTotalGb > 0
       ? Math.min(100, Math.round((ramUsedGb / ramTotalGb) * 100))
-      : ramTotalGb
-        ? 28
-        : 0;
+      : 0;
   const diskPct =
     diskFreeGb !== undefined && diskTotalGb && diskTotalGb > 0
       ? Math.min(100, Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 100))
-      : diskFreeGb !== undefined
-        ? 35
-        : 0;
+      : 0;
   const vramPct =
     vramUsedGb !== undefined && vramTotalGb && vramTotalGb > 0
       ? Math.min(100, Math.round((vramUsedGb / vramTotalGb) * 100))
-      : vramTotalGb
-        ? 8
-        : 0;
+      : 0;
+  const isRamIdle = ramUsedGb === undefined;
+  const isGpuIdle = vramUsedGb === undefined;
 
   return (
     <section
@@ -256,14 +272,14 @@ export function ResourceMonitorStrip({
       data-testid="colab-resource-strip"
     >
       <div className="resource-meters-group">
-        <div className="resource-meter-card">
+        <div className={`resource-meter-card${isRamIdle ? " is-idle" : ""}`} data-idle={String(isRamIdle)}>
           <div className="resource-meter-head">
             <span className="resource-meter-name">{t("studio.ramLabel")}</span>
             <span className="resource-meter-val">
               {ramUsedGb !== undefined && ramTotalGb
                 ? `${ramUsedGb.toFixed(1)} / ${ramTotalGb.toFixed(1)} GB`
                 : ramTotalGb
-                  ? `${ramTotalGb} GB`
+                  ? t("studio.resourceReadyCap", { gb: ramTotalGb })
                   : "—"}
             </span>
           </div>
@@ -272,7 +288,7 @@ export function ResourceMonitorStrip({
           </div>
         </div>
 
-        <div className="resource-meter-card">
+        <div className={`resource-meter-card${diskTotalGb === undefined ? " is-idle" : ""}`}>
           <div className="resource-meter-head">
             <span className="resource-meter-name">{t("studio.diskLabel")}</span>
             <span className="resource-meter-val">
@@ -317,7 +333,7 @@ export function ResourceMonitorStrip({
           </select>
         </label>
 
-        <div className={`gpu-control-box ${gpuPowerOn ? "is-on" : "is-off"}`} data-testid="gpu-control-box">
+        <div className={`gpu-control-box ${gpuPowerOn ? "is-on" : "is-off"}${isGpuIdle ? " is-idle" : ""}`} data-testid="gpu-control-box" data-idle={String(isGpuIdle)}>
           {gpuPowerOn ? (
             <div className="gpu-live-row">
               <div className="gpu-chart-wrap" data-testid="gpu-telemetry-chart">
@@ -327,7 +343,7 @@ export function ResourceMonitorStrip({
                     {vramUsedGb !== undefined && vramTotalGb
                       ? `${vramUsedGb.toFixed(2)} / ${vramTotalGb.toFixed(1)} GB`
                       : vramTotalGb
-                        ? `${vramTotalGb} GB ready`
+                        ? t("studio.gpuReadyCap", { gb: vramTotalGb })
                         : "ON"}
                   </span>
                 </div>
@@ -365,7 +381,7 @@ export function ResourceMonitorStrip({
                         stroke="currentColor"
                         strokeWidth="1.6"
                         strokeDasharray="3 2"
-                        points={`2,15 24,15 48,${(15 - vramPct * 0.1).toFixed(1)} 70,${(15 - vramPct * 0.1).toFixed(1)}`}
+                        points={isGpuIdle ? "2,16 70,16" : `2,15 24,15 48,${(15 - vramPct * 0.1).toFixed(1)} 70,${(15 - vramPct * 0.1).toFixed(1)}`}
                       />
                     )}
                   </svg>
@@ -719,6 +735,10 @@ const SCRATCHPAD_SNIPPETS: ReadonlyArray<{ label: string; code: string }> = [
   {
     label: "PyTorch / CUDA",
     code: "import torch\nmps = getattr(torch.backends, 'mps', None)\nprint('torch:', torch.__version__, 'cuda:', torch.cuda.is_available(), 'mps:', bool(mps and mps.is_available()))",
+  },
+  {
+    label: "Apple MLX",
+    code: "import mlx.core as mx, mlx_lm\nprint('mlx:', getattr(mx, '__version__', 'installed'), 'device:', mx.default_device(), 'mlx_lm:', getattr(mlx_lm, '__version__', 'installed'))",
   },
   {
     label: "Disk & RAM",

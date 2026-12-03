@@ -1,0 +1,738 @@
+//! OS Keychain secret storage, RAM-zeroized wrappers, and safe legacy `.secrets/` migration.
+
+use secrecy::{ExposeSecret, SecretString};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::Mutex;
+use zeroize::Zeroizing;
+
+pub const KEYCHAIN_SERVICE: &str = "com.dataforge.desktop";
+pub const SLOT_COLAB_TOKEN: &str = "colab_oauth_token";
+pub const SLOT_GOOGLE_OAUTH_CLIENT: &str = "google_oauth_client";
+pub const SLOT_HF_TOKEN: &str = "hf_token";
+pub const WINDOWS_CREDENTIAL_MAX_BYTES: usize = 2560;
+pub const STANDARD_SLOTS: &[&str] = &[
+    SLOT_COLAB_TOKEN,
+    SLOT_GOOGLE_OAUTH_CLIENT,
+    SLOT_HF_TOKEN,
+];
+const PAYLOAD_PREFIX: &str = "dfsec1:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretError {
+    InvalidIdentifier(String),
+    BackendFailure(String),
+    MigrationFailed(String),
+}
+
+impl std::fmt::Display for SecretError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidIdentifier(msg) => write!(f, "invalid secret identifier: {msg}"),
+            Self::BackendFailure(msg) => write!(f, "secret backend error: {msg}"),
+            Self::MigrationFailed(msg) => write!(f, "secret migration failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SecretError {}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretSlotStatus {
+    pub slot: String,
+    pub present: bool,
+    pub backend: String,
+}
+
+pub trait SecretBackend: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn get(&self, service: &str, account: &str) -> Result<Option<SecretString>, SecretError>;
+    fn set(&self, service: &str, account: &str, value: &SecretString) -> Result<(), SecretError>;
+    fn delete(&self, service: &str, account: &str) -> Result<bool, SecretError>;
+}
+
+pub fn validate_identifier(raw: &str, label: &str) -> Result<String, SecretError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err(SecretError::InvalidIdentifier(format!(
+            "{label} must be 1..=160 characters"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+    {
+        return Err(SecretError::InvalidIdentifier(format!(
+            "{label} contains unsupported characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn ssh_key_slot(host_id: &str) -> Result<String, SecretError> {
+    let cleaned: String = host_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+    if trimmed.is_empty() {
+        return Err(SecretError::InvalidIdentifier(
+            "host_id cannot be empty".to_owned(),
+        ));
+    }
+    let truncated: String = trimmed.chars().take(80).collect();
+    Ok(format!("ssh_key:{truncated}"))
+}
+
+pub fn validate_secret_slot(raw: &str) -> Result<String, SecretError> {
+    let trimmed = raw.trim();
+    if STANDARD_SLOTS.contains(&trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh_key:") {
+        if !rest.is_empty()
+            && rest.len() <= 80
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err(SecretError::InvalidIdentifier(
+        "unsupported secret slot; expected colab_oauth_token, google_oauth_client, hf_token, or ssh_key:<host_id>"
+            .to_owned(),
+    ))
+}
+
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64URL_ALPHABET[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64url_val(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+        b'a'..=b'z' => Some(u32::from(byte - b'a' + 26)),
+        b'0'..=b'9' => Some(u32::from(byte - b'0' + 52)),
+        b'-' | b'+' => Some(62),
+        b'_' | b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn b64url_decode(encoded: &str) -> Result<Vec<u8>, SecretError> {
+    let bytes: Vec<u8> = encoded
+        .trim()
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unpadded = bytes.strip_suffix(b"==").or_else(|| bytes.strip_suffix(b"=")).unwrap_or(&bytes);
+    if unpadded.len() % 4 == 1 {
+        return Err(SecretError::BackendFailure("invalid dfsec1 base64url length".to_owned()));
+    }
+    let mut out = Vec::with_capacity(unpadded.len() * 3 / 4);
+    for chunk in unpadded.chunks(4) {
+        let v0 = b64url_val(chunk[0]).ok_or_else(|| SecretError::BackendFailure("invalid dfsec1 base64url char".to_owned()))?;
+        let v1 = b64url_val(chunk[1]).ok_or_else(|| SecretError::BackendFailure("invalid dfsec1 base64url char".to_owned()))?;
+        out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        if chunk.len() > 2 {
+            let v2 = b64url_val(chunk[2]).ok_or_else(|| SecretError::BackendFailure("invalid dfsec1 base64url char".to_owned()))?;
+            out.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            if chunk.len() > 3 {
+                let v3 = b64url_val(chunk[3]).ok_or_else(|| SecretError::BackendFailure("invalid dfsec1 base64url char".to_owned()))?;
+                out.push((((v2 & 0x03) << 6) | v3) as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn encode_dfsec1(raw: &str) -> String {
+    format!("{PAYLOAD_PREFIX}{}", b64url_encode(raw.as_bytes()))
+}
+
+pub fn decode_dfsec1(stored: &str) -> Result<String, SecretError> {
+    let trimmed = stored.trim();
+    if let Some(encoded) = trimmed.strip_prefix(PAYLOAD_PREFIX) {
+        let bytes = Zeroizing::new(b64url_decode(encoded)?);
+        let text = String::from_utf8(bytes.to_vec())
+            .map_err(|_| SecretError::BackendFailure("decoded dfsec1 payload is not valid UTF-8".to_owned()))?;
+        return Ok(text);
+    }
+    Ok(stored.to_owned())
+}
+
+pub fn secure_wipe_file(path: &Path) -> Result<bool, SecretError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(SecretError::MigrationFailed(format!(
+                "unable to inspect legacy file: {err}"
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() {
+        fs::remove_file(path)
+            .map_err(|err| SecretError::MigrationFailed(format!("unlink symlink failed: {err}")))?;
+        return Ok(true);
+    }
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let len = meta.len();
+    if len > 0 {
+        let mut file = OpenOptions::new().write(true).open(path).map_err(|err| {
+            SecretError::MigrationFailed(format!("unable to open file for overwrite: {err}"))
+        })?;
+        let chunk = [0u8; 4096];
+        let mut remaining = len;
+        while remaining > 0 {
+            let n = usize::try_from(remaining.min(chunk.len() as u64)).unwrap_or(chunk.len());
+            file.write_all(&chunk[..n]).map_err(|err| {
+                SecretError::MigrationFailed(format!("zero overwrite write failed: {err}"))
+            })?;
+            remaining -= n as u64;
+        }
+        file.flush()
+            .and_then(|_| file.sync_all())
+            .map_err(|err| SecretError::MigrationFailed(format!("zero overwrite sync failed: {err}")))?;
+    }
+    fs::remove_file(path)
+        .map_err(|err| SecretError::MigrationFailed(format!("remove file failed: {err}")))?;
+    Ok(true)
+}
+
+#[derive(Default)]
+pub struct OsKeyringBackend;
+
+impl SecretBackend for OsKeyringBackend {
+    fn backend_name(&self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "macos_keychain"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "windows_credential_manager"
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "linux_secret_service"
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            "os_keyring"
+        }
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Option<SecretString>, SecretError> {
+        let svc = validate_identifier(service, "service")?;
+        let acc = validate_identifier(account, "account")?;
+        let entry = keyring::Entry::new(&svc, &acc)
+            .map_err(|err| SecretError::BackendFailure(err.to_string()))?;
+        match entry.get_password() {
+            Ok(secret) => {
+                let raw_secret = Zeroizing::new(secret);
+                let decoded = Zeroizing::new(decode_dfsec1(&raw_secret)?);
+                Ok(Some(SecretString::from(decoded.as_str())))
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(SecretError::BackendFailure(err.to_string())),
+        }
+    }
+
+    fn set(&self, service: &str, account: &str, value: &SecretString) -> Result<(), SecretError> {
+        let svc = validate_identifier(service, "service")?;
+        let acc = validate_identifier(account, "account")?;
+        let encoded = Zeroizing::new(encode_dfsec1(value.expose_secret()));
+        #[cfg(target_os = "windows")]
+        if encoded.len() > WINDOWS_CREDENTIAL_MAX_BYTES {
+            return Err(SecretError::BackendFailure(
+                "Secret payload exceeds Windows Credential Manager 2560-byte limit; use an Ed25519 SSH key instead of RSA 4096-bit"
+                    .to_owned(),
+            ));
+        }
+        let entry = keyring::Entry::new(&svc, &acc)
+            .map_err(|err| SecretError::BackendFailure(err.to_string()))?;
+        entry
+            .set_password(&encoded)
+            .map_err(|err| SecretError::BackendFailure(err.to_string()))
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<bool, SecretError> {
+        let svc = validate_identifier(service, "service")?;
+        let acc = validate_identifier(account, "account")?;
+        let entry = keyring::Entry::new(&svc, &acc)
+            .map_err(|err| SecretError::BackendFailure(err.to_string()))?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(err) => Err(SecretError::BackendFailure(err.to_string())),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct MemorySecretBackend {
+    entries: Mutex<HashMap<(String, String), String>>,
+}
+
+impl SecretBackend for MemorySecretBackend {
+    fn backend_name(&self) -> &'static str {
+        "memory"
+    }
+
+    fn get(&self, service: &str, account: &str) -> Result<Option<SecretString>, SecretError> {
+        let svc = validate_identifier(service, "service")?;
+        let acc = validate_identifier(account, "account")?;
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.get(&(svc, acc)).cloned().map(SecretString::from))
+    }
+
+    fn set(&self, service: &str, account: &str, value: &SecretString) -> Result<(), SecretError> {
+        let svc = validate_identifier(service, "service")?;
+        let acc = validate_identifier(account, "account")?;
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert((svc, acc), value.expose_secret().to_owned());
+        Ok(())
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<bool, SecretError> {
+        let svc = validate_identifier(service, "service")?;
+        let acc = validate_identifier(account, "account")?;
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.remove(&(svc, acc)).is_some())
+    }
+}
+
+pub struct WorkspaceSecretManager<B: SecretBackend = OsKeyringBackend> {
+    service: String,
+    workspace_id: String,
+    backend: B,
+}
+
+impl WorkspaceSecretManager<OsKeyringBackend> {
+    pub fn for_workspace(workspace: &Path) -> Self {
+        Self::with_backend(workspace, OsKeyringBackend)
+    }
+}
+
+impl<B: SecretBackend> WorkspaceSecretManager<B> {
+    pub fn with_backend(workspace: &Path, backend: B) -> Self {
+        use sha2::{Digest, Sha256};
+        let canonical = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let canonical_str = canonical.to_string_lossy();
+        let normalized_str = canonical_str.strip_prefix(r"\\?\").unwrap_or(&canonical_str);
+        let digest = Sha256::digest(normalized_str.as_bytes());
+        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        Self {
+            service: KEYCHAIN_SERVICE.to_owned(),
+            workspace_id: hex,
+            backend,
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.backend_name()
+    }
+
+    fn account_key(&self, slot: &str) -> Result<String, SecretError> {
+        let validated = validate_identifier(slot, "slot")?;
+        Ok(format!("{}:{validated}", self.workspace_id))
+    }
+
+    pub fn set_secret(&self, slot: &str, value: SecretString) -> Result<(), SecretError> {
+        let account = self.account_key(slot)?;
+        self.backend.set(&self.service, &account, &value)
+    }
+
+    pub fn get_secret(&self, slot: &str) -> Result<Option<SecretString>, SecretError> {
+        let account = self.account_key(slot)?;
+        self.backend.get(&self.service, &account)
+    }
+
+    pub fn delete_secret(&self, slot: &str) -> Result<bool, SecretError> {
+        let account = self.account_key(slot)?;
+        self.backend.delete(&self.service, &account)
+    }
+
+    pub fn status(&self, slot: &str) -> Result<SecretSlotStatus, SecretError> {
+        let present = self.get_secret(slot)?.is_some();
+        Ok(SecretSlotStatus {
+            slot: slot.to_owned(),
+            present,
+            backend: self.backend_name().to_owned(),
+        })
+    }
+
+    pub fn migrate_legacy_secret_file(
+        &self,
+        slot: &str,
+        legacy_path: &Path,
+    ) -> Result<bool, SecretError> {
+        let meta = match fs::symlink_metadata(legacy_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(SecretError::MigrationFailed(format!(
+                    "unable to inspect legacy file: {err}"
+                )))
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Ok(false);
+        }
+        let raw_bytes = Zeroizing::new(fs::read(legacy_path).map_err(|err| {
+            SecretError::MigrationFailed(format!("unable to read legacy secret file: {err}"))
+        })?);
+        let text = Zeroizing::new(String::from_utf8(raw_bytes.to_vec()).map_err(|_| {
+            SecretError::MigrationFailed("legacy secret file is not valid UTF-8".to_owned())
+        })?);
+        if text.trim().is_empty() {
+            return Ok(false);
+        }
+        let secret = SecretString::from(text.as_str());
+        self.set_secret(slot, secret)?;
+        let readback = self.get_secret(slot)?.ok_or_else(|| {
+            SecretError::MigrationFailed("secret verification readback returned None".to_owned())
+        })?;
+        if readback.expose_secret() != text.as_str() {
+            return Err(SecretError::MigrationFailed(
+                "secret verification readback mismatch".to_owned(),
+            ));
+        }
+        secure_wipe_file(legacy_path)?;
+        Ok(true)
+    }
+}
+
+fn read_configured_ssh_slot(workspace: &Path) -> Option<String> {
+    let cfg_path = workspace.join("studio").join("config.json");
+    let raw = fs::read_to_string(cfg_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let host_id = parsed
+        .get("ssh_host")
+        .and_then(|v| v.get("host_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default");
+    ssh_key_slot(host_id).ok()
+}
+
+pub fn handle_secret_rpc_with_manager<B: SecretBackend>(
+    mgr: &WorkspaceSecretManager<B>,
+    workspace: &Path,
+    method: &str,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, (String, String)> {
+    match method {
+        "secrets.status" => {
+            let requested = payload
+                .get("slot")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut slots_to_check: Vec<String> = Vec::new();
+            if let Some(raw_slot) = requested {
+                let valid = validate_secret_slot(raw_slot)
+                    .map_err(|err| ("DF618".to_owned(), err.to_string()))?;
+                slots_to_check.push(valid);
+            } else {
+                for &slot in STANDARD_SLOTS {
+                    slots_to_check.push(slot.to_owned());
+                }
+                let ssh_slot = read_configured_ssh_slot(workspace)
+                    .unwrap_or_else(|| "ssh_key:default".to_owned());
+                if !slots_to_check.contains(&ssh_slot) {
+                    slots_to_check.push(ssh_slot);
+                }
+            }
+            let mut statuses = Vec::with_capacity(slots_to_check.len());
+            for slot in slots_to_check {
+                let st = mgr
+                    .status(&slot)
+                    .map_err(|err| ("DF099".to_owned(), err.to_string()))?;
+                statuses.push(st);
+            }
+            Ok(serde_json::json!({
+                "backend": mgr.backend_name(),
+                "windows_max_blob_bytes": WINDOWS_CREDENTIAL_MAX_BYTES,
+                "slots": statuses,
+            }))
+        }
+        "secrets.set" => {
+            let raw_slot = payload
+                .get("slot")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ("DF618".to_owned(), "slot is required".to_owned()))?;
+            let slot = validate_secret_slot(raw_slot)
+                .map_err(|err| ("DF618".to_owned(), err.to_string()))?;
+            let raw_val = payload
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ("DF618".to_owned(), "value must be a non-empty string".to_owned()))?;
+            if raw_val.is_empty() || raw_val.len() > 16384 || raw_val.contains('\0') {
+                return Err((
+                    "DF618".to_owned(),
+                    "secret value must be 1..=16384 chars without NUL".to_owned(),
+                ));
+            }
+            let secret = SecretString::from(raw_val);
+            let encoded_bytes = encode_dfsec1(secret.expose_secret()).len();
+            let windows_compatible = encoded_bytes <= WINDOWS_CREDENTIAL_MAX_BYTES;
+            let warning: Option<String> = if !windows_compatible {
+                let hint = if slot.starts_with("ssh_key:") {
+                    " Use an Ed25519 SSH key instead of RSA 4096-bit for Windows Credential Manager compatibility."
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "Secret payload ({encoded_bytes} encoded bytes) exceeds Windows Credential Manager {WINDOWS_CREDENTIAL_MAX_BYTES}-byte limit.{hint}"
+                ))
+            } else {
+                None
+            };
+            mgr.set_secret(&slot, secret)
+                .map_err(|err| ("DF099".to_owned(), err.to_string()))?;
+            Ok(serde_json::json!({
+                "slot": slot,
+                "present": true,
+                "backend": mgr.backend_name(),
+                "encoded_bytes": encoded_bytes,
+                "windows_compatible": windows_compatible,
+                "warning": warning,
+            }))
+        }
+        "secrets.delete" => {
+            let raw_slot = payload
+                .get("slot")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ("DF618".to_owned(), "slot is required".to_owned()))?;
+            let slot = validate_secret_slot(raw_slot)
+                .map_err(|err| ("DF618".to_owned(), err.to_string()))?;
+            let deleted = mgr
+                .delete_secret(&slot)
+                .map_err(|err| ("DF099".to_owned(), err.to_string()))?;
+            Ok(serde_json::json!({
+                "slot": slot,
+                "deleted": deleted,
+                "present": false,
+                "backend": mgr.backend_name(),
+            }))
+        }
+        _ => Err((
+            "DF619".to_owned(),
+            format!("Unsupported secrets RPC method: {method}"),
+        )),
+    }
+}
+
+pub fn handle_secret_rpc(
+    workspace: &Path,
+    method: &str,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, (String, String)> {
+    let mgr = WorkspaceSecretManager::for_workspace(workspace);
+    handle_secret_rpc_with_manager(&mgr, workspace, method, payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dataforge-secrets-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn secret_string_redacts_debug_and_roundtrips_via_manager() {
+        let dir = unique_temp_dir("roundtrip");
+        let mgr = WorkspaceSecretManager::with_backend(&dir, MemorySecretBackend::default());
+        let raw = SecretString::from("hf_super_secret_token_987654321");
+        let debug_repr = format!("{raw:?}");
+        assert!(!debug_repr.contains("hf_super_secret"));
+        assert!(debug_repr.contains("REDACTED"));
+
+        mgr.set_secret(SLOT_HF_TOKEN, raw).unwrap();
+        let st = mgr.status(SLOT_HF_TOKEN).unwrap();
+        assert!(st.present);
+        assert_eq!(st.backend, "memory");
+
+        let loaded = mgr.get_secret(SLOT_HF_TOKEN).unwrap().unwrap();
+        assert_eq!(loaded.expose_secret(), "hf_super_secret_token_987654321");
+        assert!(mgr.delete_secret(SLOT_HF_TOKEN).unwrap());
+        assert!(mgr.get_secret(SLOT_HF_TOKEN).unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_identifiers_and_sanitizes_ssh_slots() {
+        assert!(validate_identifier("", "slot").is_err());
+        assert!(validate_identifier("bad\nslot", "slot").is_err());
+        assert!(validate_identifier("bad\"quote", "slot").is_err());
+        assert_eq!(ssh_key_slot("my gpu host#1").unwrap(), "ssh_key:my_gpu_host_1");
+        assert!(ssh_key_slot("...").is_err());
+    }
+
+    #[test]
+    fn migrates_legacy_secret_file_and_wipes_plaintext_on_success() {
+        let dir = unique_temp_dir("migrate");
+        let secrets_dir = dir.join(".secrets");
+        fs::create_dir_all(&secrets_dir).unwrap();
+        let legacy = secrets_dir.join("colab_token.json");
+        fs::write(&legacy, "{\"access_token\":\"ya29.legacy-secret\"}\n").unwrap();
+
+        let mgr = WorkspaceSecretManager::with_backend(&dir, MemorySecretBackend::default());
+        let migrated = mgr
+            .migrate_legacy_secret_file(SLOT_COLAB_TOKEN, &legacy)
+            .unwrap();
+        assert!(migrated);
+        assert!(!legacy.exists());
+
+        let stored = mgr.get_secret(SLOT_COLAB_TOKEN).unwrap().unwrap();
+        assert!(stored.expose_secret().contains("ya29.legacy-secret"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dfsec1_roundtrips_multiline_ed25519_key_and_validates_slots() {
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----\n";
+        let encoded = encode_dfsec1(key);
+        assert!(encoded.starts_with("dfsec1:"));
+        assert_eq!(decode_dfsec1(&encoded).unwrap(), key);
+        assert_eq!(decode_dfsec1("plain-legacy").unwrap(), "plain-legacy");
+
+        assert_eq!(validate_secret_slot(SLOT_HF_TOKEN).unwrap(), SLOT_HF_TOKEN);
+        assert_eq!(validate_secret_slot("ssh_key:runpod_a100").unwrap(), "ssh_key:runpod_a100");
+        assert!(validate_secret_slot("arbitrary_slot").is_err());
+        assert!(validate_secret_slot("ssh_key:bad/slot").is_err());
+    }
+
+    #[test]
+    fn handle_secret_rpc_manages_slots_never_echoes_value_and_warns_above_windows_limit() {
+        let dir = unique_temp_dir("rpc");
+        let mgr = WorkspaceSecretManager::with_backend(&dir, MemorySecretBackend::default());
+
+        let initial = handle_secret_rpc_with_manager(
+            &mgr,
+            &dir,
+            "secrets.status",
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        assert_eq!(initial["backend"], "memory");
+        assert_eq!(initial["windows_max_blob_bytes"], 2560);
+        let slots = initial["slots"].as_array().unwrap();
+        assert!(slots.iter().any(|s| s["slot"] == "ssh_key:default" && s["present"] == false));
+
+        let ed25519 = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAC3NzaC1lZDI1NTE5AAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+        let set_res = handle_secret_rpc_with_manager(
+            &mgr,
+            &dir,
+            "secrets.set",
+            &serde_json::json!({ "slot": "ssh_key:default", "value": ed25519 }),
+        )
+        .unwrap();
+        assert_eq!(set_res["present"], true);
+        assert_eq!(set_res["windows_compatible"], true);
+        assert!(set_res["warning"].is_null());
+        assert!(!serde_json::to_string(&set_res).unwrap().contains("OPENSSH PRIVATE KEY"));
+
+        let oversized_rsa = "R".repeat(2400);
+        let warn_res = handle_secret_rpc_with_manager(
+            &mgr,
+            &dir,
+            "secrets.set",
+            &serde_json::json!({ "slot": "ssh_key:rsa_host", "value": oversized_rsa }),
+        )
+        .unwrap();
+        assert_eq!(warn_res["windows_compatible"], false);
+        assert!(warn_res["warning"].as_str().unwrap().contains("Ed25519"));
+
+        let del_res = handle_secret_rpc_with_manager(
+            &mgr,
+            &dir,
+            "secrets.delete",
+            &serde_json::json!({ "slot": "ssh_key:default" }),
+        )
+        .unwrap();
+        assert_eq!(del_res["deleted"], true);
+        assert_eq!(del_res["present"], false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_windows_credential_manager_roundtrip() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let account = format!("ci_win_rust_{}_{nanos}", std::process::id());
+        let backend = OsKeyringBackend::default();
+        assert_eq!(backend.backend_name(), "windows_credential_manager");
+        backend
+            .set(
+                KEYCHAIN_SERVICE,
+                &account,
+                &SecretString::from("df_win_rust_secret_ok"),
+            )
+            .unwrap();
+        let read_back = backend.get(KEYCHAIN_SERVICE, &account);
+        let deleted = backend.delete(KEYCHAIN_SERVICE, &account);
+        let after_delete = backend.get(KEYCHAIN_SERVICE, &account);
+
+        assert_eq!(
+            read_back.unwrap().unwrap().expose_secret(),
+            "df_win_rust_secret_ok"
+        );
+        assert!(deleted.unwrap());
+        assert!(after_delete.unwrap().is_none());
+    }
+}

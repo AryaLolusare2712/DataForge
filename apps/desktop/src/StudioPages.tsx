@@ -16,11 +16,14 @@ import {
   type StudioOverview,
   type StudioPair,
   type StudioRun,
+  type StudioSshHostKeyPolicy,
+  type StudioSshProbeResult,
   type StudioStreamBakeResult,
   type StudioStreamSurgeryMode,
   type StudioVector,
   type WorkspaceResult,
 } from "./desktopIpc";
+import { InfoPopover } from "./ContextHelp";
 import { useI18n, type TranslationKey } from "./i18n";
 import {
   loadEvalDraft,
@@ -38,6 +41,10 @@ import {
   subscribeRefreshScopes,
 } from "./workbenchBus";
 import { VectorInspectorSection, WeightInspectorSection } from "./WeightVectorInspector";
+import {
+  HuggingFaceHubPushPanel,
+  HuggingFaceHubSearchPullPanel,
+} from "./HuggingFaceHubPanel";
 import {
   buildGpuTargetOptions,
   ColabScratchpadPanel,
@@ -58,6 +65,10 @@ export interface StudioPageProps {
   onConsumeDroppedWeights?: () => void;
   onChooseWorkspace?: () => void;
   onInitializeWorkspace?: () => void;
+}
+
+function isLocalExecutionMode(mode: StudioExecutionMode): boolean {
+  return mode === "local" || mode === "local_mlx";
 }
 
 function DiffText({ segments }: { segments: DiffSegment[] }) {
@@ -352,7 +363,7 @@ export function ModelStudioPage({
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [showColabConfig, setShowColabConfig] = useState(true);
+  const [showColabConfig, setShowColabConfig] = useState(false);
   const [activeCell, setActiveCell] = useState<StudioCellTab>(() => initialDraftRef.current.activeCell ?? "all");
   const [gpuPowerOn, setGpuPowerOn] = useState<boolean>(() => initialDraftRef.current.gpuPowerOn ?? true);
   const [preferredGpuTarget, setPreferredGpuTarget] = useState<string>(
@@ -384,6 +395,20 @@ export function ModelStudioPage({
   );
   const [localProbe, setLocalProbe] = useState<StudioLocalProbeResult | null>(null);
   const [probingLocal, setProbingLocal] = useState(false);
+
+  // SSH Remote GPU & OS Keychain state (never persisted in draft storage)
+  const [sshHostId, setSshHostId] = useState("default");
+  const [sshHostname, setSshHostname] = useState("");
+  const [sshPort, setSshPort] = useState("22");
+  const [sshUsername, setSshUsername] = useState("root");
+  const [sshWorkDir, setSshWorkDir] = useState("~/dataforge_studio");
+  const [sshPython, setSshPython] = useState("python3");
+  const [sshHostKeyPolicy, setSshHostKeyPolicy] = useState<StudioSshHostKeyPolicy>("strict");
+  const [sshKnownHosts, setSshKnownHosts] = useState("");
+  const [sshPrivateKey, setSshPrivateKey] = useState("");
+  const [sshKeyWarning, setSshKeyWarning] = useState<string | null>(null);
+  const [sshProbe, setSshProbe] = useState<StudioSshProbeResult | null>(null);
+  const [probingSsh, setProbingSsh] = useState(false);
 
   // Unsloth fine-tune form
   const [baseModel, setBaseModel] = useState<string>(() => initialDraftRef.current.baseModel ?? MODEL_PRESETS[0].id);
@@ -484,9 +509,20 @@ export function ModelStudioPage({
     if (typeof ov.colab.idle_timeout_minutes === "number") {
       setIdleTimeoutMinutes(ov.colab.idle_timeout_minutes);
     }
+    if (ov.colab.ssh_host) {
+      setSshHostId(ov.colab.ssh_host.host_id || "default");
+      setSshHostname((prev) => prev || ov.colab.ssh_host?.hostname || "");
+      setSshPort((prev) => (prev !== "22" ? prev : String(ov.colab.ssh_host?.port ?? 22)));
+      setSshUsername((prev) => (prev !== "root" ? prev : ov.colab.ssh_host?.username || "root"));
+      setSshWorkDir((prev) =>
+        prev !== "~/dataforge_studio" ? prev : ov.colab.ssh_host?.remote_work_dir || "~/dataforge_studio",
+      );
+      setSshPython((prev) => (prev !== "python3" ? prev : ov.colab.ssh_host?.remote_python || "python3"));
+      setSshHostKeyPolicy(ov.colab.ssh_host.host_key_policy || "strict");
+      setSshKnownHosts((prev) => prev || ov.colab.ssh_host?.known_hosts_path || "");
+    }
     if (!colabInitRef.current) {
       colabInitRef.current = true;
-      setShowColabConfig(!ov.colab.connected);
       if (ov.colab.default_spec) {
         setDefaultSpec(ov.colab.default_spec);
       }
@@ -707,9 +743,20 @@ export function ModelStudioPage({
   ];
   const studioRuntimeBadge = !gpuPowerOn
     ? "GPU OFF"
-    : executionMode === "local"
-      ? (localProbe?.accelerator?.toUpperCase() || "LOCAL")
-      : (overview?.colab.connected ? "COLAB GPU" : "COLAB");
+    : executionMode === "local_mlx"
+      ? "APPLE MLX"
+      : executionMode === "ssh_remote"
+        ? `SSH${overview?.colab.ssh?.configured ? ` (${overview.colab.ssh.target})` : ""}`
+        : executionMode === "local"
+          ? (localProbe?.accelerator?.toUpperCase() || "LOCAL")
+          : (overview?.colab.connected ? "COLAB GPU" : "COLAB");
+
+  const isSshReady =
+    executionMode === "ssh_remote" &&
+    Boolean(overview?.colab.ssh?.configured) &&
+    Boolean(overview?.colab.ssh?.has_key);
+  const isInfraReady =
+    isLocalExecutionMode(executionMode) || isSshReady || Boolean(overview?.colab.connected);
 
   const studioCellIds = hasRuns ? ["runtime", "finetune", "steering", "runs"] : ["runtime", "finetune", "steering"];
   const allStudioCollapsed = studioCellIds.every((id) => collapsedCells.includes(id));
@@ -738,6 +785,16 @@ export function ModelStudioPage({
       .finally(() => setProbingLocal(false));
   }
 
+  function probeSshHardware() {
+    setProbingSsh(true);
+    setErrorMsg(null);
+    void desktopIpc
+      .studioSshProbe(sshHostId.trim() || undefined)
+      .then((res) => setSshProbe(res))
+      .catch((err) => setErrorMsg(formatStudioError(err, t)))
+      .finally(() => setProbingSsh(false));
+  }
+
   async function handleToggleGpuPower(nextOn: boolean, overrideTargetKey?: string) {
     const options = buildGpuTargetOptions(localProbe, specs);
     const desiredKey = overrideTargetKey || preferredGpuTarget;
@@ -759,8 +816,8 @@ export function ModelStudioPage({
         if (overview?.colab.active_runtime?.active) {
           await desktopIpc.studioColabDisconnect(true).catch(() => undefined);
         }
-        const offMode: StudioExecutionMode = executionMode === "local" ? "local" : "notebook_fallback";
-        const offDev: StudioLocalDevicePreference = executionMode === "local" ? "cpu" : localDevice;
+        const offMode: StudioExecutionMode = isLocalExecutionMode(executionMode) ? "local" : "notebook_fallback";
+        const offDev: StudioLocalDevicePreference = isLocalExecutionMode(executionMode) ? "cpu" : localDevice;
         await desktopIpc
           .studioColabConfigure(clientId.trim(), defaultSpec, offMode, allowGpuFallback, localPython.trim(), offDev, idleTimeoutMinutes)
           .catch(() => undefined);
@@ -769,7 +826,17 @@ export function ModelStudioPage({
         pushToast({ kind: "info", title: msg });
         appendOutput({ level: "info", source: "studio", message: msg });
       } else {
-        if (target?.mode === "local") {
+        if (target?.mode === "local_mlx") {
+          setExecutionMode("local_mlx");
+          setLocalDevice("mps");
+          await desktopIpc
+            .studioColabConfigure(clientId.trim(), defaultSpec, "local_mlx", allowGpuFallback, localPython.trim(), "mps")
+            .catch(() => undefined);
+          void desktopIpc
+            .studioLocalProbe(localPython.trim() || undefined)
+            .then((res) => setLocalProbe(res))
+            .catch(() => undefined);
+        } else if (target?.mode === "local") {
           const nextDev = target.localDevice ?? "mps";
           setExecutionMode("local");
           setLocalDevice(nextDev);
@@ -1013,13 +1080,14 @@ export function ModelStudioPage({
       {(activeCell === "all" || activeCell === "runtime") && (
       <ColabCell
         index={1}
-        status={executionMode === "local" || overview?.colab.connected ? "done" : "active"}
+        status={isInfraReady ? "done" : "active"}
         ariaLabelledBy="colab-bridge-title"
         onRun={() => {
-          if (executionMode === "local") probeLocalHardware();
+          if (isLocalExecutionMode(executionMode)) probeLocalHardware();
+          else if (executionMode === "ssh_remote") probeSshHardware();
           else void refreshAll();
         }}
-        runDisabled={busy || probingLocal}
+        runDisabled={busy || probingLocal || probingSsh}
         runLabel={`${t("studio.cellRun")}: ${t("studio.colabTitle")}`}
         collapsed={collapsedCells.includes("runtime")}
         onToggleCollapse={() => toggleStudioCell("runtime")}
@@ -1027,23 +1095,43 @@ export function ModelStudioPage({
         expandLabel={t("studio.cellExpand")}
         collapsedTitle={t("studio.colabTitle")}
       >
-        <div className="d5-toolbar">
-          <div>
+        <div className="d5-toolbar" data-testid="colab-compact-bar">
+          <div className="d5-inline-head">
             <h2 id="colab-bridge-title">{t("studio.colabTitle")}</h2>
-            <p className="d5-subcopy">{t("studio.colabSubtitle")}</p>
-            <p className="d5-subcopy">{t("studio.gpuAutoShutdownNote")}</p>
+            <InfoPopover
+              label={t("studio.infoPopoverLabel")}
+              text={`${t("studio.colabSubtitle")} ${t("studio.gpuAutoShutdownNote")}`}
+            />
           </div>
           <div className="d5-actions">
+            <span className="d5-badge">
+              {executionMode === "local_mlx"
+                ? "MLX"
+                : executionMode === "ssh_remote"
+                  ? (overview?.colab.ssh?.target || "SSH")
+                  : executionMode === "local"
+                    ? `${localDevice.toUpperCase()}`
+                    : `${defaultSpec} · ${
+                        overview?.colab.active_runtime?.active
+                          ? t("studio.runtimeWarm", {
+                              spec: overview.colab.active_runtime.spec_id || defaultSpec,
+                              idle: overview.colab.active_runtime.idle_seconds,
+                            })
+                          : t("studio.runtimeIdle")
+                      }`}
+            </span>
             <span
-              className={`d5-capability-state ${
-                executionMode === "local" || overview?.colab.connected ? "ready" : "pending"
-              }`}
+              className={`d5-capability-state ${isInfraReady ? "ready" : "pending"}`}
             >
-              {executionMode === "local"
-                ? t("studio.localModeBadge")
-                : overview?.colab.connected
-                  ? t("studio.colabConnected")
-                  : t("studio.colabFallbackBadge")}
+              {executionMode === "local_mlx"
+                ? t("studio.localMlxModeBadge")
+                : executionMode === "ssh_remote"
+                  ? t("studio.sshModeBadge")
+                  : executionMode === "local"
+                    ? t("studio.localModeBadge")
+                    : overview?.colab.connected
+                      ? t("studio.colabConnected")
+                      : t("studio.colabFallbackBadge")}
             </span>
             <button
               type="button"
@@ -1055,29 +1143,29 @@ export function ModelStudioPage({
             </button>
           </div>
         </div>
-        <div className="studio-form-grid">
-          <label className="studio-field">
-            <span>{t("studio.gpuSpec")}</span>
-            <select
-              value={defaultSpec}
-              onChange={(e) => setDefaultSpec(e.currentTarget.value)}
-              disabled={busy}
-            >
-              {(specs.length > 0 ? specs : [{ spec_id: "gpu_t4", accelerator_type: "NVIDIA_TESLA_T4", vram_gb: 16, eligible: true }]).map((item) => {
-                const id = item.spec_id ?? item.acceleratorType ?? "gpu_t4";
-                const shapeTag = item.shape === "SHAPE_HIGHMEM" ? " · High-RAM" : "";
-                return (
-                  <option key={id} value={id} disabled={item.eligible === false}>
-                    {item.accelerator_type ?? item.acceleratorType ?? id}
-                    {shapeTag}
-                    {item.vram_gb ? ` (${item.vram_gb} GB)` : ""}
-                  </option>
-                );
-              })}
-            </select>
-          </label>
-          {showColabConfig && (
-            <>
+        {showColabConfig && (
+          <>
+            <div className="studio-form-grid">
+              <label className="studio-field">
+                <span>{t("studio.gpuSpec")}</span>
+                <select
+                  value={defaultSpec}
+                  onChange={(e) => setDefaultSpec(e.currentTarget.value)}
+                  disabled={busy}
+                >
+                  {(specs.length > 0 ? specs : [{ spec_id: "gpu_t4", accelerator_type: "NVIDIA_TESLA_T4", vram_gb: 16, eligible: true }]).map((item) => {
+                    const id = item.spec_id ?? item.acceleratorType ?? "gpu_t4";
+                    const shapeTag = item.shape === "SHAPE_HIGHMEM" ? " · High-RAM" : "";
+                    return (
+                      <option key={id} value={id} disabled={item.eligible === false}>
+                        {item.accelerator_type ?? item.acceleratorType ?? id}
+                        {shapeTag}
+                        {item.vram_gb ? ` (${item.vram_gb} GB)` : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
               <label className="studio-field">
                 <span>{t("studio.clientId")}</span>
                 <input
@@ -1098,6 +1186,8 @@ export function ModelStudioPage({
                   <option value="notebook_fallback">{t("studio.modeNotebook")}</option>
                   <option value="colab_api">{t("studio.modeColabApi")}</option>
                   <option value="local">{t("studio.modeLocal")}</option>
+                  <option value="local_mlx">{t("studio.modeLocalMlx")}</option>
+                  <option value="ssh_remote">{t("studio.modeSshRemote")}</option>
                 </select>
               </label>
               <label className="studio-field">
@@ -1115,7 +1205,7 @@ export function ModelStudioPage({
                   <option value="120">120 min</option>
                 </select>
               </label>
-              {executionMode === "local" ? (
+              {isLocalExecutionMode(executionMode) ? (
                 <>
                   <label className="studio-field">
                     <span>{t("studio.localPythonPath")}</span>
@@ -1127,19 +1217,21 @@ export function ModelStudioPage({
                       disabled={busy || probingLocal}
                     />
                   </label>
-                  <label className="studio-field">
-                    <span>{t("studio.localDevice")}</span>
-                    <select
-                      value={localDevice}
-                      onChange={(e) => setLocalDevice(e.currentTarget.value as StudioLocalDevicePreference)}
-                      disabled={busy || probingLocal}
-                    >
-                      <option value="auto">{t("studio.localDeviceAuto")}</option>
-                      <option value="cuda">CUDA (NVIDIA GPU)</option>
-                      <option value="mps">Apple MPS (Metal)</option>
-                      <option value="cpu">CPU</option>
-                    </select>
-                  </label>
+                  {executionMode === "local" && (
+                    <label className="studio-field">
+                      <span>{t("studio.localDevice")}</span>
+                      <select
+                        value={localDevice}
+                        onChange={(e) => setLocalDevice(e.currentTarget.value as StudioLocalDevicePreference)}
+                        disabled={busy || probingLocal}
+                      >
+                        <option value="auto">{t("studio.localDeviceAuto")}</option>
+                        <option value="cuda">CUDA (NVIDIA GPU)</option>
+                        <option value="mps">Apple MPS (Metal)</option>
+                        <option value="cpu">CPU</option>
+                      </select>
+                    </label>
+                  )}
                 </>
               ) : (
                 <label className="studio-checkbox studio-span-full">
@@ -1155,162 +1247,367 @@ export function ModelStudioPage({
                   </span>
                 </label>
               )}
-            </>
-          )}
-        </div>
-        {showColabConfig && executionMode === "local" && localProbe && (
-          <div className="studio-stack" data-testid="local-probe-panel" aria-live="polite">
-            <div className="d5-toolbar">
-              <strong>{t("studio.localProbeTitle")}</strong>
-              <span className="d5-badge">
-                {`${localProbe.accelerator.toUpperCase()}${
-                  localProbe.cuda_device_name ? ` (${localProbe.cuda_device_name})` : ""
-                } · ${localProbe.system_ram_gb} GB RAM${
-                  localProbe.cuda_vram_gb > 0 ? ` · ${localProbe.cuda_vram_gb} GB VRAM` : ""
-                } · ${localProbe.disk_free_gb} GB`}
-              </span>
             </div>
+            {isLocalExecutionMode(executionMode) && localProbe && (() => {
+              const effectiveInstallHint =
+                executionMode === "local_mlx" && localProbe.mlx_install_hint
+                  ? localProbe.mlx_install_hint
+                  : localProbe.install_hint;
+              const showMlxBadge =
+                executionMode === "local_mlx" ||
+                Boolean(localProbe.apple_silicon) ||
+                localProbe.os === "Darwin";
+              return (
+              <div className="studio-stack" data-testid="local-probe-panel" aria-live="polite">
+                <div className="d5-toolbar">
+                  <strong>{t("studio.localProbeTitle")}</strong>
+                  <span className="d5-badge">
+                    {`${executionMode === "local_mlx" ? "APPLE MLX" : localProbe.accelerator.toUpperCase()}${
+                      localProbe.cuda_device_name ? ` (${localProbe.cuda_device_name})` : ""
+                    } · ${localProbe.system_ram_gb} GB RAM${
+                      localProbe.cuda_vram_gb > 0 ? ` · ${localProbe.cuda_vram_gb} GB VRAM` : ""
+                    } · ${localProbe.disk_free_gb} GB`}
+                  </span>
+                </div>
+                <div className="d5-actions">
+                  <span className={`d5-capability-state ${localProbe.finetune_ready ? "ready" : "pending"}`}>
+                    {localProbe.finetune_ready ? t("studio.localReadyFinetune") : t("studio.localMissingDeps")}
+                  </span>
+                  {showMlxBadge && (
+                    <span className={`d5-capability-state ${localProbe.mlx_ready ? "ready" : "pending"}`}>
+                      {localProbe.mlx_ready ? t("studio.localReadyMlx") : t("studio.localMissingMlx")}
+                    </span>
+                  )}
+                  <span className={`d5-capability-state ${localProbe.steering_ready ? "ready" : "pending"}`}>
+                    {t("studio.localReadySteering")}
+                  </span>
+                  <span className={`d5-capability-state ${localProbe.streaming_surgery_ready ? "ready" : "pending"}`}>
+                    {t("studio.localReadySurgery")}
+                  </span>
+                </div>
+                {localProbe.probe_error && <div className="action-error">{localProbe.probe_error}</div>}
+                {effectiveInstallHint && (
+                  <p className="d5-subcopy">
+                    {t("studio.localInstallHint")} <code>{effectiveInstallHint}</code>
+                  </p>
+                )}
+                {localProbe.tier_recommendations.length > 0 && (
+                  <ul className="studio-pair-list">
+                    {localProbe.tier_recommendations.map((rec) => (
+                      <li key={rec.tier} className="studio-pair-item">
+                        <strong>{rec.tier}</strong> [{rec.status}]: {rec.note}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              );
+            })()}
             <div className="d5-actions">
-              <span className={`d5-capability-state ${localProbe.finetune_ready ? "ready" : "pending"}`}>
-                {localProbe.finetune_ready ? t("studio.localReadyFinetune") : t("studio.localMissingDeps")}
-              </span>
-              <span className={`d5-capability-state ${localProbe.steering_ready ? "ready" : "pending"}`}>
-                {t("studio.localReadySteering")}
-              </span>
-              <span className={`d5-capability-state ${localProbe.streaming_surgery_ready ? "ready" : "pending"}`}>
-                {t("studio.localReadySurgery")}
-              </span>
-            </div>
-            {localProbe.probe_error && <div className="action-error">{localProbe.probe_error}</div>}
-            {localProbe.install_hint && (
-              <p className="d5-subcopy">
-                {t("studio.localInstallHint")} <code>{localProbe.install_hint}</code>
-              </p>
-            )}
-            {localProbe.tier_recommendations.length > 0 && (
-              <ul className="studio-pair-list">
-                {localProbe.tier_recommendations.map((rec) => (
-                  <li key={rec.tier} className="studio-pair-item">
-                    <strong>{rec.tier}</strong> [{rec.status}]: {rec.note}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-        {showColabConfig && (
-          <div className="d5-actions">
-            <button
-              type="button"
-              className="primary-action"
-              disabled={busy}
-              onClick={() => void runBusy(async () => {
-                const localCustomized =
-                  executionMode === "local" ||
-                  localPython.trim() !== (overview?.colab.local_python ?? "") ||
-                  localDevice !== (overview?.colab.local_device ?? "auto");
-                const idleCustomized =
-                  idleTimeoutMinutes !== (overview?.colab.idle_timeout_minutes ?? 30);
-                await desktopIpc.studioColabConfigure(
-                  clientId.trim(),
-                  defaultSpec,
-                  executionMode,
-                  allowGpuFallback,
-                  localCustomized ? localPython.trim() : undefined,
-                  localCustomized ? localDevice : undefined,
-                  idleCustomized ? idleTimeoutMinutes : undefined,
-                );
-                setNotice(t("studio.colabSaved"));
-              })}
-            >
-              {t("studio.saveColabConfig")}
-            </button>
-            {executionMode === "local" && (
               <button
                 type="button"
-                className="secondary-action"
-                disabled={busy || probingLocal}
-                onClick={probeLocalHardware}
+                className="primary-action"
+                disabled={busy}
+                onClick={() => void runBusy(async () => {
+                  const localCustomized =
+                    isLocalExecutionMode(executionMode) ||
+                    localPython.trim() !== (overview?.colab.local_python ?? "") ||
+                    localDevice !== (overview?.colab.local_device ?? "auto");
+                  const idleCustomized =
+                    idleTimeoutMinutes !== (overview?.colab.idle_timeout_minutes ?? 30);
+                  await desktopIpc.studioColabConfigure(
+                    clientId.trim(),
+                    defaultSpec,
+                    executionMode,
+                    allowGpuFallback,
+                    localCustomized ? localPython.trim() : undefined,
+                    localCustomized ? localDevice : undefined,
+                    idleCustomized ? idleTimeoutMinutes : undefined,
+                  );
+                  setNotice(t("studio.colabSaved"));
+                })}
               >
-                {probingLocal ? t("studio.localProbing") : t("studio.localProbeBtn")}
+                {t("studio.saveColabConfig")}
               </button>
-            )}
-            <button
-              type="button"
-              className="secondary-action"
-              disabled={busy}
-              onClick={() => void runBusy(async () => {
-                const res = await desktopIpc.studioColabLogin("", true);
-                if (res) setNotice(t("studio.colabLoginSuccess"));
-              })}
-            >
-              {t("studio.colabLoginJson")}
-            </button>
-            {clientId.trim() && (
+              {isLocalExecutionMode(executionMode) && (
+                <button
+                  type="button"
+                  className="secondary-action"
+                  disabled={busy || probingLocal}
+                  onClick={probeLocalHardware}
+                >
+                  {probingLocal ? t("studio.localProbing") : t("studio.localProbeBtn")}
+                </button>
+              )}
               <button
                 type="button"
                 className="secondary-action"
                 disabled={busy}
                 onClick={() => void runBusy(async () => {
-                  const res = await desktopIpc.studioColabLogin(clientId.trim(), false);
+                  const res = await desktopIpc.studioColabLogin("", true);
                   if (res) setNotice(t("studio.colabLoginSuccess"));
                 })}
               >
-                {t("studio.colabLoginClientId")}
+                {t("studio.colabLoginJson")}
               </button>
+              {clientId.trim() && (
+                <button
+                  type="button"
+                  className="secondary-action"
+                  disabled={busy}
+                  onClick={() => void runBusy(async () => {
+                    const res = await desktopIpc.studioColabLogin(clientId.trim(), false);
+                    if (res) setNotice(t("studio.colabLoginSuccess"));
+                  })}
+                >
+                  {t("studio.colabLoginClientId")}
+                </button>
+              )}
+            </div>
+
+            <div className="colab-oauth-checklist" aria-label={t("studio.oauthChecklist")}>
+              {(overview?.colab.oauth_checklist ?? [
+                { id: "client_id", ok: Boolean(clientId.trim()), detail: clientId.trim() ? "Configured" : "" },
+                { id: "sign_in", ok: Boolean(overview?.colab.connected), detail: "" },
+                {
+                  id: "runtime_ready",
+                  ok: isLocalExecutionMode(executionMode) || (Boolean(clientId.trim()) && Boolean(overview?.colab.connected)),
+                  detail: "",
+                },
+              ]).map((step) => {
+                const labelKey =
+                  step.id === "client_id"
+                    ? "studio.oauthStepClientId"
+                    : step.id === "sign_in"
+                      ? "studio.oauthStepSignIn"
+                      : "studio.oauthStepRuntime";
+                return (
+                  <div key={step.id} className={`colab-oauth-step ${step.ok ? "is-ok" : "is-pending"}`}>
+                    <span className="colab-oauth-mark" aria-hidden="true">{step.ok ? "✓" : "○"}</span>
+                    <span>{t(labelKey)}</span>
+                  </div>
+                );
+              })}
+              <span className="colab-runtime-bar">
+                {overview?.colab.active_runtime?.active
+                  ? t("studio.runtimeWarm", {
+                      spec: overview.colab.active_runtime.spec_id || defaultSpec,
+                      idle: overview.colab.active_runtime.idle_seconds,
+                    })
+                  : t("studio.runtimeIdle")}
+              </span>
+              {overview?.colab.active_runtime?.active && (
+                <button
+                  type="button"
+                  className="bottom-panel-btn"
+                  disabled={busy || disconnectingRuntime}
+                  onClick={() => void handleDisconnectRuntime()}
+                >
+                  {disconnectingRuntime ? t("studio.disconnecting") : t("studio.disconnectRuntime")}
+                </button>
+              )}
+            </div>
+
+            <ColabScratchpadPanel
+              code={scratchpadCode}
+              onChangeCode={setScratchpadCode}
+              busy={busy}
+              activeRuntime={overview?.colab.active_runtime}
+              onRunCell={handleRunScratchpadCell}
+            />
+          </>
+        )}
+
+        {executionMode === "ssh_remote" && (
+          <div className="studio-stack" data-testid="ssh-remote-panel">
+            <div className="d5-toolbar">
+              <div className="d5-inline-head">
+                <strong>{t("studio.sshTitle")}</strong>
+                <InfoPopover label={t("studio.infoPopoverLabel")} text={t("studio.sshSubtitle")} />
+              </div>
+              <span className={`d5-capability-state ${overview?.colab.ssh?.has_key ? "ready" : "pending"}`}>
+                {overview?.colab.ssh?.has_key ? t("studio.sshKeyPresent") : t("studio.sshKeyMissing")}
+              </span>
+            </div>
+            <div className="studio-form-grid">
+              <label className="studio-field">
+                <span>{t("studio.sshHostId")}</span>
+                <input
+                  type="text"
+                  value={sshHostId}
+                  onChange={(e) => setSshHostId(e.currentTarget.value)}
+                  disabled={busy}
+                />
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.sshHostname")}</span>
+                <input
+                  type="text"
+                  value={sshHostname}
+                  placeholder="gpu.example.net"
+                  onChange={(e) => setSshHostname(e.currentTarget.value)}
+                  disabled={busy}
+                />
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.sshPort")}</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={sshPort}
+                  onChange={(e) => setSshPort(e.currentTarget.value)}
+                  disabled={busy}
+                />
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.sshUsername")}</span>
+                <input
+                  type="text"
+                  value={sshUsername}
+                  onChange={(e) => setSshUsername(e.currentTarget.value)}
+                  disabled={busy}
+                />
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.sshWorkDir")}</span>
+                <input
+                  type="text"
+                  value={sshWorkDir}
+                  onChange={(e) => setSshWorkDir(e.currentTarget.value)}
+                  disabled={busy}
+                />
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.sshPython")}</span>
+                <input
+                  type="text"
+                  value={sshPython}
+                  onChange={(e) => setSshPython(e.currentTarget.value)}
+                  disabled={busy}
+                />
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.sshHostKeyPolicy")}</span>
+                <select
+                  value={sshHostKeyPolicy}
+                  onChange={(e) => setSshHostKeyPolicy(e.currentTarget.value as StudioSshHostKeyPolicy)}
+                  disabled={busy}
+                >
+                  <option value="strict">strict (Verified known_hosts)</option>
+                  <option value="accept_new">accept_new (TOFU)</option>
+                </select>
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.sshKnownHosts")}</span>
+                <input
+                  type="text"
+                  value={sshKnownHosts}
+                  placeholder="/Users/me/.ssh/known_hosts"
+                  onChange={(e) => setSshKnownHosts(e.currentTarget.value)}
+                  disabled={busy}
+                />
+              </label>
+            </div>
+            <div className="d5-actions">
+              <button
+                type="button"
+                className="primary-action"
+                disabled={busy || !sshHostname.trim()}
+                onClick={() => void runBusy(async () => {
+                  const parsedPort = Number.parseInt(sshPort, 10);
+                  await desktopIpc.studioSshConfigure({
+                    hostId: sshHostId.trim() || "default",
+                    hostname: sshHostname.trim(),
+                    port: Number.isFinite(parsedPort) ? parsedPort : 22,
+                    username: sshUsername.trim() || "root",
+                    remoteWorkDir: sshWorkDir.trim() || "~/dataforge_studio",
+                    remotePython: sshPython.trim() || "python3",
+                    hostKeyPolicy: sshHostKeyPolicy,
+                    knownHostsPath: sshKnownHosts.trim(),
+                    setAsDefaultMode: true,
+                  });
+                  setNotice(t("studio.sshSaved"));
+                })}
+              >
+                {t("studio.sshSaveConfig")}
+              </button>
+              <button
+                type="button"
+                className="secondary-action"
+                disabled={busy || probingSsh || !sshHostname.trim()}
+                onClick={probeSshHardware}
+              >
+                {probingSsh ? t("studio.sshProbing") : t("studio.sshProbeBtn")}
+              </button>
+            </div>
+            <label className="studio-field studio-span-full">
+              <span>{t("studio.sshKeyLabel")}</span>
+              <textarea
+                data-testid="ssh-private-key-input"
+                rows={3}
+                value={sshPrivateKey}
+                placeholder={t("studio.sshKeyPlaceholder")}
+                onChange={(e) => setSshPrivateKey(e.currentTarget.value)}
+                disabled={busy}
+              />
+            </label>
+            <div className="d5-actions">
+              <button
+                type="button"
+                className="secondary-action"
+                disabled={busy || !sshPrivateKey.trim()}
+                onClick={() => void runBusy(async () => {
+                  const keyMaterial = sshPrivateKey;
+                  setSshPrivateKey("");
+                  const slot = `ssh_key:${sshHostId.trim() || "default"}`;
+                  const saved = await desktopIpc.secretsSet(slot, keyMaterial);
+                  setSshKeyWarning(saved.warning ?? null);
+                  setNotice(t("studio.sshKeySaved"));
+                })}
+              >
+                {t("studio.sshKeySave")}
+              </button>
+              {overview?.colab.ssh?.has_key && (
+                <button
+                  type="button"
+                  className="secondary-action"
+                  disabled={busy}
+                  onClick={() => void runBusy(async () => {
+                    const slot = `ssh_key:${sshHostId.trim() || "default"}`;
+                    await desktopIpc.secretsDelete(slot);
+                    setSshKeyWarning(null);
+                    setNotice(t("studio.sshKeyDeleted"));
+                  })}
+                >
+                  {t("studio.sshKeyDelete")}
+                </button>
+              )}
+            </div>
+            {sshKeyWarning && <div className="action-error" role="status">{sshKeyWarning}</div>}
+            {sshProbe && (
+              <div className="studio-stack" data-testid="ssh-probe-panel" aria-live="polite">
+                <div className="d5-toolbar">
+                  <strong>{sshProbe.reachable ? t("studio.sshReachable") : (sshProbe.probe_error ?? sshProbe.target)}</strong>
+                  <span className="d5-badge">
+                    {`${sshProbe.target}${sshProbe.gpu_name ? ` · ${sshProbe.gpu_name}` : ""}${
+                      sshProbe.gpu_vram_gb > 0 ? ` (${sshProbe.gpu_vram_gb} GB)` : ""
+                    }${sshProbe.disk_free_gb > 0 ? ` · ${sshProbe.disk_free_gb} GB` : ""}`}
+                  </span>
+                </div>
+                {sshProbe.probe_error && <div className="action-error">{sshProbe.probe_error}</div>}
+              </div>
             )}
           </div>
         )}
 
-        <div className="colab-oauth-checklist" aria-label={t("studio.oauthChecklist")}>
-          {(overview?.colab.oauth_checklist ?? [
-            { id: "client_id", ok: Boolean(clientId.trim()), detail: clientId.trim() ? "Configured" : "" },
-            { id: "sign_in", ok: Boolean(overview?.colab.connected), detail: "" },
-            {
-              id: "runtime_ready",
-              ok: executionMode === "local" || (Boolean(clientId.trim()) && Boolean(overview?.colab.connected)),
-              detail: "",
-            },
-          ]).map((step) => {
-            const labelKey =
-              step.id === "client_id"
-                ? "studio.oauthStepClientId"
-                : step.id === "sign_in"
-                  ? "studio.oauthStepSignIn"
-                  : "studio.oauthStepRuntime";
-            return (
-              <div key={step.id} className={`colab-oauth-step ${step.ok ? "is-ok" : "is-pending"}`}>
-                <span className="colab-oauth-mark" aria-hidden="true">{step.ok ? "✓" : "○"}</span>
-                <span>{t(labelKey)}</span>
-              </div>
-            );
-          })}
-          <span className="colab-runtime-bar">
-            {overview?.colab.active_runtime?.active
-              ? t("studio.runtimeWarm", {
-                  spec: overview.colab.active_runtime.spec_id || defaultSpec,
-                  idle: overview.colab.active_runtime.idle_seconds,
-                })
-              : t("studio.runtimeIdle")}
-          </span>
-          {overview?.colab.active_runtime?.active && (
-            <button
-              type="button"
-              className="bottom-panel-btn"
-              disabled={busy || disconnectingRuntime}
-              onClick={() => void handleDisconnectRuntime()}
-            >
-              {disconnectingRuntime ? t("studio.disconnecting") : t("studio.disconnectRuntime")}
-            </button>
-          )}
-        </div>
-
-        <ColabScratchpadPanel
-          code={scratchpadCode}
-          onChangeCode={setScratchpadCode}
-          busy={busy}
-          activeRuntime={overview?.colab.active_runtime}
-          onRunCell={handleRunScratchpadCell}
+        <HuggingFaceHubSearchPullPanel
+          ready={ready}
+          onSelectBaseModel={(modelPath) => {
+            setCustomModelSelected(true);
+            setBaseModel(modelPath);
+            pushToast({ kind: "info", title: t("studio.hf.baseModelSelected", { model: modelPath }) });
+          }}
         />
       </ColabCell>
       )}
@@ -1333,9 +1630,9 @@ export function ModelStudioPage({
         collapsedTitle={t("studio.finetuneTitle")}
       >
         <div className="d5-toolbar">
-          <div>
+          <div className="d5-inline-head">
             <h2 id="unsloth-ft-title">{t("studio.finetuneTitle")}</h2>
-            <p className="d5-subcopy">{t("studio.finetuneSubtitle")}</p>
+            <InfoPopover label={t("studio.infoPopoverLabel")} text={t("studio.finetuneSubtitle")} />
           </div>
           <div className="d5-actions">
             <button
@@ -1355,6 +1652,16 @@ export function ModelStudioPage({
               {showFinetuneCode ? t("studio.hideCode") : t("studio.showCode")}
             </button>
           </div>
+        </div>
+        <div className="studio-workflow-strip" data-testid="studio-workflow-strip" aria-label={t("studio.workflowTitle")}>
+          <span className="studio-workflow-step">{t("studio.workflowStep1")}</span>
+          <span className="studio-workflow-arrow" aria-hidden="true">→</span>
+          <span className="studio-workflow-step">{t("studio.workflowStep2")}</span>
+          <span className="studio-workflow-arrow" aria-hidden="true">→</span>
+          <span className="studio-workflow-step is-active">{t("studio.workflowStep3")}</span>
+          <span className="studio-workflow-arrow" aria-hidden="true">→</span>
+          <span className="studio-workflow-step">{t("studio.workflowStep4")}</span>
+          <InfoPopover label={t("studio.workflowTitle")} text={t("studio.workflowHint")} />
         </div>
         {showFinetuneCode && (
           <div className="colab-code-preview-box">
@@ -1772,6 +2079,7 @@ export function EvalLabPage({
   const [highlightDiff, setHighlightDiff] = useState(true);
   const [droppedWeightPath, setDroppedWeightPath] = useState<string | null>(null);
   const [vectors, setVectors] = useState<StudioVector[]>([]);
+  const [studioRuns, setStudioRuns] = useState<StudioRun[]>([]);
   const [finetuneRuns, setFinetuneRuns] = useState<StudioRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState("");
   const [adapterPrompt, setAdapterPrompt] = useState(() => initialDraftRef.current.adapterPrompt ?? "");
@@ -1802,7 +2110,10 @@ export function EvalLabPage({
   const [streamingBusy, setStreamingBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [activeCell, setActiveCell] = useState<EvalCellTab>(() => initialDraftRef.current.activeCell ?? "all");
+  const [activeCell, setActiveCell] = useState<EvalCellTab>(() => {
+    if (readQueryParamFromHash("vector") && !readQueryParamFromHash("run")) return "steering";
+    return initialDraftRef.current.activeCell ?? "adapters";
+  });
   const [collapsedCells, setCollapsedCells] = useState<string[]>(
     () => initialDraftRef.current.collapsedCells ?? [],
   );
@@ -1811,7 +2122,7 @@ export function EvalLabPage({
     if (prevDraftWsKeyRef.current === draftWsKey) return;
     prevDraftWsKeyRef.current = draftWsKey;
     const next = loadEvalDraft(draftWsKey);
-    setActiveCell(next.activeCell ?? "all");
+    setActiveCell(next.activeCell ?? "adapters");
     setCollapsedCells(next.collapsedCells ?? []);
     setAdapterPrompt(next.adapterPrompt ?? "");
     setAdapterBatchMode(next.adapterBatchMode ?? false);
@@ -1875,6 +2186,7 @@ export function EvalLabPage({
     try {
       const ov = await desktopIpc.studioOverview();
       setVectors(ov.vectors);
+      setStudioRuns(ov.runs);
       const ftRuns = ov.runs.filter((run) => run.kind === "finetune");
       setFinetuneRuns(ftRuns);
       setExecutionMode(ov.colab.execution_mode);
@@ -1934,9 +2246,13 @@ export function EvalLabPage({
       if (hashRun) {
         setSelectedRunId(hashRun);
         setExportRunId(hashRun);
+        setActiveCell("adapters");
       }
       const hashVector = readQueryParamFromHash("vector");
-      if (hashVector) setSelectedVectorId(hashVector);
+      if (hashVector) {
+        setSelectedVectorId(hashVector);
+        if (!hashRun) setActiveCell("steering");
+      }
     };
     window.addEventListener("hashchange", syncHashParams);
     return () => window.removeEventListener("hashchange", syncHashParams);
@@ -2131,11 +2447,11 @@ export function EvalLabPage({
     [comparison, steeringBatchRows.length],
   );
   const evalTabs: { id: "all" | "adapters" | "surgery" | "steering" | "export"; label: string }[] = [
-    { id: "all", label: t("studio.cellAll") },
     { id: "adapters", label: t("eval.cellAdapters") },
     { id: "surgery", label: t("eval.cellSurgery") },
     { id: "steering", label: t("eval.cellSteering") },
     { id: "export", label: t("eval.cellExport") },
+    { id: "all", label: t("studio.cellAll") },
   ];
   const evalCellIds = ["adapters", "surgery", "steering", "export"];
   const allEvalCollapsed = evalCellIds.every((id) => collapsedCells.includes(id));
@@ -2238,6 +2554,8 @@ export function EvalLabPage({
                       <option value="notebook_fallback">{t("studio.modeNotebook")}</option>
                       <option value="colab_api">{t("studio.modeColabApi")}</option>
                       <option value="local">{t("studio.modeLocal")}</option>
+                      <option value="local_mlx">{t("studio.modeLocalMlx")}</option>
+                      <option value="ssh_remote">{t("studio.modeSshRemote")}</option>
                     </select>
                   </label>
                 </div>
@@ -2410,12 +2728,15 @@ export function EvalLabPage({
         collapsedTitle={t("eval.streamSurgeryTitle")}
       >
         <div className="d5-toolbar">
-          <div>
+          <div className="d5-inline-head">
             <h2 id="stream-surgery-title">{t("eval.streamSurgeryTitle")}</h2>
-            <p className="d5-subcopy">{t("eval.streamSurgerySubtitle")}</p>
+            <InfoPopover label={t("studio.infoPopoverLabel")} text={t("eval.streamSurgerySubtitle")} />
           </div>
           <span className="d5-badge">{t("studio.localReadySurgery")}</span>
         </div>
+        <p className="d5-subcopy studio-boundary-note" data-testid="eval-surgery-boundary-note">
+          {t("eval.surgeryBoundaryNote")}
+        </p>
         <div className="studio-form-grid">
           <label className="studio-field studio-span-full">
             <span>{t("eval.streamSourcePath")}</span>
@@ -2790,9 +3111,9 @@ export function EvalLabPage({
         collapsedTitle={t("eval.exportTitle")}
       >
         <div className="d5-toolbar">
-          <div>
+          <div className="d5-inline-head">
             <h2 id="eval-export-title">{t("eval.exportTitle")}</h2>
-            <p className="d5-subcopy">{t("eval.exportSubtitle")}</p>
+            <InfoPopover label={t("studio.infoPopoverLabel")} text={t("eval.exportSubtitle")} />
           </div>
         </div>
         <div className="studio-form-grid">
@@ -2855,6 +3176,8 @@ export function EvalLabPage({
                   <option value="gguf_q4_k_m">{t("eval.exportFormatGgufQ4")}</option>
                   <option value="gguf_q8_0">{t("eval.exportFormatGgufQ8")}</option>
                   <option value="gguf_f16">{t("eval.exportFormatGgufF16")}</option>
+                  <option value="mlx_4bit">{t("eval.exportFormatMlx4")}</option>
+                  <option value="mlx_8bit">{t("eval.exportFormatMlx8")}</option>
                 </>
               )}
               <option value="hf_merged">{t("eval.exportFormatHfMerged")}</option>
@@ -2920,6 +3243,8 @@ export function EvalLabPage({
             </div>
           </div>
         )}
+
+        <HuggingFaceHubPushPanel ready={ready} runs={studioRuns} vectors={vectors} />
       </ColabCell>
       )}
     </div>

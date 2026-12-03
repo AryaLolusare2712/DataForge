@@ -4,12 +4,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
-ExecutionMode = Literal["colab_api", "notebook_fallback", "local"]
+ExecutionMode = Literal["colab_api", "notebook_fallback", "local", "local_mlx", "ssh_remote"]
+VALID_EXECUTION_MODES: tuple[str, ...] = (
+    "colab_api",
+    "notebook_fallback",
+    "local",
+    "local_mlx",
+    "ssh_remote",
+)
+LOCAL_EXECUTION_MODES: frozenset[str] = frozenset({"local", "local_mlx"})
+SshHostKeyPolicy = Literal["strict", "accept_new"]
+
+_SSH_HOST_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SSH_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")
+_SSH_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SSH_REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9_./~+-]{1,512}$")
+_SSH_UNSAFE_REMOTE_DIR_RE = re.compile(r"[\x00\r\n;|&$`'\"\\]")
 RunKind = Literal[
     "finetune",
     "steering_extract",
@@ -20,7 +38,7 @@ RunKind = Literal[
     "weight_surgery",
 ]
 BakeMode = Literal["none", "orthogonalize", "bias_shift"]
-ExportFormat = Literal["hf_merged", "gguf_q4_k_m", "gguf_q8_0", "gguf_f16"]
+ExportFormat = Literal["hf_merged", "gguf_q4_k_m", "gguf_q8_0", "gguf_f16", "mlx_4bit", "mlx_8bit"]
 LocalDevicePreference = Literal["auto", "cuda", "mps", "cpu"]
 
 STUDIO_PILLARS: dict[str, tuple[str, ...]] = {
@@ -221,8 +239,138 @@ class SftExportBundle:
 
 
 @dataclass(frozen=True)
+class SshHostConfig:
+    """Validated SSH remote GPU host profile (contains zero secrets)."""
+
+    host_id: str = "default"
+    hostname: str = ""
+    port: int = 22
+    username: str = "root"
+    remote_work_dir: str = "~/dataforge_studio"
+    remote_python: str = "python3"
+    host_key_policy: SshHostKeyPolicy = "strict"
+    known_hosts_path: str = ""
+    connect_timeout_s: int = 15
+
+    def __post_init__(self) -> None:
+        clean_id = str(self.host_id or "").strip()
+        if not _SSH_HOST_ID_RE.fullmatch(clean_id) or clean_id.startswith("-"):
+            raise StudioError(
+                "DF618",
+                "host_id must match [A-Za-z0-9_.-]{1,64} and cannot start with '-'",
+            )
+        clean_host = str(self.hostname or "").strip()
+        if clean_host and (clean_host.startswith("-") or not _SSH_HOSTNAME_RE.fullmatch(clean_host)):
+            raise StudioError(
+                "DF618",
+                "hostname contains invalid characters or starts with '-'",
+            )
+        if (
+            isinstance(self.port, bool)
+            or not isinstance(self.port, int)
+            or self.port < 1
+            or self.port > 65535
+        ):
+            raise StudioError("DF618", "port must be an integer between 1 and 65535")
+        clean_user = str(self.username or "").strip()
+        if not _SSH_USERNAME_RE.fullmatch(clean_user) or clean_user.startswith("-"):
+            raise StudioError(
+                "DF618",
+                "username must match [A-Za-z0-9_.-]{1,64} and cannot start with '-'",
+            )
+        clean_dir = str(self.remote_work_dir or "").strip()
+        if (
+            not clean_dir
+            or len(clean_dir) > 512
+            or _SSH_UNSAFE_REMOTE_DIR_RE.search(clean_dir)
+            or ".." in posixpath.normpath(clean_dir).split("/")
+        ):
+            raise StudioError("DF618", "remote_work_dir is empty or contains unsafe characters")
+        clean_py = str(self.remote_python or "").strip()
+        if not _SSH_REMOTE_PYTHON_RE.fullmatch(clean_py) or clean_py.startswith("-"):
+            raise StudioError("DF618", "remote_python contains invalid characters")
+        if self.host_key_policy not in {"strict", "accept_new"}:
+            raise StudioError("DF618", "host_key_policy must be strict or accept_new")
+        clean_kh = str(self.known_hosts_path or "").strip()
+        if clean_kh and (
+            "\x00" in clean_kh
+            or "\r" in clean_kh
+            or "\n" in clean_kh
+            or len(clean_kh) > 4096
+            or not Path(clean_kh).is_absolute()
+        ):
+            raise StudioError("DF618", "known_hosts_path must be a valid absolute path")
+        if (
+            isinstance(self.connect_timeout_s, bool)
+            or not isinstance(self.connect_timeout_s, int)
+            or self.connect_timeout_s < 3
+            or self.connect_timeout_s > 120
+        ):
+            raise StudioError("DF618", "connect_timeout_s must be an integer between 3 and 120")
+
+        object.__setattr__(self, "host_id", clean_id)
+        object.__setattr__(self, "hostname", clean_host)
+        object.__setattr__(self, "username", clean_user)
+        object.__setattr__(self, "remote_work_dir", clean_dir)
+        object.__setattr__(self, "remote_python", clean_py)
+        object.__setattr__(self, "known_hosts_path", clean_kh)
+
+    def is_configured(self) -> bool:
+        return bool(self.hostname)
+
+    def display_target(self) -> str:
+        if not self.hostname:
+            return "(unconfigured)"
+        return f"{self.username}@{self.hostname}:{self.port}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "host_id": self.host_id,
+            "hostname": self.hostname,
+            "port": self.port,
+            "username": self.username,
+            "remote_work_dir": self.remote_work_dir,
+            "remote_python": self.remote_python,
+            "host_key_policy": self.host_key_policy,
+            "known_hosts_path": self.known_hosts_path,
+            "connect_timeout_s": self.connect_timeout_s,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> SshHostConfig:
+        if not isinstance(raw, Mapping):
+            return cls()
+        raw_port = raw.get("port", 22)
+        if isinstance(raw_port, bool):
+            raise StudioError("DF618", "port must be an integer between 1 and 65535")
+        try:
+            port = 22 if raw_port in (None, "") else int(raw_port)
+        except (TypeError, ValueError):
+            raise StudioError("DF618", "port must be an integer between 1 and 65535") from None
+        raw_timeout = raw.get("connect_timeout_s", 15)
+        if isinstance(raw_timeout, bool):
+            raise StudioError("DF618", "connect_timeout_s must be an integer between 3 and 120")
+        try:
+            connect_timeout_s = 15 if raw_timeout in (None, "") else int(raw_timeout)
+        except (TypeError, ValueError):
+            raise StudioError("DF618", "connect_timeout_s must be an integer between 3 and 120") from None
+        raw_policy = str(raw.get("host_key_policy") or "strict").strip().lower()
+        return cls(
+            host_id=str(raw.get("host_id") or "default").strip(),
+            hostname=str(raw.get("hostname") or "").strip(),
+            port=port,
+            username=str(raw.get("username") or "root").strip(),
+            remote_work_dir=str(raw.get("remote_work_dir") or "~/dataforge_studio").strip(),
+            remote_python=str(raw.get("remote_python") or "python3").strip(),
+            host_key_policy=raw_policy,  # type: ignore[arg-type]
+            known_hosts_path=str(raw.get("known_hosts_path") or "").strip(),
+            connect_timeout_s=connect_timeout_s,
+        )
+
+
+@dataclass(frozen=True)
 class ColabConfig:
-    """BYO-account Google Colab and local-compute execution configuration."""
+    """BYO-account Google Colab, local-compute, and SSH remote execution configuration."""
 
     client_id: str = ""
     default_spec: str = "gpu_t4"
@@ -233,12 +381,13 @@ class ColabConfig:
     local_python: str = ""
     local_device: LocalDevicePreference = "auto"
     idle_timeout_minutes: int = 30
+    ssh_host: SshHostConfig = field(default_factory=SshHostConfig)
 
     def __post_init__(self) -> None:
-        if self.execution_mode not in {"colab_api", "notebook_fallback", "local"}:
+        if self.execution_mode not in VALID_EXECUTION_MODES:
             raise StudioError(
                 "DF618",
-                "execution_mode must be colab_api, notebook_fallback, or local",
+                "execution_mode must be colab_api, notebook_fallback, local, local_mlx, or ssh_remote",
             )
         if not self.byo_account_only:
             raise StudioError("DF618", "byo_account_only must remain true under Google Colab ToS")
@@ -267,6 +416,7 @@ class ColabConfig:
             "local_python": self.local_python,
             "local_device": self.local_device,
             "idle_timeout_minutes": self.idle_timeout_minutes,
+            "ssh_host": self.ssh_host.to_dict(),
         }
 
     @classmethod
@@ -293,6 +443,7 @@ class ColabConfig:
             local_python=str(raw.get("local_python") or "").strip(),
             local_device=local_device,  # type: ignore[arg-type]
             idle_timeout_minutes=idle_timeout,
+            ssh_host=SshHostConfig.from_dict(raw.get("ssh_host")),
         )
 
 

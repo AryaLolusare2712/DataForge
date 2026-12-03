@@ -10,6 +10,7 @@ import {
   type WeightInspectionResult,
   type WeightTensorSummary,
 } from "./desktopIpc";
+import { InfoPopover } from "./ContextHelp";
 import { type TranslationKey, useI18n } from "./i18n";
 import { appendOutput, pushToast } from "./workbenchBus";
 
@@ -324,6 +325,140 @@ function computeTotalEffectiveNorm(res: WeightInspectionResult): number {
   );
 }
 
+export type BehaviorPresetId = "boost_style" | "reduce_overfit" | "preserve_grammar";
+
+export type WeightRegionAnalysis = {
+  syntaxRange: string;
+  reasoningRange: string;
+  styleRange: string;
+  syntaxPct: number;
+  reasoningPct: number;
+  stylePct: number;
+  attnPct: number;
+  mlpPct: number;
+  dominantZone: "syntax" | "reasoning" | "style" | "balanced";
+  dominantModule: "attention" | "mlp" | "balanced";
+};
+
+const ATTN_MODULES = new Set(["q_proj", "k_proj", "v_proj", "o_proj", "out_proj", "c_attn"]);
+const MLP_MODULES = new Set(["gate_proj", "up_proj", "down_proj", "fc1", "fc2", "c_fc", "c_proj"]);
+
+function formatZoneLabel(keys: string[]): string {
+  if (keys.length === 0) return "—";
+  if (keys.length === 1) return keys[0];
+  return `${keys[0]}–${keys[keys.length - 1]}`;
+}
+
+export function analyzeWeightRegions(res: WeightInspectionResult): WeightRegionAnalysis {
+  const layers = res.layers;
+  const n = layers.length;
+  if (n === 0) {
+    return {
+      syntaxRange: "—",
+      reasoningRange: "—",
+      styleRange: "—",
+      syntaxPct: 0,
+      reasoningPct: 0,
+      stylePct: 0,
+      attnPct: 50,
+      mlpPct: 50,
+      dominantZone: "balanced",
+      dominantModule: "balanced",
+    };
+  }
+  const sEnd = Math.max(1, Math.ceil(n / 3));
+  const rEnd = Math.max(sEnd, Math.ceil((2 * n) / 3));
+  const syntaxSlice = layers.slice(0, sEnd);
+  const reasoningSlice = layers.slice(sEnd, rEnd);
+  const styleSlice = layers.slice(rEnd);
+
+  const sumNorm = (slice: typeof layers) =>
+    slice.reduce((acc, item) => acc + Math.max(0, item.effective_norm), 0);
+
+  const sVal = sumNorm(syntaxSlice);
+  const rVal = sumNorm(reasoningSlice);
+  const stVal = sumNorm(styleSlice);
+  const totalZone = sVal + rVal + stVal;
+
+  const syntaxPct = totalZone > 0 ? Math.round((sVal / totalZone) * 100) : 34;
+  const reasoningPct = totalZone > 0 ? Math.round((rVal / totalZone) * 100) : 33;
+  const stylePct = Math.max(0, 100 - syntaxPct - reasoningPct);
+
+  let attnSum = 0;
+  let mlpSum = 0;
+  for (const layer of layers) {
+    for (const [sub, stats] of Object.entries(layer.submodules)) {
+      const leaf = sub.split(".").pop() ?? sub;
+      const val = Math.max(0, stats.effective_norm);
+      if (ATTN_MODULES.has(leaf)) attnSum += val;
+      else if (MLP_MODULES.has(leaf)) mlpSum += val;
+    }
+  }
+  const modTotal = attnSum + mlpSum;
+  const attnPct = modTotal > 0 ? Math.round((attnSum / modTotal) * 100) : 50;
+  const mlpPct = modTotal > 0 ? Math.max(0, 100 - attnPct) : 50;
+
+  const maxZ = Math.max(syntaxPct, reasoningPct, stylePct);
+  const minZ = Math.min(syntaxPct, reasoningPct, stylePct);
+  let dominantZone: WeightRegionAnalysis["dominantZone"] = "balanced";
+  if (maxZ - minZ > 8) {
+    if (stylePct >= reasoningPct && stylePct >= syntaxPct) dominantZone = "style";
+    else if (syntaxPct >= reasoningPct && syntaxPct >= stylePct) dominantZone = "syntax";
+    else dominantZone = "reasoning";
+  }
+
+  let dominantModule: WeightRegionAnalysis["dominantModule"] = "balanced";
+  if (attnPct - mlpPct >= 10) dominantModule = "attention";
+  else if (mlpPct - attnPct >= 10) dominantModule = "mlp";
+
+  return {
+    syntaxRange: formatZoneLabel(syntaxSlice.map((l) => l.layer_key)),
+    reasoningRange: formatZoneLabel(reasoningSlice.map((l) => l.layer_key)),
+    styleRange: formatZoneLabel(styleSlice.map((l) => l.layer_key)),
+    syntaxPct,
+    reasoningPct,
+    stylePct,
+    attnPct,
+    mlpPct,
+    dominantZone,
+    dominantModule,
+  };
+}
+
+export function buildBehaviorPresetScales(
+  layerKeys: string[],
+  preset: BehaviorPresetId,
+): { scales: Record<string, number>; focusLayers: string[]; activeScale: number } {
+  const n = layerKeys.length;
+  if (n === 0) return { scales: {}, focusLayers: [], activeScale: 1.0 };
+  const sEnd = Math.max(1, Math.ceil(n / 3));
+  const rEnd = Math.max(sEnd, Math.ceil((2 * n) / 3));
+
+  const scales: Record<string, number> = {};
+  const early = layerKeys.slice(0, sEnd);
+  const mid = layerKeys.slice(sEnd, rEnd);
+  const late = layerKeys.slice(rEnd);
+
+  if (preset === "boost_style") {
+    for (const k of mid) scales[k] = 1.05;
+    for (const k of late) scales[k] = 1.35;
+    const focus = late.length > 0 ? late : mid;
+    return { scales, focusLayers: focus, activeScale: 1.35 };
+  }
+  if (preset === "reduce_overfit") {
+    for (const k of early) scales[k] = 0.75;
+    for (const k of mid) scales[k] = 0.65;
+    for (const k of late) scales[k] = 0.85;
+    const focus = mid.length > 0 ? mid : early;
+    return { scales, focusLayers: focus, activeScale: 0.65 };
+  }
+  // preserve_grammar
+  for (const k of early) scales[k] = 0.25;
+  for (const k of mid) scales[k] = 0.9;
+  for (const k of late) scales[k] = 1.15;
+  return { scales, focusLayers: early, activeScale: 0.25 };
+}
+
 type WeightInspectorProps = {
   runs: StudioRun[];
   selectedAdapterRunId: string;
@@ -374,6 +509,8 @@ export function WeightInspectorSection({
   const [globalScale, setGlobalScale] = useState("1.0");
   const [zeroModules, setZeroModules] = useState<string[]>([]);
   const [outputName, setOutputName] = useState("");
+  const [showFullMatrix, setShowFullMatrix] = useState(false);
+  const [activePreset, setActivePreset] = useState<BehaviorPresetId | null>(null);
 
   useEffect(() => {
     const propChanged = selectedAdapterRunId !== lastPropRunIdRef.current;
@@ -476,9 +613,29 @@ export function WeightInspectorSection({
     setGlobalScale("1.0");
     setZeroModules([]);
     setSelectedLayers([]);
+    setActivePreset(null);
+  }
+
+  function applyBehaviorPreset(preset: BehaviorPresetId) {
+    if (!fileInspection) return;
+    const keys = fileInspection.layers.map((l) => l.layer_key);
+    const res = buildBehaviorPresetScales(keys, preset);
+    setLayerScales(res.scales);
+    setSelectedLayers(res.focusLayers);
+    setActiveLayerScale(res.activeScale);
+    setGlobalScale("1.0");
+    setActivePreset(preset);
+    const labelKey =
+      preset === "boost_style"
+        ? "weights.presetBoostStyle"
+        : preset === "reduce_overfit"
+          ? "weights.presetReduceOverfit"
+          : "weights.presetPreserveGrammar";
+    setStatusMsg(t("weights.presetApplied", { name: t(labelKey) }));
   }
 
   function applyScaleToSelectedLayers(nextScale: number, targetLayers = selectedLayers) {
+    setActivePreset(null);
     setActiveLayerScale(nextScale);
     if (!targetLayers.length) return;
     setLayerScales((prev) => {
@@ -577,9 +734,9 @@ export function WeightInspectorSection({
   return (
     <section className="d5-panel" aria-labelledby="weights-inspector-title">
       <div className="d5-toolbar">
-        <div>
+        <div className="d5-inline-head">
           <h2 id="weights-inspector-title">{t("weights.title")}</h2>
-          <p className="d5-subcopy">{t("weights.subtitle")}</p>
+          <InfoPopover label={t("studio.infoPopoverLabel")} text={t("weights.subtitle")} />
         </div>
         <button
           type="button"
@@ -738,12 +895,123 @@ export function WeightInspectorSection({
             )}
           </div>
 
+          {fileInspection.layers.length > 0 && (() => {
+            const analysis = analyzeWeightRegions(fileInspection);
+            const moduleLabel =
+              analysis.dominantModule === "attention"
+                ? t("weights.moduleAttention")
+                : analysis.dominantModule === "mlp"
+                  ? t("weights.moduleMlp")
+                  : t("weights.moduleBalanced");
+            const modulePct =
+              analysis.dominantModule === "attention"
+                ? analysis.attnPct
+                : analysis.dominantModule === "mlp"
+                  ? analysis.mlpPct
+                  : Math.max(analysis.attnPct, analysis.mlpPct);
+            const diagnosisText =
+              analysis.dominantZone === "style"
+                ? t("weights.diagnosisStyle", {
+                    styleRange: analysis.styleRange,
+                    stylePct: analysis.stylePct,
+                    moduleLabel,
+                    modulePct,
+                  })
+                : analysis.dominantZone === "syntax"
+                  ? t("weights.diagnosisSyntax", {
+                      syntaxRange: analysis.syntaxRange,
+                      syntaxPct: analysis.syntaxPct,
+                      moduleLabel,
+                      modulePct,
+                    })
+                  : analysis.dominantZone === "reasoning"
+                    ? t("weights.diagnosisReasoning", {
+                        reasoningRange: analysis.reasoningRange,
+                        reasoningPct: analysis.reasoningPct,
+                        moduleLabel,
+                        modulePct,
+                      })
+                    : t("weights.diagnosisBalanced", {
+                        syntaxPct: analysis.syntaxPct,
+                        reasoningPct: analysis.reasoningPct,
+                        stylePct: analysis.stylePct,
+                        moduleLabel,
+                        modulePct,
+                      });
+            return (
+              <div className="wvi-summary-card" data-testid="wvi-nl-summary">
+                <div className="d5-toolbar">
+                  <h3>{t("weights.nlSummaryTitle")}</h3>
+                  <span className="d5-badge">
+                    {t("weights.moduleRatio", { attn: analysis.attnPct, mlp: analysis.mlpPct })}
+                  </span>
+                </div>
+                <p className="wvi-nl-diagnosis">{diagnosisText}</p>
+                <div className="wvi-zone-pills">
+                  <span className="d5-badge">
+                    {`${t("weights.zoneSyntax", { range: analysis.syntaxRange })} · ${analysis.syntaxPct}%`}
+                  </span>
+                  <span className="d5-badge">
+                    {`${t("weights.zoneReasoning", { range: analysis.reasoningRange })} · ${analysis.reasoningPct}%`}
+                  </span>
+                  <span className="d5-badge">
+                    {`${t("weights.zoneStyle", { range: analysis.styleRange })} · ${analysis.stylePct}%`}
+                  </span>
+                </div>
+                <div className="wvi-preset-row">
+                  {(
+                    [
+                      { id: "boost_style" as const, key: "weights.presetBoostStyle" as const },
+                      { id: "reduce_overfit" as const, key: "weights.presetReduceOverfit" as const },
+                      { id: "preserve_grammar" as const, key: "weights.presetPreserveGrammar" as const },
+                    ]
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={activePreset === item.id ? "primary-action" : "secondary-action"}
+                      disabled={busy || loading || saving}
+                      onClick={() => applyBehaviorPreset(item.id)}
+                    >
+                      {t(item.key)}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="bottom-panel-btn"
+                    disabled={busy || loading || saving}
+                    onClick={handleResetEdits}
+                  >
+                    {t("weights.presetReset")}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
           {fileInspection.layers.length > 0 && fileInspection.submodules.length > 0 && (
             <div className="wvi-heatmap-block">
               <div className="d5-toolbar">
-                <h3>{t("weights.heatmapTitle")}</h3>
-                <span className="d5-subcopy">{t("weights.heatmapHint")}</span>
+                <div className="d5-inline-head">
+                  <h3>{t("weights.heatmapTitle")}</h3>
+                  <InfoPopover label={t("studio.infoPopoverLabel")} text={t("weights.heatmapHint")} />
+                </div>
+                <button
+                  type="button"
+                  className="secondary-action"
+                  data-testid="wvi-toggle-matrix"
+                  aria-expanded={showFullMatrix}
+                  onClick={() => setShowFullMatrix((prev) => !prev)}
+                >
+                  {showFullMatrix
+                    ? t("weights.hideMatrix")
+                    : t("weights.showMatrix", {
+                        layers: fileInspection.layers.length,
+                        subs: fileInspection.submodules.length,
+                      })}
+                </button>
               </div>
+              {showFullMatrix && (
               <div className="wvi-heatmap-wrap">
                 <table className="wvi-heatmap-table">
                   <thead>
@@ -809,6 +1077,7 @@ export function WeightInspectorSection({
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
           )}
 
