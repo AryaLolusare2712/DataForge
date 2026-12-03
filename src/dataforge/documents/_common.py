@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unicodedata
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 BLOCK_TYPES = frozenset(
@@ -47,3 +48,20 @@ def heading_path(stack: list[str], level: int, content: str) -> tuple[str, ...]:
     del stack[level - 1 :]
     stack.append(content)
     return tuple(stack)
+
+
+def _pdf_image_evidence(document_path: Path) -> bool:
+    marker = b"/Subtype /Image"
+    carry = b""
+    try:
+        with document_path.open("rb") as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    return False
+                window = carry + chunk
+                if marker in window:
+                    return True
+                carry = window[-(len(marker) - 1) :]
+    except OSError:
+        return False

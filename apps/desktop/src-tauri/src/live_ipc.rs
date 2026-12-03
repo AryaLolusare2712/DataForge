@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,8 @@ pub const LIVE_CAPABILITIES: &[&str] = &[
 ];
 const MAX_LIVE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_LIVE_CLIENTS: usize = 16;
+const MAX_PENDING_CLIENTS: usize = 16;
+const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RECENT_EVENTS: usize = 50;
 const LONG_RPC_TIMEOUT: Duration = Duration::from_secs(900);
 
@@ -867,6 +869,7 @@ impl Default for LiveInner {
 pub struct LiveState {
     inner: Mutex<LiveInner>,
     active_clients: Arc<AtomicUsize>,
+    pending_clients: Arc<AtomicUsize>,
     #[cfg(test)]
     test_events: Mutex<Vec<AgentSyncEvent>>,
 }
@@ -876,6 +879,7 @@ impl Default for LiveState {
         Self {
             inner: Mutex::new(LiveInner::default()),
             active_clients: Arc::new(AtomicUsize::new(0)),
+            pending_clients: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_events: Mutex::new(Vec::new()),
         }
@@ -1067,30 +1071,71 @@ impl<'a> RpcTarget<'a> {
         match self {
             RpcTarget::App {
                 app, preferences, ..
-            } => {
-                let updated = {
-                    let mut guard = preferences
-                        .lock()
-                        .map_err(|_| "DF629: INTERNAL_LOCK_FAILED".to_owned())?;
-                    crate::record_recent_workspace(&mut guard, workspace);
-                    guard.clone()
-                };
-                crate::save_workspace_preference(app, &updated)
-                    .map_err(|d| format!("{}: {}", d.code, d.summary))
-            }
+            } => crate::update_workspace_preference(app, preferences, |pref| {
+                crate::record_recent_workspace(pref, workspace);
+            })
+            .map_err(|d| format!("{}: {}", d.code, d.summary)),
             #[cfg(test)]
-            RpcTarget::Mock { preferences, .. } => {
-                let mut guard = preferences
-                    .lock()
-                    .map_err(|_| "DF629: INTERNAL_LOCK_FAILED".to_owned())?;
-                crate::record_recent_workspace(&mut guard, workspace);
-                Ok(())
-            }
+            RpcTarget::Mock { preferences, .. } => crate::update_workspace_preference_with(
+                preferences,
+                |pref| {
+                    crate::record_recent_workspace(pref, workspace);
+                },
+                |_| Ok(()),
+            )
+            .map_err(|d| format!("{}: {}", d.code, d.summary)),
         }
     }
+
 }
 
 struct ClientGuard(Arc<AtomicUsize>);
+
+impl ClientGuard {
+    fn acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut count = counter.load(Ordering::SeqCst);
+        while count < limit {
+            match counter.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(current) => count = current,
+            }
+        }
+        None
+    }
+}
+
+// Each socket read uses the remaining total deadline, so trickled bytes cannot extend it.
+struct ClientReader {
+    stream: TcpStream,
+    auth_deadline: Option<Instant>,
+}
+
+fn remaining_auth_timeout(deadline: Instant, now: Instant) -> std::io::Result<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "authentication deadline exceeded",
+            )
+        })
+}
+
+impl Read for ClientReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.auth_deadline {
+            let remaining = remaining_auth_timeout(deadline, Instant::now())?;
+            self.stream.set_read_timeout(Some(remaining))?;
+        }
+        self.stream.read(buf)
+    }
+}
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
@@ -1146,18 +1191,16 @@ pub fn start_live_server(app: tauri::AppHandle) {
                     break;
                 };
                 let live_state = Arc::clone(app.state::<Arc<LiveState>>().inner());
-                let prev = live_state.active_clients.fetch_add(1, Ordering::SeqCst);
-                if prev >= MAX_LIVE_CLIENTS {
-                    live_state.active_clients.fetch_sub(1, Ordering::SeqCst);
+                let Some(pending_guard) = ClientGuard::acquire(&live_state.pending_clients, MAX_PENDING_CLIENTS) else {
                     drop(stream);
                     continue;
-                }
+                };
+                let auth_deadline = Instant::now() + AUTH_HANDSHAKE_TIMEOUT;
                 let app_clone = app.clone();
                 let _ = thread::Builder::new()
                     .name("dataforge-live-client".to_owned())
                     .spawn(move || {
-                        let _guard = ClientGuard(Arc::clone(&live_state.active_clients));
-                        handle_client_stream(stream, &app_clone);
+                        handle_client_stream(stream, &app_clone, pending_guard, auth_deadline);
                     });
             }
         });
@@ -1213,26 +1256,49 @@ fn write_discovery_file(path: &Path, info: &LiveDiscoveryFile) -> std::io::Resul
     Ok(())
 }
 
-fn handle_client_stream(mut stream: TcpStream, app: &tauri::AppHandle) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-
+fn handle_client_stream(
+    stream: TcpStream,
+    app: &tauri::AppHandle,
+    pending: ClientGuard,
+    auth_deadline: Instant,
+) {
     let live_state = app.state::<Arc<LiveState>>().inner();
     let bridge = app.state::<Arc<Mutex<crate::Bridge>>>().inner();
-    let preferences = app.state::<Arc<Mutex<crate::WorkspacePreference>>>().inner();
+    let preferences = app
+        .state::<Arc<Mutex<crate::WorkspacePreference>>>()
+        .inner();
     let target = RpcTarget::App {
         app,
         bridge,
         preferences,
     };
 
+    serve_client_stream(stream, live_state, &target, pending, auth_deadline);
+}
+
+fn serve_client_stream(
+    mut stream: TcpStream,
+    live_state: &LiveState,
+    target: &RpcTarget<'_>,
+    pending: ClientGuard,
+    auth_deadline: Instant,
+) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let mut pending = Some(pending);
+    let mut authenticated = None;
     let reader_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     };
-    let mut reader = BufReader::new(reader_stream);
+    let mut reader = BufReader::new(ClientReader {
+        stream: reader_stream,
+        auth_deadline: Some(auth_deadline),
+    });
 
     loop {
+        if authenticated.is_none() && Instant::now() >= auth_deadline {
+            break;
+        }
         let line = match read_bounded_line(&mut reader, MAX_LIVE_LINE_BYTES) {
             Ok(Some(l)) => l,
             Ok(None) => break,
@@ -1256,9 +1322,39 @@ fn handle_client_stream(mut stream: TcpStream, app: &tauri::AppHandle) {
                     &mut stream,
                     &serde_json::json!({ "ok": false, "error": "invalid JSON request" }),
                 );
+                if authenticated.is_none() {
+                    break;
+                }
                 continue;
             }
         };
+        if authenticated.is_none() {
+            let token = req_val.get("token").and_then(Value::as_str).unwrap_or("");
+            if Instant::now() >= auth_deadline
+                || req_val.get("protocol").and_then(Value::as_str) != Some(LIVE_PROTOCOL)
+                || !live_state.verify_token(token)
+            {
+                let _ = write_json_line(
+                    &mut stream,
+                    &serde_json::json!({"ok": false, "error": "unauthorized"}),
+                );
+                break;
+            }
+            authenticated = ClientGuard::acquire(&live_state.active_clients, MAX_LIVE_CLIENTS);
+            if authenticated.is_none() {
+                break;
+            }
+            pending.take();
+            reader.get_mut().auth_deadline = None;
+            if reader
+                .get_ref()
+                .stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .is_err()
+            {
+                break;
+            }
+        }
         if req_val.get("op").and_then(Value::as_str) == Some("live.subscribe") {
             let token = req_val.get("token").and_then(Value::as_str).unwrap_or("");
             if !live_state.verify_token(token) {
@@ -1270,7 +1366,7 @@ fn handle_client_stream(mut stream: TcpStream, app: &tauri::AppHandle) {
             }
             let id = req_val.get("id").cloned().unwrap_or(Value::Null);
             let rx = live_state.subscribe();
-            let _ = stream.set_read_timeout(None);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
             if write_json_line(
                 &mut stream,
                 &serde_json::json!({ "protocol": LIVE_PROTOCOL, "id": id, "ok": true, "type": "subscribed" }),
@@ -1279,19 +1375,49 @@ fn handle_client_stream(mut stream: TcpStream, app: &tauri::AppHandle) {
             {
                 break;
             }
-            while let Ok(event_json) = rx.recv() {
-                if stream.write_all(event_json.as_bytes()).is_err()
-                    || stream.write_all(b"\n").is_err()
-                    || stream.flush().is_err()
-                {
-                    break;
+            forward_subscription_events(rx, &mut stream, || {
+                let mut probe = [0u8; 1];
+                match reader.get_ref().stream.peek(&mut probe) {
+                    // Subscribers send no more requests; any data is also a protocol violation.
+                    Ok(_) => true,
+                    Err(err) => !matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ),
                 }
-            }
+            });
             break;
         }
 
-        let response = handle_live_request(&req_val, live_state, &target);
+        let response = handle_live_request(&req_val, live_state, target);
         if write_json_line(&mut stream, &response).is_err() {
+            break;
+        }
+    }
+}
+
+fn forward_subscription_events(
+    rx: mpsc::Receiver<String>,
+    writer: &mut impl Write,
+    mut disconnected: impl FnMut() -> bool,
+) {
+    loop {
+        let event = match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if disconnected() {
+                    break;
+                }
+                continue;
+            }
+        };
+        if writer.write_all(event.as_bytes()).is_err()
+            || writer.write_all(b"\n").is_err()
+            || writer.flush().is_err()
+        {
             break;
         }
     }
@@ -1391,6 +1517,17 @@ pub(crate) fn dispatch_live_op_inprocess(
     dispatch_live_op_internal(Value::String("inprocess".to_owned()), op, payload, live, target)
 }
 
+fn dry_run_requested(payload: &Value) -> bool {
+    payload
+        .get("dryRun")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || payload
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
 fn dispatch_live_op_internal(
     id: Value,
     op: &str,
@@ -1398,6 +1535,32 @@ fn dispatch_live_op_internal(
     live: &LiveState,
     target: &RpcTarget<'_>,
 ) -> Value {
+    if dry_run_requested(payload)
+        && matches!(
+            op,
+            "live.ui.navigate"
+                | "live.ui.gpu"
+                | "live.ui.toast"
+                | "live.ui.follow"
+                | "live.workspace.open"
+                | "live.notify"
+        )
+    {
+        if op == "live.workspace.open"
+            && payload
+                .get("workspace")
+                .and_then(Value::as_str)
+                .is_none_or(|p| p.trim().is_empty())
+        {
+            return err_reply(id, "workspace path is required");
+        }
+        return ok_reply(
+            id,
+            serde_json::json!({
+                "dryRun": true, "op": op, "mutates": true, "normalizedPayload": payload,
+            }),
+        );
+    }
     match op {
         "live.ping" | "live.status" => {
             let status = live.status_snapshot();
@@ -1847,20 +2010,11 @@ fn handle_live_rpc_with_ws(
         .get("follow")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let dry_run = payload
-        .get("dryRun")
-        .or_else(|| payload.get("dry_run"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dry_run = dry_run_requested(payload);
     let confirm = payload
         .get("confirm")
         .or_else(|| payload.get("yes"))
         .and_then(Value::as_bool);
-    let enforce_confirm = payload
-        .get("enforceConfirm")
-        .or_else(|| payload.get("enforce_confirm"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let actor = actor_from(payload);
 
     let top_ws = payload
@@ -1895,7 +2049,7 @@ fn handle_live_rpc_with_ws(
             }),
         );
     }
-    if spec.destructive && (enforce_confirm || confirm == Some(false)) && confirm != Some(true) {
+    if spec.destructive && confirm != Some(true) {
         return err_reply_detail(
             id,
             ErrorDetail {
@@ -1940,7 +2094,9 @@ fn handle_live_rpc_with_ws(
         Ok(result) => {
             if spec.canonical == "workspace.init" {
                 if let Some(ws) = normalized.get("workspace").and_then(Value::as_str) {
-                    let _ = target.persist_workspace_selection(PathBuf::from(ws));
+                    if let Err(error) = target.persist_workspace_selection(PathBuf::from(ws)) {
+                        return err_reply(id, error);
+                    }
                 }
             }
             let post_query = derive_target_query(spec.canonical, &normalized, Some(&result))
@@ -2195,7 +2351,10 @@ fn resolve_batch_refs_inner(
                         out.push_str(&value_to_scalar_str(&resolved, expr)?);
                         i = end;
                     } else {
-                        return Err(batch_ref_err(format!("malformed batch reference near '{}'", &tail[..tail.len().min(32)])));
+                        return Err(batch_ref_err(format!(
+                            "malformed batch reference near '{}'",
+                            tail.chars().take(32).collect::<String>()
+                        )));
                     }
                 } else if let Some(ch) = tail.chars().next() {
                     out.push(ch);
@@ -2240,17 +2399,10 @@ fn handle_live_batch(id: Value, payload: &Value, live: &LiveState, target: &RpcT
         .or_else(|| payload.get("stop_on_error"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let batch_dry_run = payload
-        .get("dryRun")
-        .or_else(|| payload.get("dry_run"))
-        .and_then(Value::as_bool);
+    let batch_dry_run = dry_run_requested(payload);
     let batch_confirm = payload
         .get("confirm")
         .or_else(|| payload.get("yes"))
-        .and_then(Value::as_bool);
-    let batch_enforce_confirm = payload
-        .get("enforceConfirm")
-        .or_else(|| payload.get("enforce_confirm"))
         .and_then(Value::as_bool);
     let batch_workspace = payload
         .get("workspace")
@@ -2282,14 +2434,8 @@ fn handle_live_batch(id: Value, payload: &Value, live: &LiveState, target: &RpcT
                 if let Some(f) = item.get("follow") {
                     rpc_wrap.insert("follow".to_owned(), f.clone());
                 }
-                if let Some(dr) = item.get("dryRun").or_else(|| item.get("dry_run")).and_then(Value::as_bool).or(batch_dry_run) {
-                    rpc_wrap.insert("dryRun".to_owned(), Value::Bool(dr));
-                }
                 if let Some(cf) = item.get("confirm").or_else(|| item.get("yes")).and_then(Value::as_bool).or(batch_confirm) {
                     rpc_wrap.insert("confirm".to_owned(), Value::Bool(cf));
-                }
-                if let Some(ec) = item.get("enforceConfirm").or_else(|| item.get("enforce_confirm")).and_then(Value::as_bool).or(batch_enforce_confirm) {
-                    rpc_wrap.insert("enforceConfirm".to_owned(), Value::Bool(ec));
                 }
                 let actor_val = item
                     .get("actor")
@@ -2302,14 +2448,8 @@ fn handle_live_batch(id: Value, payload: &Value, live: &LiveState, target: &RpcT
                 if !merged.contains_key("actor") {
                     merged.insert("actor".to_owned(), Value::String(default_actor.clone()));
                 }
-                if let Some(dr) = batch_dry_run {
-                    merged.entry("dryRun").or_insert(Value::Bool(dr));
-                }
                 if let Some(cf) = batch_confirm {
                     merged.entry("confirm").or_insert(Value::Bool(cf));
-                }
-                if let Some(ec) = batch_enforce_confirm {
-                    merged.entry("enforceConfirm").or_insert(Value::Bool(ec));
                 }
                 Value::Object(merged)
             } else {
@@ -2335,7 +2475,7 @@ fn handle_live_batch(id: Value, payload: &Value, live: &LiveState, target: &RpcT
             Value::Object(cloned)
         };
 
-        let resolved_payload = match resolve_batch_refs(&sub_payload, &results) {
+        let mut resolved_payload = match resolve_batch_refs(&sub_payload, &results) {
             Ok(p) => p,
             Err(detail) => {
                 let reply = err_reply_detail(sub_id, detail);
@@ -2348,13 +2488,18 @@ fn handle_live_batch(id: Value, payload: &Value, live: &LiveState, target: &RpcT
             }
         };
 
+        let dry_run =
+            batch_dry_run || dry_run_requested(item) || dry_run_requested(&resolved_payload);
+        resolved_payload["dryRun"] = Value::Bool(dry_run);
         let reply = match sub_op {
-            "live.ui.navigate" => handle_ui_navigate(sub_id.clone(), &resolved_payload, live, target),
-            "live.ui.gpu" => handle_ui_gpu(sub_id.clone(), &resolved_payload, live, target),
-            "live.ui.toast" => handle_ui_toast(sub_id.clone(), &resolved_payload, live, target),
-            "live.ui.follow" => handle_ui_follow(sub_id.clone(), &resolved_payload, live, target),
-            "live.workspace.open" => handle_workspace_open(sub_id.clone(), &resolved_payload, live, target),
-            "live.notify" => handle_live_notify(sub_id.clone(), &resolved_payload, live, target),
+            "live.ui.navigate"
+            | "live.ui.gpu"
+            | "live.ui.toast"
+            | "live.ui.follow"
+            | "live.workspace.open"
+            | "live.notify" => {
+                dispatch_live_op_internal(sub_id.clone(), sub_op, &resolved_payload, live, target)
+            }
             "live.rpc" => handle_live_rpc_with_ws(
                 sub_id.clone(),
                 &resolved_payload,
@@ -2644,7 +2789,7 @@ fn derive_target_query(method: &str, payload: &Value, result: Option<&Value>) ->
     None
 }
 
-fn redact_rpc_payload_for_preview(method: &str, payload: &Value) -> Value {
+pub(crate) fn redact_rpc_payload_for_preview(method: &str, payload: &Value) -> Value {
     let mut cloned = payload.clone();
     if let Some(obj) = cloned.as_object_mut() {
         if method == "secrets.set" && obj.contains_key("value") {
@@ -2898,8 +3043,389 @@ mod tests {
         let prefs = Mutex::new(crate::WorkspacePreference {
             workspace: Some(PathBuf::from("/tmp/df-test-ws")),
             recent_workspaces: vec![PathBuf::from("/tmp/df-test-ws")],
+            ..crate::WorkspacePreference::default()
         });
         (live, prefs)
+    }
+
+    #[test]
+    fn dry_run_live_ops_and_batch_never_touch_workspace_or_publish_state() {
+        let (live, prefs) = test_live_and_prefs();
+        let handler =
+            |_: &str, _: &Value| -> Result<Value, String> { panic!("dry run reached sidecar") };
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+        let missing = std::env::temp_dir().join(format!("df-dry-run-{}", Uuid::new_v4()));
+        let before = prefs.lock().unwrap().workspace.clone();
+        let ops = vec![
+            serde_json::json!({"op":"live.workspace.open", "payload":{"workspace":missing, "init":true, "dryRun":false}}),
+            serde_json::json!({"op":"live.ui.navigate", "payload":{"route":"studio", "dry_run":false}}),
+            serde_json::json!({"op":"live.ui.gpu", "payload":{"action":"on"}}),
+            serde_json::json!({"op":"live.ui.follow", "payload":{"enabled":false}}),
+            serde_json::json!({"op":"live.ui.toast", "payload":{"message":"preview"}}),
+            serde_json::json!({"op":"live.notify", "payload":{"method":"job.submit"}}),
+            serde_json::json!({"method":"workspace.init", "payload":{"workspace":missing}, "dryRun":false}),
+            serde_json::json!({"op":"live.rpc", "payload":{"method":"secrets.set", "payload":{"slot":"hf_token", "value":"private-value"}, "dryRun":false}}),
+        ];
+        for step in &ops {
+            let mut payload = step["payload"].clone();
+            if let Some(method) = step.get("method") {
+                payload = serde_json::json!({"method":method, "payload":payload});
+            }
+            payload["dryRun"] = Value::Bool(true);
+            let reply = dispatch_live_op_inprocess(
+                step["op"].as_str().unwrap_or("live.rpc"),
+                &payload,
+                &live,
+                &target,
+            );
+            assert_eq!(reply["result"]["dryRun"], true, "{reply}");
+        }
+        for alias in ["dryRun", "dry_run"] {
+            let mut batch = serde_json::json!({"ops":ops});
+            batch[alias] = Value::Bool(true);
+            let reply = handle_live_batch(Value::Null, &batch, &live, &target);
+            assert_eq!(reply["result"]["allOk"], true, "{reply}");
+            for result in reply["result"]["results"].as_array().unwrap() {
+                assert_eq!(result["result"]["dryRun"], true, "{result}");
+                assert!(!result.to_string().contains("private-value"));
+            }
+        }
+        assert!(!missing.exists());
+        assert_eq!(prefs.lock().unwrap().workspace, before);
+        assert!(live.inner.lock().unwrap().recent_events.is_empty());
+        assert_eq!(live.status_snapshot().active_route, "home");
+        assert!(live.status_snapshot().auto_follow);
+    }
+
+    #[test]
+    fn step_dry_run_is_honored_when_batch_is_not_dry() {
+        let (live, prefs) = test_live_and_prefs();
+        let handler =
+            |_: &str, _: &Value| -> Result<Value, String> { panic!("dry step reached sidecar") };
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+        let reply = handle_live_batch(
+            Value::Null,
+            &serde_json::json!({
+                "dryRun":false, "ops":[
+                    {"method":"workspace.init", "payload":{"workspace":"/not-created"}, "dry_run":true},
+                    {"op":"live.ui.follow", "dryRun":true, "payload":{"enabled":false}},
+                    {"op":"live.rpc", "payload":{"method":"workspace.init", "payload":{"workspace":"/not-created"}, "dryRun":true}}
+                ]
+            }),
+            &live,
+            &target,
+        );
+        assert_eq!(reply["result"]["allOk"], true, "{reply}");
+        assert!(live.status_snapshot().auto_follow);
+    }
+
+    #[test]
+    fn malformed_batch_reference_preview_is_utf8_safe() {
+        let input = format!("prefix $steps[{}", "界".repeat(40));
+        let error = resolve_batch_refs(&Value::String(input), &[]).unwrap_err();
+        assert_eq!(error.code, "DF_BATCH_REF");
+        assert!(error.message.contains("malformed batch reference"));
+    }
+
+    #[test]
+    fn idle_disconnected_subscription_releases_client_capacity_without_events() {
+        let live = LiveState::default();
+        let guard = ClientGuard::acquire(&live.active_clients, MAX_LIVE_CLIENTS).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let _guard = guard;
+            forward_subscription_events(receiver, &mut Vec::new(), || true);
+            drop(_guard);
+            done.send(()).unwrap();
+        });
+        // Keep the broadcaster alive and silent, as in the leaking watcher case.
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(live.active_clients.load(Ordering::SeqCst), 0);
+        assert!(sender.send("event".to_owned()).is_err());
+    }
+
+    #[test]
+    fn destructive_rpc_and_batch_require_explicit_confirmation_regardless_of_enforcement_flags() {
+        let (live, prefs) = test_live_and_prefs();
+        let calls = AtomicUsize::new(0);
+        let handler = |_: &str, _: &Value| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::json!({}))
+        };
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+        for flags in [
+            serde_json::json!({}),
+            serde_json::json!({"enforceConfirm": false}),
+            serde_json::json!({"enforce_confirm": false}),
+            serde_json::json!({"confirm": false}),
+            serde_json::json!({"confirm": "true"}),
+            serde_json::json!({"confirm": null}),
+        ] {
+            let mut rpc =
+                serde_json::json!({"method": "plugin.remove", "payload": {"plugin_id": "demo"}});
+            rpc.as_object_mut()
+                .unwrap()
+                .extend(flags.as_object().unwrap().clone());
+            let request = |op: &str, payload: Value| {
+                serde_json::json!({
+                    "protocol": LIVE_PROTOCOL, "token": "secret-test-token-123", "op": op, "payload": payload
+                })
+            };
+            let denied = handle_live_request(&request("live.rpc", rpc.clone()), &live, &target);
+            assert_eq!(denied["errorDetail"]["code"], "DF_CONFIRM_REQUIRED");
+            assert_eq!(denied["errorDetail"]["exitCode"], 10);
+            for step in [
+                rpc.clone(),
+                serde_json::json!({"op": "live.rpc", "payload": rpc}),
+            ] {
+                let denied = handle_live_request(
+                    &request(
+                        "live.batch",
+                        serde_json::json!({
+                            "ops": [step], "enforceConfirm": false
+                        }),
+                    ),
+                    &live,
+                    &target,
+                );
+                assert_eq!(denied["result"]["allOk"], false);
+                assert_eq!(
+                    denied["result"]["results"][0]["errorDetail"]["code"],
+                    "DF_CONFIRM_REQUIRED"
+                );
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let approved = handle_live_rpc(
+            Value::Null,
+            &serde_json::json!({
+                "method": "plugin.remove", "payload": {"plugin_id": "demo"}, "confirm": true
+            }),
+            &live,
+            &target,
+        );
+        assert_eq!(approved["ok"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn test_socket_client(
+        live: Arc<LiveState>,
+        timeout: Duration,
+    ) -> (TcpStream, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let pending = ClientGuard::acquire(&live.pending_clients, MAX_PENDING_CLIENTS).unwrap();
+        let deadline = Instant::now() + timeout;
+        let handle = thread::spawn(move || {
+            let prefs = Mutex::new(crate::WorkspacePreference::default());
+            let handler = |_: &str, _: &Value| Ok(serde_json::json!({}));
+            let target = RpcTarget::Mock {
+                preferences: &prefs,
+                handler: &handler,
+            };
+            serve_client_stream(server, &live, &target, pending, deadline);
+        });
+        (client, handle)
+    }
+
+    #[test]
+    fn unauthenticated_idle_and_trickled_connections_expire() {
+        for trickle in [false, true] {
+            let live = Arc::new(test_live_and_prefs().0);
+            let (mut client, server) =
+                test_socket_client(Arc::clone(&live), Duration::from_millis(200));
+            let start = Instant::now();
+            let writer = if trickle {
+                let mut socket = client.try_clone().unwrap();
+                Some(thread::spawn(move || {
+                    for _ in 0..50 {
+                        if socket.write_all(b" ").is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }))
+            } else {
+                None
+            };
+            let mut byte = [0];
+            match client.read(&mut byte) {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                result => panic!("expected closed unauthenticated socket, got {result:?}"),
+            }
+            assert!(start.elapsed() < Duration::from_secs(1));
+            server.join().unwrap();
+            if let Some(writer) = writer {
+                writer.join().unwrap();
+            }
+            assert_eq!(live.pending_clients.load(Ordering::SeqCst), 0);
+            assert_eq!(live.active_clients.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn idle_tcp_subscriber_disconnect_releases_client_guard() {
+        let live = Arc::new(test_live_and_prefs().0);
+        let (mut client, server) = test_socket_client(Arc::clone(&live), Duration::from_secs(2));
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        write_json_line(
+            &mut client,
+            &serde_json::json!({
+                "protocol": LIVE_PROTOCOL, "token":"secret-test-token-123", "op":"live.subscribe"
+            }),
+        )
+        .unwrap();
+        let mut ack = String::new();
+        reader.read_line(&mut ack).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&ack).unwrap()["type"],
+            "subscribed"
+        );
+        assert_eq!(live.active_clients.load(Ordering::SeqCst), 1);
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            server.join().unwrap();
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(live.active_clients.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn authentication_promotes_capacity_and_clears_handshake_deadline() {
+        let live = Arc::new(test_live_and_prefs().0);
+        let (mut client, server) =
+            test_socket_client(Arc::clone(&live), Duration::from_millis(200));
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let ping = serde_json::json!({"protocol": LIVE_PROTOCOL, "token": "secret-test-token-123", "op": "live.ping"});
+        for _ in 0..2 {
+            write_json_line(&mut client, &ping).unwrap();
+            let mut response = String::new();
+            reader.read_line(&mut response).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap()["ok"],
+                true
+            );
+            assert_eq!(live.pending_clients.load(Ordering::SeqCst), 0);
+            assert_eq!(live.active_clients.load(Ordering::SeqCst), 1);
+            thread::sleep(Duration::from_millis(250));
+        }
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.join().unwrap();
+        assert_eq!(live.active_clients.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn authentication_deadline_does_not_slide_on_progress() {
+        let start = Instant::now();
+        let deadline = start + AUTH_HANDSHAKE_TIMEOUT;
+        assert_eq!(
+            remaining_auth_timeout(deadline, start).unwrap(),
+            AUTH_HANDSHAKE_TIMEOUT
+        );
+        assert_eq!(
+            remaining_auth_timeout(deadline, start + Duration::from_secs(2)).unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            remaining_auth_timeout(deadline, deadline)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            remaining_auth_timeout(deadline, deadline + Duration::from_nanos(1))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn pending_and_authenticated_capacity_are_independent_and_released() {
+        let live = LiveState::default();
+        let pending: Vec<_> = (0..MAX_PENDING_CLIENTS)
+            .map(|_| ClientGuard::acquire(&live.pending_clients, MAX_PENDING_CLIENTS).unwrap())
+            .collect();
+        assert!(ClientGuard::acquire(&live.pending_clients, MAX_PENDING_CLIENTS).is_none());
+        assert_eq!(live.active_clients.load(Ordering::SeqCst), 0);
+        let active: Vec<_> = (0..MAX_LIVE_CLIENTS)
+            .map(|_| ClientGuard::acquire(&live.active_clients, MAX_LIVE_CLIENTS).unwrap())
+            .collect();
+        assert!(ClientGuard::acquire(&live.active_clients, MAX_LIVE_CLIENTS).is_none());
+        drop(pending);
+        assert_eq!(live.pending_clients.load(Ordering::SeqCst), 0);
+        assert_eq!(live.active_clients.load(Ordering::SeqCst), MAX_LIVE_CLIENTS);
+        drop(active);
+        assert_eq!(live.active_clients.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cli_workspace_open_and_init_clear_dependent_selections_atomically() {
+        let root = std::env::temp_dir().join(format!("df-live-selection-{}", Uuid::new_v4()));
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let file = root.join("source.txt");
+        fs::write(&file, "source").unwrap();
+        let (live, prefs) = test_live_and_prefs();
+        let handler = |_: &str, _: &Value| Ok(serde_json::json!({"state": "valid"}));
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+        for (op, payload) in [
+            ("live.workspace.open", serde_json::json!({"workspace": b})),
+            (
+                "live.rpc",
+                serde_json::json!({"method": "workspace.init", "payload": {"workspace": b}}),
+            ),
+        ] {
+            {
+                let mut pref = prefs.lock().unwrap();
+                crate::record_recent_workspace(&mut pref, a.clone());
+                let identity = crate::workspace_identity(&pref).unwrap();
+                crate::select_source_for_workspace(
+                    &mut pref,
+                    &identity,
+                    crate::validate_source_selection(&file).unwrap(),
+                )
+                .unwrap();
+                pref.selections.dropped_file = Some(file.clone());
+                pref.selections.export_destination = Some(root.join("exports"));
+            }
+            let result = handle_live_request(
+                &serde_json::json!({
+                    "protocol": LIVE_PROTOCOL, "token": "secret-test-token-123", "op": op, "payload": payload
+                }),
+                &live,
+                &target,
+            );
+            assert_eq!(result["ok"], true);
+            let pref = prefs.lock().unwrap();
+            assert_eq!(pref.workspace.as_ref(), Some(&b));
+            assert!(pref.selections.source.is_none());
+            assert!(pref.selections.dropped_file.is_none());
+            assert!(pref.selections.export_destination.is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3027,7 +3553,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_lists_all_routes_and_64_rpc_methods() {
+    fn schema_lists_all_routes_and_all_rpc_methods() {
         let doc = schema_document();
         let methods = doc["methods"].as_array().unwrap();
         assert_eq!(methods.len(), RPC_METHODS.len());
@@ -3494,6 +4020,7 @@ mod tests {
             Mutex::new(crate::WorkspacePreference {
                 workspace: Some(PathBuf::from("/tmp/ws-hotfix")),
                 recent_workspaces: Vec::new(),
+                ..crate::WorkspacePreference::default()
             }),
         );
         let seen = Mutex::new(Vec::<(String, Value)>::new());
@@ -3609,6 +4136,32 @@ mod tests {
         assert_eq!(dry["result"]["normalizedPayload"]["slot"], "ssh_key:default");
         assert_eq!(dry["result"]["normalizedPayload"]["value"], "[REDACTED]");
         assert!(!dry.to_string().contains("super-secret-key"));
+        assert!(seen.lock().unwrap().is_empty());
+
+        let hf_dry = handle_live_request(
+            &serde_json::json!({
+                "protocol": LIVE_PROTOCOL,
+                "id": "sec-dry-2",
+                "token": "secret-test-token-123",
+                "op": "live.rpc",
+                "payload": {
+                    "method": "studio.hf.auth",
+                    "payload": {
+                        "workspace": "/tmp/ws",
+                        "action": "set",
+                        "token": "hf_super_secret_token_123"
+                    },
+                    "dryRun": true
+                }
+            }),
+            &live,
+            &target,
+        );
+        assert_eq!(hf_dry["ok"], true);
+        assert_eq!(hf_dry["result"]["dryRun"], true);
+        assert_eq!(hf_dry["result"]["normalizedPayload"]["action"], "set");
+        assert_eq!(hf_dry["result"]["normalizedPayload"]["token"], "[REDACTED]");
+        assert!(!hf_dry.to_string().contains("hf_super_secret_token_123"));
         assert!(seen.lock().unwrap().is_empty());
     }
 }

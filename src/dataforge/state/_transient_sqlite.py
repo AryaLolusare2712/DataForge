@@ -18,7 +18,9 @@ def transient_sqlite() -> Iterator[sqlite3.Connection]:
     connection: sqlite3.Connection | None = None
     try:
         connection = sqlite3.connect(str(root / "scratch.sqlite"), isolation_level=None)
+        connection.execute("BEGIN")
         yield connection
+        connection.commit()
     finally:
         if connection is not None:
             connection.close()

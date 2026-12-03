@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from .models import require_text
@@ -15,8 +15,30 @@ MAX_LIVE_TELEMETRY_EVENTS = 50
 EXPORT_DIRECT_DOWNLOAD_CAP_BYTES = 512 * 1024 * 1024
 EXPORT_STREAM_DOWNLOAD_CAP_BYTES = 4 * 1024 * 1024 * 1024
 LARGE_ARTIFACT_GUIDANCE_THRESHOLD_BYTES = 1024 * 1024 * 1024
+_RESULT_EVENT_STAGES = (
+    "training_completed", "steering_extracted", "model_exported", "weights_baked",
+    "comparison_completed", "adapter_comparison_completed",
+)
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def append_telemetry_event(events: list[dict[str, Any]], event: Mapping[str, Any]) -> None:
+    """Keep recent progress and the latest result of each computation separately."""
+    stage = event.get("stage")
+    if stage in _RESULT_EVENT_STAGES:
+        events[:] = [item for item in events if item.get("stage") != stage]
+    events.append(dict(event))
+    progress = [i for i, item in enumerate(events) if item.get("stage") not in _RESULT_EVENT_STAGES]
+    if len(progress) > MAX_LIVE_TELEMETRY_EVENTS:
+        del events[progress[0]]
+
+
+def bounded_telemetry_events(events: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    history: list[dict[str, Any]] = []
+    for event in events:
+        append_telemetry_event(history, event)
+    return history
 
 
 def format_dataforge_event(stage: str, **fields: Any) -> str:

@@ -10,7 +10,7 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any
 
-from ._common import canonical_json, normalize_text, safe_extensions, table_content
+from ._common import _pdf_image_evidence, canonical_json, normalize_text, safe_extensions, table_content
 from .config import DocumentParseConfig
 from .errors import (
     BackendOCRRequired,
@@ -353,20 +353,3 @@ def _table_from_item(item: object, fallback: str) -> str:
 def _item_extensions(item: object) -> dict[str, Any]:
     value = getattr(item, "self_ref", None)
     return {"backend_ref": str(value)} if value is not None else {}
-
-
-def _pdf_image_evidence(document_path: Path) -> bool:
-    marker = b"/Subtype /Image"
-    carry = b""
-    try:
-        with document_path.open("rb") as stream:
-            while True:
-                chunk = stream.read(1024 * 1024)
-                if not chunk:
-                    return False
-                window = carry + chunk
-                if marker in window:
-                    return True
-                carry = window[-(len(marker) - 1) :]
-    except OSError:
-        return False

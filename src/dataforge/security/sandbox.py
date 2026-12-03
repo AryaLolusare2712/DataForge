@@ -68,6 +68,8 @@ _SECRET_ENV_KEY_RE = re.compile(
 
 # Linux Landlock constants (Linux 5.13+ ABI v1/v2/v3, x86_64 & aarch64 syscall numbers 444..446)
 _PR_SET_NO_NEW_PRIVS = 38
+_CLONE_NEWUSER = 0x10000000
+_CLONE_NEWNET = 0x40000000
 _SYS_LANDLOCK_CREATE_RULESET = 444
 _SYS_LANDLOCK_ADD_RULE = 445
 _SYS_LANDLOCK_RESTRICT_SELF = 446
@@ -156,6 +158,7 @@ class SandboxPolicy:
     denied_paths: tuple[Path, ...] = ()
     allow_network: bool = False
     mode: str = "auto"  # auto | enforce | off
+    read_workspace: bool = True
 
     def effective_denied_paths(self) -> tuple[Path, ...]:
         home = Path.home()
@@ -241,7 +244,7 @@ def build_macos_seatbelt_profile(
     read_paths = _expand_unique_paths(
         [
             *system_read_roots,
-            policy.workspace_dir,
+            *([policy.workspace_dir] if policy.read_workspace else []),
             *policy.readable_dirs,
             *policy.writable_dirs,
             *_python_prefix_roots(executable_paths),
@@ -275,6 +278,40 @@ def build_macos_seatbelt_profile(
             lines.append(f"  (subpath {_sbpl_literal(p)})")
         lines.append(")")
     return "\n".join(lines) + "\n"
+
+
+def _linux_allowed_paths(paths: Sequence[Path], denied_paths: Sequence[Path]) -> tuple[Path, ...]:
+    """Split ancestor grants; new output files require a subdirectory without denied children."""
+    denied = tuple(path.resolve() for path in denied_paths)
+    allowed: list[Path] = []
+    visited: set[Path] = set()
+
+    def visit(path: Path) -> None:
+        path = path.resolve()
+        if path in visited or any(path.is_relative_to(item) for item in denied):
+            return
+        visited.add(path)
+        if any(item.is_relative_to(path) for item in denied):
+            if path.is_dir():
+                for child in path.iterdir():
+                    visit(child)
+        else:
+            allowed.append(path)
+
+    for path in paths:
+        visit(path)
+    return tuple(allowed)
+
+
+def _isolate_linux_network() -> bool:
+    """Enter an empty network namespace, falling back to userns+netns when unprivileged."""
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        if int(libc.unshare(ctypes.c_int(_CLONE_NEWNET))) == 0:
+            return True
+        return int(libc.unshare(ctypes.c_int(_CLONE_NEWUSER | _CLONE_NEWNET))) == 0
+    except (OSError, AttributeError):
+        return False
 
 
 def apply_linux_landlock(
@@ -359,20 +396,20 @@ def apply_linux_landlock(
             Path("/dev"),
             Path("/proc"),
             *_python_prefix_roots(executable_paths),
-            policy.workspace_dir,
+            *([policy.workspace_dir] if policy.read_workspace else []),
             *policy.readable_dirs,
         ]
     )
     write_roots = _expand_unique_paths(list(policy.writable_dirs))
     dev_rw = (Path("/dev/null"), Path("/dev/zero"), Path("/dev/tty"))
 
-    def _add_path_rule(target: Path, dir_mask: int, file_mask: int) -> None:
+    def _add_path_rule(target: Path, dir_mask: int, file_mask: int) -> bool:
         if not target.exists():
-            return
+            return True
         try:
             fd = os.open(str(target), o_path)
         except OSError:
-            return
+            return True  # Omitting an inaccessible allow rule only reduces access.
         try:
             is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
             access_mask = dir_mask if is_dir else file_mask
@@ -380,23 +417,26 @@ def apply_linux_landlock(
                 allowed_access=access_mask,
                 parent_fd=fd,
             )
-            libc.syscall(
-                ctypes.c_long(_SYS_LANDLOCK_ADD_RULE),
-                ctypes.c_int(ruleset_fd),
-                ctypes.c_uint32(_LANDLOCK_RULE_PATH_BENEATH),
-                ctypes.byref(path_attr),
-                ctypes.c_uint32(0),
-            )
+            return int(
+                libc.syscall(
+                    ctypes.c_long(_SYS_LANDLOCK_ADD_RULE),
+                    ctypes.c_int(ruleset_fd),
+                    ctypes.c_uint32(_LANDLOCK_RULE_PATH_BENEATH),
+                    ctypes.byref(path_attr),
+                    ctypes.c_uint32(0),
+                )
+            ) == 0
         finally:
             os.close(fd)
 
     try:
-        for rp in read_roots:
-            _add_path_rule(rp, _LANDLOCK_READ_MASK, _LANDLOCK_FILE_READ_MASK)
-        for wp in write_roots:
-            _add_path_rule(wp, write_dir_mask, write_file_mask)
-        for dp in dev_rw:
-            _add_path_rule(dp, write_dir_mask, write_file_mask)
+        denied = policy.effective_denied_paths()
+        for rp in _linux_allowed_paths(read_roots, denied):
+            if not _add_path_rule(rp, _LANDLOCK_READ_MASK, _LANDLOCK_FILE_READ_MASK):
+                return False
+        for wp in _linux_allowed_paths((*write_roots, *dev_rw), denied):
+            if not _add_path_rule(wp, write_dir_mask, write_file_mask):
+                return False
         rc = int(
             libc.syscall(
                 ctypes.c_long(_SYS_LANDLOCK_RESTRICT_SELF),
@@ -405,6 +445,8 @@ def apply_linux_landlock(
             )
         )
         return rc == 0
+    except (OSError, RuntimeError):
+        return False
     finally:
         if isinstance(libc, ctypes.CDLL):
             with contextlib.suppress(OSError):
@@ -420,6 +462,8 @@ def prepare_sandboxed_command(
     """Wrap a subprocess argv/preexec with the host OS kernel sandbox when enabled."""
     argv = [str(part) for part in command]
     mode = str(os.environ.get("DATAFORGE_SANDBOX_MODE") or policy.mode or "auto").strip().lower()
+    if policy.mode == "enforce":
+        mode = "enforce"
     writable_strs = [str(p) for p in _expand_unique_paths(list(policy.writable_dirs))]
     exe_paths = [Path(argv[0])] if argv else []
     exe_paths.extend(extra_executable_paths)
@@ -476,20 +520,29 @@ def prepare_sandboxed_command(
             raise RuntimeError("DATAFORGE_SANDBOX_MODE=enforce: /usr/bin/sandbox-exec not found")
 
     if sys.platform.startswith("linux"):
+        status = {
+            "engine": "linux_landlock",
+            "enforced": False,
+            "network_isolated": policy.allow_network,
+            "allow_network": policy.allow_network,
+            "writable_roots": writable_strs,
+        }
+
         def _linux_preexec() -> None:
+            if not policy.allow_network:
+                net_ok = _isolate_linux_network()
+                status["network_isolated"] = net_ok
+                if not net_ok and mode == "enforce":
+                    raise RuntimeError("Linux network isolation enforcement failed")
             ok = apply_linux_landlock(policy, executable_paths=exe_paths)
-            if not ok and mode == "enforce":
-                raise RuntimeError("DATAFORGE_SANDBOX_MODE=enforce: Linux Landlock enforcement failed")
+            if not ok:
+                raise RuntimeError("Linux Landlock enforcement failed")
+            status["enforced"] = True
 
         return SandboxedLaunch(
             argv=argv,
             preexec_fn=_linux_preexec,
-            status={
-                "engine": "linux_landlock",
-                "enforced": True,
-                "allow_network": policy.allow_network,
-                "writable_roots": writable_strs,
-            },
+            status=status,
         )
 
     if mode == "enforce":

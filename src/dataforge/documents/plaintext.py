@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -188,17 +189,13 @@ def _iter_decoded_lines(document_path: Path) -> Iterator[str]:
             if not chunk:
                 break
             pending += decoder.decode(chunk, final=False)
-            while True:
-                positions = [position for position in (pending.find("\n"), pending.find("\r")) if position >= 0]
-                if not positions:
+            start = 0
+            for match in re.finditer(r"\r\n|[\r\n]", pending):
+                if match.group() == "\r" and match.end() == len(pending):
                     break
-                position = min(positions)
-                separator = pending[position]
-                if separator == "\r" and position + 1 == len(pending):
-                    break
-                width = 2 if separator == "\r" and pending[position + 1 : position + 2] == "\n" else 1
-                line, pending = pending[:position], pending[position + width :]
-                yield line
+                yield pending[start:match.start()]
+                start = match.end()
+            pending = pending[start:]
         pending += decoder.decode(b"", final=True)
         if pending.endswith("\r"):
             yield pending[:-1]

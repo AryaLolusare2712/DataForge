@@ -27,8 +27,8 @@ def _add_config_options(parser: argparse.ArgumentParser) -> None:
 
 def _add_workflow_options(parser: argparse.ArgumentParser, *, runtime: bool = False) -> None:
     parser.add_argument("--workspace", type=Path, required=True)
-    parser.add_argument("--state-db", help="M1 SQLite state database override")
-    parser.add_argument("--artifact-root", help="local ArtifactStore root override")
+    parser.add_argument("--state-db", default=argparse.SUPPRESS, help="M1 SQLite state database override")
+    parser.add_argument("--artifact-root", default=argparse.SUPPRESS, help="local ArtifactStore root override")
     if runtime:
         parser.add_argument(
             "--document-policy",
@@ -399,6 +399,18 @@ def _workflow_command(args: argparse.Namespace, json_output: bool) -> int:
         else:
             data = export_workspace(**paths, run_id=args.run_id, output=args.output)
         report = DiagnosticReport.build(command, data=data)
+    except Exception as exc:  # noqa: BLE001 - workflow errors are reported without payload/path text
+        code = getattr(exc, "diagnostic_code", None) or getattr(exc, "code", None) or "DF099"
+        try:
+            finding = make_finding(str(code))
+        except ValueError:
+            finding = make_finding("DF099", evidence={"exception_type": type(exc).__name__})
+        run_id = getattr(exc, "run_id", None)
+        data = {"run_id": run_id, "state": getattr(exc, "run_state", "FAILED")} if isinstance(run_id, str) else None
+        report = DiagnosticReport.build(command, data=data, findings=(finding,))
+        return _render(report, json_output)
+
+    try:
         from .live_client import notify_live_best_effort
 
         route_map = {
@@ -416,15 +428,8 @@ def _workflow_command(args: argparse.Namespace, json_output: bool) -> int:
             summary=f"CLI {command}",
             enabled=not bool(getattr(args, "no_live", False)),
         )
-    except Exception as exc:  # noqa: BLE001 - workflow errors are reported without payload/path text
-        code = getattr(exc, "diagnostic_code", None) or getattr(exc, "code", None) or "DF099"
-        try:
-            finding = make_finding(str(code))
-        except ValueError:
-            finding = make_finding("DF099", evidence={"exception_type": type(exc).__name__})
-        run_id = getattr(exc, "run_id", None)
-        data = {"run_id": run_id, "state": "FAILED"} if isinstance(run_id, str) else None
-        report = DiagnosticReport.build(command, data=data, findings=(finding,))
+    except Exception:  # noqa: BLE001 - notification must not replace a successful workflow result
+        pass
     return _render(report, json_output)
 
 
@@ -470,7 +475,7 @@ def _m11_profile_command(args: argparse.Namespace, json_output: bool) -> int:
         except ValueError:
             finding = make_finding("DF099", evidence={"exception_type": type(exc).__name__})
         run_id = getattr(exc, "run_id", None)
-        data = {"run_id": run_id, "state": "FAILED"} if isinstance(run_id, str) else None
+        data = {"run_id": run_id, "state": getattr(exc, "run_state", "FAILED")} if isinstance(run_id, str) else None
         report = DiagnosticReport.build(
             f"dataset {args.dataset_command}", data=data, findings=(finding,)
         )

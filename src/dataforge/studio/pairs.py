@@ -7,9 +7,11 @@ import hashlib
 import json
 import re
 import stat
+import tempfile
 import unicodedata
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -150,16 +152,15 @@ def _workspace_review_service(workspace: Path) -> DatasetReviewService:
     )
 
 
-def read_dataset_export_rows(
+@contextmanager
+def _dataset_export_rows(
     workspace: str | Path,
     manifest_artifact_id: str,
     *,
-    splits: tuple[str, ...] = ("train", "validation", "test"),
-    max_rows: int = 2000,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Read full untruncated input/output training rows from a DataForge manifest."""
-    ws = Path(workspace)
-    service = _workspace_review_service(ws)
+    splits: tuple[str, ...] = ("train",),
+    max_rows: int | None = None,
+):
+    service = _workspace_review_service(Path(workspace))
     try:
         state, store = service._open()
     except DesktopDataError as exc:
@@ -170,27 +171,25 @@ def read_dataset_export_rows(
         exports = manifest.get("exports")
         if not isinstance(exports, dict):
             raise StudioError("DF475", "Dataset manifest contains no exports section")
-        rows: list[dict[str, Any]] = []
-        for split in splits:
-            split_entry = exports.get(split)
-            if not isinstance(split_entry, dict) or not split_entry.get("artifact_id"):
-                continue
-            ref = ArtifactRef(
-                str(split_entry["artifact_id"]),
-                str(split_entry["content_hash"]),
-            )
-            if not store.exists(ref):
-                raise StudioError("DF476", f"Missing split export artifact for {split}")
-            with store.open(ref) as stream:
-                for raw_line in stream:
-                    text = raw_line.decode("utf-8", errors="strict").strip()
-                    if not text:
-                        continue
-                    row = json.loads(text)
-                    if not isinstance(row, dict):
-                        continue
-                    rows.append(
-                        {
+
+        def rows() -> Iterator[dict[str, Any]]:
+            count = 0
+            for split in splits:
+                split_entry = exports.get(split)
+                if not isinstance(split_entry, dict) or not split_entry.get("artifact_id"):
+                    continue
+                ref = ArtifactRef(str(split_entry["artifact_id"]), str(split_entry["content_hash"]))
+                if not store.exists(ref):
+                    raise StudioError("DF476", f"Missing split export artifact for {split}")
+                with store.open(ref) as stream:
+                    for raw_line in stream:
+                        text = raw_line.decode("utf-8", errors="strict").strip()
+                        if not text:
+                            continue
+                        row = json.loads(text)
+                        if not isinstance(row, dict):
+                            continue
+                        yield {
                             "record_id": str(row.get("id") or row.get("training_record_id") or ""),
                             "split": split,
                             "input": row.get("input"),
@@ -198,14 +197,27 @@ def read_dataset_export_rows(
                             "source_record_id": row.get("source_record_id"),
                             "source_group_id": row.get("source_group_id"),
                         }
-                    )
-                    if len(rows) >= max_rows:
-                        return dataset_id, rows
-        return dataset_id, rows
+                        count += 1
+                        if max_rows is not None and count >= max_rows:
+                            return
+
+        yield dataset_id, rows()
     except DesktopDataError as exc:
         raise StudioError(exc.code, f"Failed to read dataset manifest ({exc.code})") from None
     finally:
         state.close()
+
+
+def read_dataset_export_rows(
+    workspace: str | Path,
+    manifest_artifact_id: str,
+    *,
+    splits: tuple[str, ...] = ("train",),
+    max_rows: int | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Read all train rows by default; other splits and row limits require opt-in."""
+    with _dataset_export_rows(workspace, manifest_artifact_id, splits=splits, max_rows=max_rows) as (dataset_id, rows):
+        return dataset_id, list(rows)
 
 
 def import_pairs_from_dataset(
@@ -279,62 +291,61 @@ def export_unsloth_sft_jsonl(
     ws = Path(workspace)
     resolved_name = dataset_name or manifest_artifact_id or "custom_studio_sft"
     if records is not None:
-        source_rows = list(records)
+        source = nullcontext((resolved_name, iter(records)))
     elif manifest_artifact_id:
-        resolved_dataset_id, source_rows = read_dataset_export_rows(ws, manifest_artifact_id)
-        resolved_name = dataset_name or resolved_dataset_id
+        source = _dataset_export_rows(ws, manifest_artifact_id)
     else:
         raise StudioError("DF618", "Either manifest_artifact_id or records must be provided")
 
-    formatted_lines: list[str] = []
-    for row in source_rows:
-        prompt_val = row.get("input") or row.get("prompt") or row.get("instruction")
-        output_val = row.get("output") or row.get("target") or row.get("response")
-        if not isinstance(prompt_val, str) or not prompt_val.strip():
-            continue
-        if not isinstance(output_val, str) or not output_val.strip():
-            continue
-        messages: list[dict[str, str]] = []
-        if system_prompt.strip():
-            messages.append({"role": "system", "content": system_prompt.strip()})
-        messages.append({"role": "user", "content": prompt_val.strip()})
-        messages.append({"role": "assistant", "content": output_val.strip()})
-        formatted_lines.append(
-            json.dumps(
-                {
-                    "instruction": prompt_val.strip(),
-                    "output": output_val.strip(),
-                    "messages": messages,
-                    "source_record_id": row.get("record_id") or row.get("source_record_id"),
-                },
-                ensure_ascii=False,
-            )
-        )
-
-    if not formatted_lines:
-        raise StudioError(
-            "DF812",
-            "No records with both non-empty input and output were found for Unsloth SFT export. Import an SFT pairs file (.jsonl/.csv/.tsv) or paired dataset.",
-        )
-
     target_dir = Path(output_dir) if output_dir is not None else ws / "studio" / "exports"
-    safe_slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in resolved_name)[:64]
-    out_path = target_dir / f"sft_{safe_slug}.jsonl"
-    body = "\n".join(formatted_lines) + "\n"
-    atomic_write_text(out_path, body)
-    sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    bundle_id = stable_digest(
-        "sft",
-        {"dataset": resolved_name, "sha256": sha256, "count": len(formatted_lines)},
-    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    count = 0
+    digest = hashlib.sha256()
+    try:
+        with source as (resolved_dataset_id, source_rows):
+            resolved_name = dataset_name or resolved_dataset_id
+            safe_slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in resolved_name)[:64]
+            out_path = target_dir / f"sft_{safe_slug}.jsonl"
+            with tempfile.NamedTemporaryFile(mode="wb", dir=target_dir, delete=False) as handle:
+                temp_path = Path(handle.name)
+                for row in source_rows:
+                    if row.get("split") not in (None, "", "train"):
+                        continue
+                    prompt_val = row.get("input") or row.get("prompt") or row.get("instruction")
+                    output_val = row.get("output") or row.get("target") or row.get("response")
+                    if not isinstance(prompt_val, str) or not prompt_val.strip():
+                        continue
+                    if not isinstance(output_val, str) or not output_val.strip():
+                        continue
+                    messages = []
+                    if system_prompt.strip():
+                        messages.append({"role": "system", "content": system_prompt.strip()})
+                    messages.append({"role": "user", "content": prompt_val.strip()})
+                    messages.append({"role": "assistant", "content": output_val.strip()})
+                    encoded = (json.dumps({
+                        "instruction": prompt_val.strip(), "output": output_val.strip(),
+                        "messages": messages,
+                        "source_record_id": row.get("record_id") or row.get("source_record_id"),
+                    }, ensure_ascii=False) + "\n").encode("utf-8")
+                    handle.write(encoded)
+                    digest.update(encoded)
+                    count += 1
+            if not count:
+                raise StudioError(
+                    "DF812",
+                    "No records with both non-empty input and output were found for Unsloth SFT export. Import an SFT pairs file (.jsonl/.csv/.tsv) or paired dataset.",
+                )
+            temp_path.replace(out_path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+    sha256 = digest.hexdigest()
+    bundle_id = stable_digest("sft", {"dataset": resolved_name, "sha256": sha256, "count": count})
     return SftExportBundle(
-        bundle_id=bundle_id,
-        dataset_name=resolved_name,
-        format_version="dataforge.unsloth-sft.v1",
-        record_count=len(formatted_lines),
-        sft_jsonl_path=str(out_path),
-        source_manifest_id=manifest_artifact_id,
-        sha256=sha256,
+        bundle_id=bundle_id, dataset_name=resolved_name,
+        format_version="dataforge.unsloth-sft.v1", record_count=count,
+        sft_jsonl_path=str(out_path), source_manifest_id=manifest_artifact_id, sha256=sha256,
     )
 
 
@@ -599,7 +610,7 @@ def import_sft_pairs_file(
                     asset_id,
                     json.dumps({"instruction": inp, "output": out}, ensure_ascii=False),
                     (),
-                    {},
+                    {"source_group_id": stable_digest("sft-group", {"input": unicodedata.normalize("NFC", inp).strip()})},
                     {},
                     {},
                 )
@@ -616,7 +627,8 @@ def import_sft_pairs_file(
         schema_id="dataforge.record.ndjson",
         schema_version="1",
         source_asset_id=asset_id,
-        metadata={"record_count": len(pairs), "source_format": suffix.lstrip(".")},
+        metadata={"record_count": len(pairs), "source_format": suffix.lstrip("."),
+                  "source_group_policy": "studio-sft-example-v1"},
     )
     source = RecordArtifact(asset_id, source_artifact, ref, len(pairs))
 
@@ -627,7 +639,7 @@ def import_sft_pairs_file(
     if int(training.artifact.metadata.get("record_count") or 0) == 0:
         raise StudioError("DF812", "No accepted training pairs remained after QA filtering")
     split_cfg = DatasetSplitConfig(
-        seed=f"studio-sft-{suffix_hex}",
+        seed="studio-sft-v1",
         train_basis_points=9000 if len(pairs) >= 20 else 10000,
         validation_basis_points=500 if len(pairs) >= 20 else 0,
         test_basis_points=500 if len(pairs) >= 20 else 0,

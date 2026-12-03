@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from uuid import uuid4
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +40,7 @@ from dataforge.security.supply_chain import (
 
 from . import service_weights
 from .colab import (
+    ColabExecutionNotStartedError,
     DEFAULT_COLAB_SPECS,
     GPU_FALLBACK_ORDER,
     ColabApiClient,
@@ -133,7 +135,8 @@ from .steering import (
 from .telemetry import (
     EXPORT_DIRECT_DOWNLOAD_CAP_BYTES,
     EXPORT_STREAM_DOWNLOAD_CAP_BYTES,
-    MAX_LIVE_TELEMETRY_EVENTS,
+    append_telemetry_event,
+    bounded_telemetry_events,
     to_jupyter_contents_path,
 )
 from .weights import inspect_steering_vector
@@ -144,6 +147,24 @@ LocalRunner = Callable[..., dict[str, Any]]
 _ACTIVE_RUN_LOCK = threading.Lock()
 _ACTIVE_RUN_HANDLES: dict[tuple[str, str], ComputeRunHandle] = {}
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def wait_for_active_runs(*, workspace: Path | None = None, timeout_s: float | None = None) -> bool:
+    """Wait for tracked Studio workers to persist their terminal state before shutdown."""
+    root = str(workspace.resolve()) if workspace is not None else None
+    deadline = time.monotonic() + max(0.0, timeout_s) if timeout_s is not None else None
+    with _ACTIVE_RUN_LOCK:
+        workers = tuple(
+            handle.worker
+            for key, handle in _ACTIVE_RUN_HANDLES.items()
+            if (root is None or key[0] == root) and handle.worker is not None
+        )
+    for worker in workers:
+        if worker is threading.current_thread():
+            continue
+        worker.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+    return all(not worker.is_alive() for worker in workers)
+
 
 _TOKEN_SECRET_RE = re.compile(r"(ya29\.|1//)[A-Za-z0-9\-._~+/]+=*")
 _AUTH_HEADER_RE = re.compile(r"(?i)(bearer\s+|client_secret\s*[:=]\s*)\S+")
@@ -329,7 +350,11 @@ class StudioService:
 
     def _load_vector(self, vector_id: str) -> SteeringVectorArtifact:
         clean_id = require_text(vector_id, "vector_id", max_chars=128)
+        if Path(clean_id).name != clean_id or "/" in clean_id or "\\" in clean_id or clean_id in {".", ".."}:
+            raise StudioError("DF618", "Invalid vector_id")
         path = self.vectors_dir / f"{clean_id}.json"
+        if self.vectors_dir.is_symlink() or path.is_symlink() or not path.resolve().is_relative_to(self.vectors_dir.resolve()):
+            raise StudioError("DF618", "Invalid vector path")
         if not path.is_file():
             raise StudioError("DF475", f"Unknown steering vector: {clean_id}")
         return SteeringVectorArtifact.from_dict(json.loads(path.read_text(encoding="utf-8")))
@@ -847,7 +872,7 @@ class StudioService:
                         "last_used_at": utc_now_iso(),
                     }
                 )
-            except StudioError:
+            except ColabExecutionNotStartedError:
                 self.colab_disconnect(suppress_errors=True)
                 cached = None
 
@@ -1160,8 +1185,17 @@ class StudioService:
             StudioRunRecord.from_dict(json.loads(path.read_text(encoding="utf-8"))).to_dict()
             for path in sorted(self.runs_dir.glob("*.json"))
         ]
+        for run in runs:
+            # Progress history belongs to the persisted run, not every list response.
+            events = run["events"]
+            run["event_count"] = len(events)
+            run["events"] = [event for event in events if event.get("stage") != "train_step"]
         runs.sort(key=lambda item: item["updated_at"], reverse=True)
         return {"runs": runs}
+
+    def wait_for_background_jobs(self, *, timeout_s: float | None = None) -> bool:
+        """Wait for this workspace's active runs; False means the wait timed out."""
+        return wait_for_active_runs(workspace=self.workspace, timeout_s=timeout_s)
 
     def cancel_run(self, *, run_id: str) -> dict[str, Any]:
         """Cancel an active Studio run, terminate any local worker, and persist terminal state."""
@@ -1183,11 +1217,9 @@ class StudioService:
                 if handle.cancel_callback is not None:
                     handle.cancel_callback()
 
-        events = list(run.events)
+        events = bounded_telemetry_events(run.events)
         if not events or events[-1].get("stage") != "cancelled":
-            events.append({"stage": "cancelled", "message": "Cancelled by user"})
-            if len(events) > MAX_LIVE_TELEMETRY_EVENTS:
-                del events[:-MAX_LIVE_TELEMETRY_EVENTS]
+            append_telemetry_event(events, {"stage": "cancelled", "message": "Cancelled by user"})
         updated = StudioRunRecord(
             run_id=run.run_id,
             kind=run.kind,
@@ -1459,18 +1491,7 @@ class StudioService:
             vaccine_vec_path = vec.vector_path
 
         now = utc_now_iso()
-        run_id = stable_digest(
-            "ft",
-            {
-                "base_model": base_model,
-                "sft_sha": sft_bundle.sha256,
-                "epochs": epochs,
-                "lora_r": lora_r,
-                "lr": learning_rate,
-                "lisa_layers": int(lisa_layers),
-                "ts": now,
-            },
-        )
+        run_id = f"ft-{uuid4().hex}"
         resolved_out_name = output_name or run_id
         ft_cfg = FinetuneJobConfig(
             base_model=base_model,
@@ -1515,6 +1536,7 @@ class StudioService:
             local_compute: bool = False,
             ssh_remote: bool = False,
         ) -> StudioRunRecord:
+            events = tuple(bounded_telemetry_events(events))
             merged_artifacts = dict(artifacts)
             if extra_artifacts:
                 merged_artifacts.update(extra_artifacts)
@@ -1628,8 +1650,6 @@ class StudioService:
                     backend_name=resolved_mode,
                     cancel_event=cancel_event,
                 )
-                with _ACTIVE_RUN_LOCK:
-                    _ACTIVE_RUN_HANDLES[run_key] = handle
                 initial_run = _make_record(
                     initial_stage,
                     local_compute=is_local_mode,
@@ -1669,9 +1689,7 @@ class StudioService:
                     with live_lock:
                         if _is_cancelled():
                             return
-                        live_events.append(dict(ev))
-                        if len(live_events) > MAX_LIVE_TELEMETRY_EVENTS:
-                            del live_events[:-MAX_LIVE_TELEMETRY_EVENTS]
+                        append_telemetry_event(live_events, ev)
                         _make_record(
                             stage_state["status"],
                             events=tuple(live_events),
@@ -1681,9 +1699,7 @@ class StudioService:
                 def _save_cancelled() -> None:
                     cancelled_events = list(live_events)
                     if not cancelled_events or cancelled_events[-1].get("stage") != "cancelled":
-                        cancelled_events.append({"stage": "cancelled", "message": "Cancelled by user"})
-                        if len(cancelled_events) > MAX_LIVE_TELEMETRY_EVENTS:
-                            del cancelled_events[:-MAX_LIVE_TELEMETRY_EVENTS]
+                        append_telemetry_event(cancelled_events, {"stage": "cancelled", "message": "Cancelled by user"})
                     _make_record(
                         "cancelled",
                         events=tuple(cancelled_events),
@@ -1733,11 +1749,20 @@ class StudioService:
                         with _ACTIVE_RUN_LOCK:
                             _ACTIVE_RUN_HANDLES.pop(run_key, None)
 
-                threading.Thread(
+                worker = threading.Thread(
                     target=_worker,
                     name=f"dataforge-studio-{run_id}",
-                    daemon=True,
-                ).start()
+                    daemon=False,
+                )
+                handle.worker = worker
+                with _ACTIVE_RUN_LOCK:
+                    _ACTIVE_RUN_HANDLES[run_key] = handle
+                    try:
+                        worker.start()
+                    except RuntimeError:
+                        _ACTIVE_RUN_HANDLES.pop(run_key, None)
+                        _make_record("failed", error="Studio worker could not start")
+                        raise StudioError("DF099", "Studio worker could not start") from None
                 return {
                     "run": initial_run.to_dict(),
                     "sft_bundle": sft_bundle.to_dict(),
@@ -1822,7 +1847,7 @@ class StudioService:
                 "pair_ids": [p.pair_id for p in pairs],
             },
         )
-        run_id = stable_digest("stx", {"vector_id": vector_id, "ts": now})
+        run_id = f"stx-{uuid4().hex}"
         script_path = self.scripts_dir / f"{run_id}_extract.py"
         atomic_write_text(script_path, script_text)
         nb_path = write_steering_notebook(
@@ -1833,7 +1858,15 @@ class StudioService:
             layer_fraction=layer_fraction,
             sample_prompt=pairs[0].prompt,
         )
-        raw_vector_path = self.vectors_dir / "weights" / f"{vector_id}.json"
+        live_execution = (
+            (resolved_mode == "colab_api" and bool(token))
+            or resolved_mode in LOCAL_EXECUTION_MODES
+            or resolved_mode == "ssh_remote"
+        )
+        raw_vector_path = (
+            self.vectors_dir / "weights" / f"{vector_id}.json"
+            if live_execution else self.vectors_dir / "pending" / f"{run_id}.json"
+        )
 
         top_neurons: tuple[dict[str, Any], ...] = ()
         target_layers: tuple[int, ...] = ()
@@ -1855,11 +1888,7 @@ class StudioService:
             "script_path": str(script_path),
         }
 
-        if (
-            (resolved_mode == "colab_api" and token)
-            or resolved_mode in LOCAL_EXECUTION_MODES
-            or resolved_mode == "ssh_remote"
-        ):
+        if live_execution:
             uploads = [(pairs_path.name, pairs_path.read_bytes())]
             try:
                 remote_res = self._launch_compute(
@@ -1869,7 +1898,7 @@ class StudioService:
                     uploads=uploads,
                     script=script_text,
                     job_tag=run_id,
-                    download_dir=self.vectors_dir / "weights",
+                    download_dir=self.vectors_dir / "pending" / run_id,
                     allow_gpu_fallback=cfg.allow_gpu_fallback,
                 )
             except StudioError as exc:
@@ -1931,6 +1960,21 @@ class StudioService:
                 or len(vector_vals)
                 or 2048
             )
+            if (
+                not vector_vals or len(vector_vals) != vector_dim or not target_layers
+                or any(layer < 0 for layer in target_layers)
+                or any(
+                    not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value)
+                    for value in vector_vals
+                )
+            ):
+                error = "Extracted steering vector is missing valid dense weights"
+                self._record_failed_colab_run(
+                    run_id=run_id, kind="steering_extract", execution_mode=resolved_mode,
+                    base_model=base_model, runtime_spec=resolved_spec, created_at=now,
+                    config_summary=dict(run_summary), artifacts=dict(run_artifacts), error=error,
+                )
+                raise StudioError("DF618", error)
             vec_payload: dict[str, Any] = {
                 "vector_id": vector_id,
                 "trait": clean_trait,
@@ -1994,7 +2038,14 @@ class StudioService:
             source=source,
             created_at=now,
         )
-        self._save_vector(vector)
+        existing = self.vectors_dir / f"{vector_id}.json"
+        if status != "completed" and existing.is_file() and self._load_vector(vector_id).vector_dim > 0:
+            atomic_write_text(
+                self.vectors_dir / "pending" / f"{run_id}.metadata.json",
+                json.dumps(vector.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            )
+        else:
+            self._save_vector(vector)
 
         run = StudioRunRecord(
             run_id=run_id,
@@ -2050,16 +2101,7 @@ class StudioService:
             execution_mode=resolved_mode,
         )
         now = utc_now_iso()
-        run_id = stable_digest(
-            "cmp",
-            {
-                "vector_id": vec.vector_id,
-                "prompt": clean_prompt,
-                "prompt_count": len(eval_prompts),
-                "alpha": alpha_val,
-                "ts": now,
-            },
-        )
+        run_id = f"cmp-{uuid4().hex}"
         script_path = self.scripts_dir / f"{run_id}_compare.py"
         atomic_write_text(script_path, script_text)
 
@@ -2316,15 +2358,7 @@ class StudioService:
                         train_loss = float(summary_data["train_loss"])
 
         now = utc_now_iso()
-        eval_run_id = stable_digest(
-            "eval",
-            {
-                "source_run_id": source_run.run_id,
-                "prompt": clean_prompt,
-                "prompt_count": len(eval_prompts),
-                "ts": now,
-            },
-        )
+        eval_run_id = f"eval-{uuid4().hex}"
         script_text = render_adapter_compare_script(
             base_model=source_run.base_model,
             adapter_zip_path=str(adapter_path),
@@ -2683,18 +2717,7 @@ class StudioService:
             output_name=slug,
         )
         now = utc_now_iso()
-        export_run_id = stable_digest(
-            "exp",
-            {
-                "run_id": clean_run_id or None,
-                "vector_id": clean_vec_id or None,
-                "export_format": export_format,
-                "bake_mode": bake_mode,
-                "alpha": alpha_val,
-                "slug": slug,
-                "ts": now,
-            },
-        )
+        export_run_id = f"exp-{uuid4().hex}"
         script_path = self.scripts_dir / f"{export_run_id}_export.py"
         atomic_write_text(script_path, script_text)
         nb_path = write_model_export_notebook(

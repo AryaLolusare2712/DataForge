@@ -9,6 +9,7 @@ import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .finetune import safe_export_slug
 from .local import resolve_local_python
@@ -18,7 +19,6 @@ from .models import (
     StudioError,
     StudioRunRecord,
     require_text,
-    stable_digest,
     utc_now_iso,
 )
 from .weights import (
@@ -42,8 +42,8 @@ def resolve_weights_target(
     clean_path = (artifact_path or "").strip()
     if clean_run:
         source_run = service._load_run(clean_run)
-        if source_run.kind != "finetune":
-            raise StudioError("DF618", f"Run {source_run.run_id} is not a finetune run")
+        if source_run.kind not in {"finetune", "weight_surgery"}:
+            raise StudioError("DF618", f"Run {source_run.run_id} is not a weights run")
         raw = source_run.artifacts.get("adapter_zip_path") or source_run.artifacts.get("edited_weights_path")
         if not raw:
             raise StudioError(
@@ -131,10 +131,7 @@ def weights_edit(
     clean_output = require_text(output_name, "output_name", max_chars=128)
     safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_output).strip("._-") or "edited"
     now = utc_now_iso()
-    new_run_id = stable_digest(
-        "ft-edit",
-        {"source": str(target), "output_name": clean_output, "ts": now},
-    )
+    new_run_id = f"ft-edit-{uuid4().hex}"
     suffix = target.suffix.lower()
     dst_path = service.studio_dir / "adapters" / new_run_id / f"{safe_slug}_adapter{suffix}"
     edit_summary = edit_adapter_weights(
@@ -159,7 +156,7 @@ def weights_edit(
 
     run = StudioRunRecord(
         run_id=new_run_id,
-        kind="finetune",
+        kind="finetune" if suffix == ".zip" else "weight_surgery",
         status="completed",
         execution_mode=source_run.execution_mode if source_run else "notebook_fallback",
         base_model=base_model,
@@ -232,16 +229,7 @@ def weights_stream_bake(
         )
 
     now = utc_now_iso()
-    run_id = stable_digest(
-        "surg",
-        {
-            "source": str(src_path),
-            "mode": clean_mode,
-            "vector_id": clean_vec_id or None,
-            "output_name": output_name.strip() or None,
-            "ts": now,
-        },
-    )
+    run_id = f"surg-{uuid4().hex}"
     slug = safe_export_slug(output_name.strip() or f"{src_path.name}-{clean_mode}", fallback=run_id)
     out_dir = service.exports_dir / f"{run_id}_{slug}"
 
@@ -317,14 +305,7 @@ def vector_edit(
         else f"{src_vec.trait}-edited"
     )
     now = utc_now_iso()
-    new_vector_id = stable_digest(
-        "vec",
-        {
-            "source_vector_id": src_vec.vector_id,
-            "trait": clean_trait,
-            "ts": now,
-        },
-    )
+    new_vector_id = f"vec-{uuid4().hex}"
     dst_weights_path = service.vectors_dir / "weights" / f"{new_vector_id}.json"
     inspection = edit_steering_vector(
         src_vec.vector_path,

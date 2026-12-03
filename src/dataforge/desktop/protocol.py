@@ -357,6 +357,15 @@ def decode_payload(payload: bytes) -> dict[str, object]:
     return value
 
 
+def _decimal_int(value: str, max_digits: int) -> int:
+    if len(value) > max_digits or not value.isdecimal():
+        raise ProtocolFault("DF618")
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        raise ProtocolFault("DF618") from None
+
+
 def parse_request(payload: bytes) -> DesktopRequest:
     value = decode_payload(payload)
     if value.get("protocol") != PROTOCOL_VERSION:
@@ -499,7 +508,7 @@ def parse_request(payload: bytes) -> DesktopRequest:
             raise ProtocolFault("DF618")
         if key == "limit":
             maximum = 50 if method == "dataset.page" else 20
-            if not item.isdecimal() or len(item) > 2 or int(item) > maximum:
+            if not item.isdecimal() or len(item) > 2 or _decimal_int(item, 2) > maximum:
                 raise ProtocolFault("DF618")
         if key == "cursor" and len(item) > (2048 if method == "search.query" else 512):
             raise ProtocolFault("DF618")
@@ -537,7 +546,7 @@ def parse_request(payload: bytes) -> DesktopRequest:
             raise ProtocolFault("DF618")
         if key == "confirmation" and item != _CONFIRMATIONS.get(method):
             raise ProtocolFault("DF618")
-        if key == "expected_count" and (not item.isdecimal() or len(item) > 2 or not 1 <= int(item) <= 10):
+        if key == "expected_count" and (not item.isdecimal() or len(item) > 2 or not 1 <= _decimal_int(item, 2) <= 10):
             raise ProtocolFault("DF618")
         if key == "manifest_artifact_id" and len(item) > 256:
             raise ProtocolFault("DF618")
@@ -574,11 +583,11 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 raise ProtocolFault("DF618")
             if key == "local_device" and item and item not in {"auto", "cuda", "mps", "cpu"}:
                 raise ProtocolFault("DF618")
-            if key == "lisa_layers" and item and (not item.isdecimal() or not 0 <= int(item) <= 64):
+            if key == "lisa_layers" and item and (not item.isdecimal() or not 0 <= _decimal_int(item, 2) <= 64):
                 raise ProtocolFault("DF618")
-            if key == "idle_timeout_minutes" and item and (not item.isdecimal() or not 0 <= int(item) <= 240):
+            if key == "idle_timeout_minutes" and item and (not item.isdecimal() or not 0 <= _decimal_int(item, 3) <= 240):
                 raise ProtocolFault("DF618")
-            if key == "timeout_s" and item and (not item.isdecimal() or not 5 <= int(item) <= 600):
+            if key == "timeout_s" and item and (not item.isdecimal() or not 5 <= _decimal_int(item, 3) <= 600):
                 raise ProtocolFault("DF618")
             if key in {"reset_runtime", "suppress_errors"} and item and item not in {"true", "false"}:
                 raise ProtocolFault("DF618")
@@ -586,9 +595,9 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 raise ProtocolFault("DF618")
             if method == "studio.weights.stream_bake" and key == "mode" and item not in {"orthogonalize", "bias_shift", "layer_scale"}:
                 raise ProtocolFault("DF618")
-            if key == "epochs" and (item or method != "studio.notebook.export") and (not item.isdecimal() or not 1 <= int(item) <= 20):
+            if key == "epochs" and (item or method != "studio.notebook.export") and (not item.isdecimal() or not 1 <= _decimal_int(item, 2) <= 20):
                 raise ProtocolFault("DF618")
-            if key == "lora_r" and (item or method != "studio.notebook.export") and (not item.isdecimal() or int(item) not in {4, 8, 16, 32, 64, 128}):
+            if key == "lora_r" and (item or method != "studio.notebook.export") and (not item.isdecimal() or _decimal_int(item, 3) not in {4, 8, 16, 32, 64, 128}):
                 raise ProtocolFault("DF618")
             if key in {"learning_rate", "layer_fraction", "alpha", "global_scale", "scale", "layer_scale"} and item:
                 try:
@@ -622,7 +631,7 @@ def parse_request(payload: bytes) -> DesktopRequest:
                         raise ProtocolFault("DF618")
                 except ValueError:
                     raise ProtocolFault("DF618") from None
-            if key == "keep_top_k" and item and (not item.isdecimal() or int(item) < 1):
+            if key == "keep_top_k" and item and (not item.isdecimal() or _decimal_int(item, 10) < 1):
                 raise ProtocolFault("DF618")
             if method == "studio.hf.status" and key == "verify" and item and item not in {"true", "false"}:
                 raise ProtocolFault("DF618")
@@ -638,9 +647,9 @@ def parse_request(payload: bytes) -> DesktopRequest:
             if method == "studio.ssh.configure":
                 if key == "host_key_policy" and item and item not in {"strict", "accept_new"}:
                     raise ProtocolFault("DF618")
-                if key == "port" and item and (not item.isdecimal() or not 1 <= int(item) <= 65535):
+                if key == "port" and item and (not item.isdecimal() or not 1 <= _decimal_int(item, 5) <= 65535):
                     raise ProtocolFault("DF618")
-                if key == "connect_timeout_s" and item and (not item.isdecimal() or not 3 <= int(item) <= 120):
+                if key == "connect_timeout_s" and item and (not item.isdecimal() or not 3 <= _decimal_int(item, 3) <= 120):
                     raise ProtocolFault("DF618")
                 if key == "set_as_default_mode" and item and item not in {"true", "false"}:
                     raise ProtocolFault("DF618")

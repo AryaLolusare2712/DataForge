@@ -253,6 +253,6 @@ def temp_directory() -> tempfile.TemporaryDirectory[str]:
 
 def close_quietly(writer: object) -> None:
     try:
-        writer.close()  # type: ignore[attr-defined]
+        writer.discard()  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001
         return

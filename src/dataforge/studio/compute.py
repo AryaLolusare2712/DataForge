@@ -101,6 +101,7 @@ class ComputeRunHandle:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     proc: Any = None
     cancel_callback: Callable[[], None] | None = None
+    worker: threading.Thread | None = None
 
 
 @runtime_checkable

@@ -902,11 +902,16 @@ class InstructionDatasetStage(ProcessingStage):
                         raise DatasetStageError(
                             "DF801", "Record belongs to another source Asset"
                         )
+                    group_id = record.asset_id
+                    if source.artifact.metadata.get("source_group_policy") == "studio-sft-example-v1":
+                        group_id = record.metadata.get("source_group_id")
+                        if not isinstance(group_id, str) or not group_id:
+                            raise DatasetStageError("DF801", "SFT example group is missing")
                     projected, output, context = _instruction_projection(record.content)
                     source_ref = _record_ref(record, source.artifact, count)
                     evidence_row = _evidence_row(
                         profile_id="instruction_dataset",
-                        group_id=record.asset_id,
+                        group_id=group_id,
                         source_records=[source_ref],
                         target_records=[source_ref],
                         input_projection={
@@ -930,7 +935,7 @@ class InstructionDatasetStage(ProcessingStage):
                         record,
                         source.artifact,
                         output,
-                        record.asset_id,
+                        group_id,
                         evidence_row["evidence_id"],
                         input_text=projected,
                     )
@@ -2580,6 +2585,115 @@ class M11DatasetExportStage(ProcessingStage):
         )
 
 
+def _verify_m11_record_chain(store: ArtifactStore, refs: Mapping[str, ArtifactRef], manifest: Mapping[str, Any]) -> None:
+    """Join evidence, candidates, QA and accepted rows without retaining payloads in RAM."""
+    from .wire import qa_from_dict
+
+    counts = {key: 0 for key in manifest["counts"]}
+    qa_count = 0
+    with tempfile.TemporaryFile(mode="w+b") as spool, TemporaryRecordIndex() as index:
+        for side, key in (
+            ("evidence", "source_pair_evidence_artifact"),
+            ("candidate", "candidate_artifact"),
+            ("qa", "qa_result_artifact"),
+        ):
+            with store.open(refs[f"intermediates.{key}"]) as stream:
+                for ordinal, (raw, row) in enumerate(_iter_m11_artifact_rows(stream, "DF809")):
+                    if side == "evidence":
+                        if (
+                            set(row) != {"schema", "profile_id", "profile_version", "group_id", "mapping_status", "source_records", "target_records", "input_projection", "target_projection", "segmentation_policy", "alignment_policy", "origin", "generation_evidence_id", "evidence_id"}
+                            or row["schema"] != "dataforge.source-pair-evidence.v1"
+                            or row["profile_id"] != manifest["profile_id"]
+                            or row["profile_version"] != "1"
+                            or not isinstance(row["group_id"], str) or not row["group_id"]
+                            or row["mapping_status"] not in ("matched", "missing_side", "unsupported_cardinality")
+                            or row["origin"] != "source_authored"
+                            or row["generation_evidence_id"] is not None
+                            or row["evidence_id"] != source_pair_evidence_id(row)
+                            or any(not isinstance(row[field], dict) for field in ("input_projection", "target_projection", "segmentation_policy", "alignment_policy"))
+                        ):
+                            raise ValueError("invalid source-pair evidence schema")
+                        for field, binding in (
+                            ("source_records", manifest["inputs"]["source_record_artifact"]),
+                            ("target_records", manifest["inputs"]["target_record_artifact"] or manifest["inputs"]["source_record_artifact"]),
+                        ):
+                            records = row[field]
+                            if not isinstance(records, list) or len(records) > MAX_PAIR_SIDE_RECORDS:
+                                raise ValueError("invalid evidence record references")
+                            for record in records:
+                                if (
+                                    not isinstance(record, dict)
+                                    or set(record) != {"ordinal", "source_asset_id", "record_id", "record_content_sha256", "record_artifact_id", "record_artifact_hash"}
+                                    or type(record["ordinal"]) is not int or record["ordinal"] < 0
+                                    or any(not isinstance(record[k], str) or not record[k] for k in record if k != "ordinal")
+                                    or record["record_artifact_id"] != binding["artifact_id"]
+                                    or record["record_artifact_hash"] != binding["content_hash"]
+                                ):
+                                    raise ValueError("invalid evidence artifact binding")
+                        key_id = row["evidence_id"]
+                        counts["evidence"] += 1
+                    elif side == "candidate":
+                        candidate = candidate_from_dict(row, schema_version="2")
+                        evidence = _spooled_json_row(spool, index, "evidence", candidate.lineage["source_pair_evidence_id"])
+                        if evidence is None or evidence["group_id"] != candidate.source_group_id:
+                            raise ValueError("unknown candidate evidence")
+                        sources = evidence["source_records"]
+                        if not sources or any(
+                            sources[0][field] != expected
+                            for field, expected in (
+                                ("record_id", candidate.source_record_id),
+                                ("source_asset_id", candidate.source_asset_id),
+                                ("record_artifact_id", candidate.lineage["record_artifact_id"]),
+                                ("record_artifact_hash", candidate.lineage["record_artifact_hash"]),
+                            )
+                        ):
+                            raise ValueError("candidate source does not match evidence")
+                        if candidate.lineage["source_pair_target_origin"] == "source_authored" and not _validate_source_pair_evidence(candidate, evidence):
+                            raise ValueError("candidate differs from its evidence")
+                        key_id = candidate.candidate_id
+                        counts["candidate"] += 1
+                    else:
+                        qa = qa_from_dict(row)
+                        candidate_row = _spooled_json_row(spool, index, "candidate", qa.candidate_id)
+                        if candidate_row is None or any(
+                            not isinstance(item, dict)
+                            or set(item) != {"validator_id", "severity", "detail_code"}
+                            or item["severity"] not in ("REJECT", "SUSPICIOUS")
+                            for item in row["findings"]
+                        ):
+                            raise ValueError("invalid QA candidate or findings")
+                        candidate = candidate_from_dict(candidate_row, schema_version="2")
+                        expected = _m11_qa_result(candidate, list(qa.findings), manifest["policies"]["qa_policy_id"])
+                        if row != qa_dict(expected):
+                            raise ValueError("QA schema or identity differs")
+                        counts[{"ACCEPT": "accepted", "REJECT": "rejected", "SUSPICIOUS": "suspicious"}[qa.status]] += 1
+                        qa_count += 1
+                        key_id = qa.candidate_id
+                    spool.seek(0, io.SEEK_END)
+                    offset = spool.tell()
+                    spool.write(raw)
+                    if not index.add(side, key_id, "", ordinal, offset, len(raw)):
+                        raise ValueError("duplicate intermediate record")
+        if counts != manifest["counts"] or qa_count != counts["candidate"]:
+            raise ValueError("intermediate artifact counts differ")
+        accepted_count = 0
+        with store.open(refs["intermediates.accepted_training_artifact"]) as stream:
+            for _, row in _iter_m11_artifact_rows(stream, "DF809"):
+                accepted = accepted_from_dict(row, schema_version="2")
+                candidate_row = _spooled_json_row(spool, index, "candidate", accepted.candidate_id)
+                qa_row = _spooled_json_row(spool, index, "qa", accepted.candidate_id)
+                if candidate_row is None or qa_row is None or qa_row["status"] != "ACCEPT":
+                    raise ValueError("accepted record has no accepted QA")
+                candidate = candidate_from_dict(candidate_row, schema_version="2")
+                if accepted != _accepted_source_pair(candidate, qa_row["qa_result_id"]):
+                    raise ValueError("accepted record differs from candidate or QA")
+                if not index.add("accepted", accepted.candidate_id, "", accepted_count, 0, 0):
+                    raise ValueError("duplicate accepted candidate")
+                accepted_count += 1
+        if accepted_count != counts["accepted"]:
+            raise ValueError("accepted artifact count differs")
+
+
 def verify_m11_dataset_manifest(store: ArtifactStore, manifest: Any):
     from .verify import VerificationResult
 
@@ -2648,6 +2762,22 @@ def verify_m11_dataset_manifest(store: ArtifactStore, manifest: Any):
     split_ref = refs.get("intermediates.split_assignment_artifact")
     if training_ref is None or split_ref is None:
         return VerificationResult(False, tuple(dict.fromkeys(findings + ["DF809"])))
+    try:
+        split_config = DatasetSplitConfig(
+            train_basis_points=value["split"]["train_basis_points"],
+            validation_basis_points=value["split"]["validation_basis_points"],
+            test_basis_points=value["split"]["test_basis_points"],
+            seed=value["split"]["seed"],
+        )
+        if (
+            value["split"]["algorithm"] != "sha256-first8-mod10000-v1"
+            or value["split"]["source_group_policy"] != "m11-semantic-source-group-v1"
+            or value["policies"]["split_policy_id"] != m11_split_policy_id(split_config)
+        ):
+            raise ValueError("unsupported split policy")
+        _verify_m11_record_chain(store, refs, value)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, DatasetStageError):
+        return VerificationResult(False, tuple(dict.fromkeys(findings + ["DF809"])))
     export_streams: dict[str, Any] = {}
     export_counts = {split: 0 for split in ("train", "validation", "test")}
     try:
@@ -2673,6 +2803,13 @@ def verify_m11_dataset_manifest(store: ArtifactStore, manifest: Any):
                 split_row = _read_bounded_json_line(io.BytesIO(split_raw), "DF809")
                 accepted = accepted_from_dict(training_row or {}, schema_version="2")
                 assignment = split_from_dict(split_row or {})
+                expected_split = _split_for_bucket(split_bucket(accepted.source_group_id, split_config), split_config)
+                expected_assignment = _make_m11_assignment(
+                    accepted.training_record_id, accepted.source_record_id,
+                    accepted.source_group_id, expected_split, split_config,
+                )
+                if assignment != expected_assignment:
+                    findings.append("DF812")
                 if (
                     accepted.training_record_id != assignment.training_record_id
                     or accepted.source_record_id != assignment.source_record_id
@@ -2692,7 +2829,7 @@ def verify_m11_dataset_manifest(store: ArtifactStore, manifest: Any):
                 findings.append("DF812")
         for stream in export_streams.values():
             stream.close()
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, DatasetStageError):
         for stream in export_streams.values():
             stream.close()
         findings.append("DF812")

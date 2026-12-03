@@ -9,6 +9,7 @@
     "build:sidecar": "node scripts/run_python.mjs scripts/build_sidecar.py",
     "build:release": "node scripts/run_python.mjs scripts/build_release.py",
     "check": "tsc --noEmit",
+    "test": "vitest run",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -18,10 +19,14 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.8.4",
+    "@testing-library/jest-dom": "^6.8.0",
+    "@testing-library/react": "^16.3.0",
     "@types/react": "^19.1.12",
     "@types/react-dom": "^19.1.9",
     "@vitejs/plugin-react": "^5.0.2",
+    "jsdom": "^26.1.0",
     "typescript": "~5.9.2",
-    "vite": "^7.3.8"
+    "vite": "^7.3.8",
+    "vitest": "^4.1.12"
   }
 }

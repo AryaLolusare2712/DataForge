@@ -83,7 +83,7 @@ def _copy_artifact(store: ArtifactStore, ref: ArtifactRef, destination: Path) ->
 
 def _close_temp(temp: Any) -> None:
     try:
-        temp.close()
+        temp.discard()
     except (OSError, ValueError):
         pass
 

@@ -122,6 +122,7 @@ class DesktopAdapter:
     def close(self) -> None:
         with self._worker_lock:
             processes = tuple(self._worker_processes.values())
+            workers = tuple(self._workers.values())
         for process in processes:
             if process.poll() is None:
                 process.terminate()
@@ -132,6 +133,12 @@ class DesktopAdapter:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+        for worker in workers:
+            if worker is not threading.current_thread():
+                worker.join()
+        from dataforge.studio.service import wait_for_active_runs
+
+        wait_for_active_runs()
 
     def dispatch(self, request: DesktopRequest) -> dict[str, Any]:
         if request.method == "health.ping":
@@ -345,6 +352,13 @@ class DesktopAdapter:
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
             return {"state": "invalid"}
         state_path, artifact_path = self._workspace_paths(workspace)
+        try:
+            root = workspace.resolve(strict=True)
+            for path in (state_path.parent, state_path, artifact_path):
+                if path.is_symlink() or not path.resolve().is_relative_to(root):
+                    return {"state": "invalid"}
+        except (OSError, RuntimeError):
+            return {"state": "invalid"}
         state_exists = state_path.is_file()
         artifact_exists = artifact_path.exists()
         if not state_exists and not artifact_exists:
@@ -1143,7 +1157,7 @@ class DesktopAdapter:
                             if operation is not None:
                                 operation.update(state="FAILED", error_code="DF910")
 
-                threading.Thread(target=install, name="dataforge-plugin-install", daemon=True).start()
+                threading.Thread(target=install, name="dataforge-plugin-install", daemon=False).start()
                 return {"install_id": install_id, "state": "PREPARING"}
             if method == "plugin.capability.install":
                 if payload["network_consent"] != "true":
@@ -1205,7 +1219,7 @@ class DesktopAdapter:
                                     ),
                                 )
 
-                threading.Thread(target=install_capability, name="dataforge-capability-install", daemon=True).start()
+                threading.Thread(target=install_capability, name="dataforge-capability-install", daemon=False).start()
                 return {"install_id": install_id, "state": "PREPARING", "capability": capability}
             if method == "plugin.install.status":
                 with self._plugin_install_state_lock:
@@ -1434,7 +1448,7 @@ class DesktopAdapter:
                             self._workers.pop(job_id, None)
 
             thread = threading.Thread(
-                target=run, name="dataforge-m8-job", daemon=True
+                target=run, name="dataforge-m8-job", daemon=False
             )
             self._workers[job_id] = thread
             thread.start()
@@ -1615,7 +1629,7 @@ class DesktopAdapter:
                             self._workers.pop(job_id, None)
 
             worker = threading.Thread(
-                target=run, name="dataforge-capability-worker", daemon=True
+                target=run, name="dataforge-capability-worker", daemon=False
             )
             self._workers[job_id] = worker
             worker.start()

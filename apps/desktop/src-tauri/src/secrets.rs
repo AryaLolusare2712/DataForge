@@ -2,10 +2,12 @@
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+#[cfg(test)]
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -74,25 +76,18 @@ pub fn validate_identifier(raw: &str, label: &str) -> Result<String, SecretError
 }
 
 pub fn ssh_key_slot(host_id: &str) -> Result<String, SecretError> {
-    let cleaned: String = host_id
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches(|c| matches!(c, '.' | '_' | '-'));
-    if trimmed.is_empty() {
+    if host_id.is_empty()
+        || host_id.len() > 64
+        || host_id.starts_with('-')
+        || !host_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    {
         return Err(SecretError::InvalidIdentifier(
-            "host_id cannot be empty".to_owned(),
+            "invalid SSH host_id".to_owned(),
         ));
     }
-    let truncated: String = trimmed.chars().take(80).collect();
-    Ok(format!("ssh_key:{truncated}"))
+    Ok(format!("ssh_key:{host_id}"))
 }
 
 pub fn validate_secret_slot(raw: &str) -> Result<String, SecretError> {
@@ -265,55 +260,172 @@ impl SecretBackend for OsKeyringBackend {
     fn get(&self, service: &str, account: &str) -> Result<Option<SecretString>, SecretError> {
         let svc = validate_identifier(service, "service")?;
         let acc = validate_identifier(account, "account")?;
-        let entry = keyring::Entry::new(&svc, &acc)
-            .map_err(|err| SecretError::BackendFailure(err.to_string()))?;
-        match entry.get_password() {
-            Ok(secret) => {
-                let raw_secret = Zeroizing::new(secret);
-                let decoded = Zeroizing::new(decode_dfsec1(&raw_secret)?);
-                Ok(Some(SecretString::from(decoded.as_str())))
-            }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(SecretError::BackendFailure(err.to_string())),
+        let entry = canonical_entry(&svc, &acc).map_err(keyring_error)?;
+        if let Some(value) = read_entry(&entry, false)? {
+            return Ok(Some(value));
         }
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if let Some(value) = read_legacy_entry(&svc, &acc)? {
+            self.set(&svc, &acc, &value)?;
+            let verified = read_entry(&entry, false)?;
+            if verified.as_ref().map(ExposeSecret::expose_secret) != Some(value.expose_secret()) {
+                return Err(SecretError::MigrationFailed(
+                    "keyring readback mismatch".to_owned(),
+                ));
+            }
+            delete_legacy_entry(&svc, &acc)?;
+            return Ok(Some(value));
+        }
+        Ok(None)
     }
 
     fn set(&self, service: &str, account: &str, value: &SecretString) -> Result<(), SecretError> {
         let svc = validate_identifier(service, "service")?;
         let acc = validate_identifier(account, "account")?;
-        let encoded = Zeroizing::new(encode_dfsec1(value.expose_secret()));
-        #[cfg(target_os = "windows")]
-        if encoded.len() > WINDOWS_CREDENTIAL_MAX_BYTES {
-            return Err(SecretError::BackendFailure(
-                "Secret payload exceeds Windows Credential Manager 2560-byte limit; use an Ed25519 SSH key instead of RSA 4096-bit"
-                    .to_owned(),
-            ));
-        }
-        let entry = keyring::Entry::new(&svc, &acc)
-            .map_err(|err| SecretError::BackendFailure(err.to_string()))?;
-        entry
-            .set_password(&encoded)
-            .map_err(|err| SecretError::BackendFailure(err.to_string()))
+        write_entry(&canonical_entry(&svc, &acc).map_err(keyring_error)?, value)
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<bool, SecretError> {
         let svc = validate_identifier(service, "service")?;
         let acc = validate_identifier(account, "account")?;
-        let entry = keyring::Entry::new(&svc, &acc)
-            .map_err(|err| SecretError::BackendFailure(err.to_string()))?;
-        match entry.delete_credential() {
-            Ok(()) => Ok(true),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(err) => Err(SecretError::BackendFailure(err.to_string())),
-        }
+        let canonical = delete_entry(&canonical_entry(&svc, &acc).map_err(keyring_error)?);
+        // Attempt both even when one backend reports an error.
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let legacy = delete_legacy_entry(&svc, &acc);
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let legacy = Ok(false);
+        Ok(canonical? | legacy?)
     }
 }
 
+fn keyring_error(err: keyring::Error) -> SecretError {
+    SecretError::BackendFailure(err.to_string())
+}
+
+fn canonical_entry(service: &str, account: &str) -> keyring::Result<keyring::Entry> {
+    #[cfg(target_os = "windows")]
+    return keyring::Entry::new_with_target(&format!("{service}/{account}"), service, account);
+    #[cfg(not(target_os = "windows"))]
+    keyring::Entry::new(service, account)
+}
+
+fn decode_keyring_bytes(bytes: &[u8], legacy_utf16: bool) -> Result<String, SecretError> {
+    if legacy_utf16 {
+        if bytes.len() % 2 != 0 {
+            return Err(SecretError::BackendFailure(
+                "invalid legacy UTF-16LE payload".to_owned(),
+            ));
+        }
+        let units = Zeroizing::new(
+            bytes
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect::<Vec<_>>(),
+        );
+        let stored = Zeroizing::new(String::from_utf16(&units).map_err(|_| {
+            SecretError::BackendFailure("invalid legacy UTF-16LE payload".to_owned())
+        })?);
+        decode_dfsec1(&stored)
+    } else {
+        let stored = std::str::from_utf8(bytes)
+            .map_err(|_| SecretError::BackendFailure("keyring payload is not UTF-8".to_owned()))?;
+        decode_dfsec1(stored)
+    }
+}
+
+fn read_entry(
+    entry: &keyring::Entry,
+    legacy_utf16: bool,
+) -> Result<Option<SecretString>, SecretError> {
+    match entry.get_secret() {
+        Ok(bytes) => {
+            let bytes = Zeroizing::new(bytes);
+            let decoded = Zeroizing::new(decode_keyring_bytes(&bytes, legacy_utf16)?);
+            Ok(Some(SecretString::from(decoded.as_str())))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(keyring_error(err)),
+    }
+}
+
+fn write_entry(entry: &keyring::Entry, value: &SecretString) -> Result<(), SecretError> {
+    let encoded = Zeroizing::new(encode_dfsec1(value.expose_secret()));
+    #[cfg(target_os = "windows")]
+    if encoded.len() > WINDOWS_CREDENTIAL_MAX_BYTES {
+        return Err(SecretError::BackendFailure("Secret payload exceeds Windows Credential Manager 2560-byte limit; use an Ed25519 SSH key instead of RSA 4096-bit".to_owned()));
+    }
+    entry.set_secret(encoded.as_bytes()).map_err(keyring_error)
+}
+
+fn delete_entry(entry: &keyring::Entry) -> Result<bool, SecretError> {
+    match entry.delete_credential() {
+        Ok(()) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(err) => Err(keyring_error(err)),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_legacy_entry(service: &str, account: &str) -> Result<Option<SecretString>, SecretError> {
+    read_entry(
+        &keyring::Entry::new(service, account).map_err(keyring_error)?,
+        true,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn delete_legacy_entry(service: &str, account: &str) -> Result<bool, SecretError> {
+    delete_entry(&keyring::Entry::new(service, account).map_err(keyring_error)?)
+}
+
+// Python's old Linux store used service/account, which keyring's username search cannot find.
+#[cfg(target_os = "linux")]
+fn legacy_secret_tool(
+    action: &str,
+    service: &str,
+    account: &str,
+) -> Result<Option<Vec<u8>>, SecretError> {
+    use std::process::{Command, Stdio};
+    let result = Command::new("secret-tool")
+        .args([action, "service", service, "account", account])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match result {
+        Ok(output) if output.status.success() => Ok(Some(output.stdout)),
+        Ok(output) if output.status.code() == Some(1) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(SecretError::BackendFailure(
+            "legacy secret-tool operation failed".to_owned(),
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_legacy_entry(service: &str, account: &str) -> Result<Option<SecretString>, SecretError> {
+    let Some(bytes) = legacy_secret_tool("lookup", service, account)? else {
+        return Ok(None);
+    };
+    let bytes = Zeroizing::new(bytes);
+    let raw = std::str::from_utf8(&bytes).map_err(|_| {
+        SecretError::BackendFailure("legacy keyring payload is not UTF-8".to_owned())
+    })?;
+    let value = Zeroizing::new(decode_dfsec1(raw.trim_end_matches(['\r', '\n']))?);
+    Ok(Some(SecretString::from(value.as_str())))
+}
+
+#[cfg(target_os = "linux")]
+fn delete_legacy_entry(service: &str, account: &str) -> Result<bool, SecretError> {
+    Ok(legacy_secret_tool("clear", service, account)?.is_some())
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub struct MemorySecretBackend {
     entries: Mutex<HashMap<(String, String), String>>,
 }
 
+#[cfg(test)]
 impl SecretBackend for MemorySecretBackend {
     fn backend_name(&self) -> &'static str {
         "memory"
@@ -591,6 +703,67 @@ mod tests {
     }
 
     #[test]
+    fn keyring_wire_bytes_are_padded_base64url_utf8() {
+        let entry =
+            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        for (value, encoded) in [
+            ("a", "dfsec1:YQ=="),
+            ("ab", "dfsec1:YWI="),
+            ("abc", "dfsec1:YWJj"),
+            ("\u{ffff}", "dfsec1:77-_"),
+        ] {
+            write_entry(&entry, &SecretString::from(value)).unwrap();
+            assert_eq!(entry.get_secret().unwrap(), encoded.as_bytes());
+            assert_eq!(
+                read_entry(&entry, false).unwrap().unwrap().expose_secret(),
+                value
+            );
+        }
+        assert!(delete_entry(&entry).unwrap());
+        assert!(!delete_entry(&entry).unwrap());
+        assert!(read_entry(&entry, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_windows_bytes_decode_utf16le_before_dfsec1() {
+        let entry =
+            keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        for value in [
+            "plain legacy 日本語",
+            "dfsec1:YWJj",
+            "private key\nline two\n",
+        ] {
+            let bytes: Vec<u8> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            entry.set_secret(&bytes).unwrap();
+            assert_eq!(
+                read_entry(&entry, true).unwrap().unwrap().expose_secret(),
+                decode_dfsec1(value).unwrap()
+            );
+        }
+        assert!(decode_keyring_bytes(&[0xff], true).is_err());
+        assert!(decode_keyring_bytes(&[0x00, 0xd8], true).is_err());
+        assert!(decode_keyring_bytes(&[0xff], false).is_err());
+    }
+
+    #[test]
+    fn configured_ssh_host_keeps_punctuation_in_secret_account() {
+        let dir = unique_temp_dir("ssh-host");
+        fs::create_dir_all(dir.join("studio")).unwrap();
+        for host in [".gpu_", "_gpu.host-1.", &"a".repeat(64)] {
+            fs::write(
+                dir.join("studio/config.json"),
+                serde_json::json!({"ssh_host":{"host_id":host}}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                read_configured_ssh_slot(&dir).unwrap(),
+                format!("ssh_key:{host}")
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn secret_string_redacts_debug_and_roundtrips_via_manager() {
         let dir = unique_temp_dir("roundtrip");
         let mgr = WorkspaceSecretManager::with_backend(&dir, MemorySecretBackend::default());
@@ -612,12 +785,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_identifiers_and_sanitizes_ssh_slots() {
+    fn rejects_invalid_identifiers_and_preserves_validated_ssh_slots() {
         assert!(validate_identifier("", "slot").is_err());
         assert!(validate_identifier("bad\nslot", "slot").is_err());
         assert!(validate_identifier("bad\"quote", "slot").is_err());
-        assert_eq!(ssh_key_slot("my gpu host#1").unwrap(), "ssh_key:my_gpu_host_1");
-        assert!(ssh_key_slot("...").is_err());
+        assert!(ssh_key_slot("my gpu host#1").is_err());
+        for host in ["...", "_gpu.host-1_", ".host", "host."] {
+            assert_eq!(ssh_key_slot(host).unwrap(), format!("ssh_key:{host}"));
+            assert_eq!(
+                validate_secret_slot(&format!("ssh_key:{host}")).unwrap(),
+                format!("ssh_key:{host}")
+            );
+        }
+        for host in ["-host", " host", "host ", &"a".repeat(65)] {
+            assert!(ssh_key_slot(host).is_err());
+        }
     }
 
     #[test]
@@ -705,6 +887,37 @@ mod tests {
         assert_eq!(del_res["deleted"], true);
         assert_eq!(del_res["present"], false);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_windows_migrates_legacy_utf16_and_delete_removes_both_targets() {
+        let account = format!("ci_migrate_{}", uuid::Uuid::new_v4());
+        let backend = OsKeyringBackend;
+        let legacy = keyring::Entry::new(KEYCHAIN_SERVICE, &account).unwrap();
+        let canonical = keyring::Entry::new_with_target(
+            &format!("{KEYCHAIN_SERVICE}/{account}"),
+            KEYCHAIN_SERVICE,
+            &account,
+        )
+        .unwrap();
+        let value = "legacy 日本語\nkey\n";
+        legacy.set_password(&encode_dfsec1(value)).unwrap();
+        let loaded = backend.get(KEYCHAIN_SERVICE, &account);
+        let canonical_bytes = canonical.get_secret();
+        let legacy_gone = matches!(legacy.get_secret(), Err(keyring::Error::NoEntry));
+        // Recreate a stale legacy copy to exercise explicit deletion of both entries.
+        legacy.set_password("stale legacy copy").unwrap();
+        let deleted = backend.delete(KEYCHAIN_SERVICE, &account);
+        assert_eq!(loaded.unwrap().unwrap().expose_secret(), value);
+        assert_eq!(canonical_bytes.unwrap(), encode_dfsec1(value).as_bytes());
+        assert!(legacy_gone);
+        assert!(deleted.unwrap());
+        assert!(matches!(
+            canonical.get_secret(),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert!(matches!(legacy.get_secret(), Err(keyring::Error::NoEntry)));
     }
 
     #[cfg(target_os = "windows")]

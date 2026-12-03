@@ -10,6 +10,7 @@ import os
 import re
 import secrets as std_secrets
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -47,10 +48,9 @@ _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 def ssh_key_slot(host_id: str) -> str:
     """Return a validated Keychain slot identifier for an SSH host profile."""
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(host_id or "").strip()).strip("._-")
-    if not cleaned:
-        raise ValueError("host_id cannot be empty")
-    return f"ssh_key:{cleaned[:80]}"
+    if not isinstance(host_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", host_id) or host_id.startswith("-"):
+        raise ValueError("Invalid SSH host_id")
+    return f"ssh_key:{host_id}"
 
 
 def is_allowed_secret_slot(slot: str) -> bool:
@@ -176,26 +176,71 @@ class SecretValue:
             self.zeroize()
 
 
+@contextlib.contextmanager
+def _secret_parent(path: Path):
+    metadata = path.parent.lstat()
+    if stat.S_ISLNK(metadata.st_mode) or (
+        getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    ):
+        raise OSError("Refusing symlinked secret directory")
+    if os.name != "posix":
+        yield None
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root_fd = os.open(path.parent.parent, flags)
+    try:
+        fd = os.open(path.parent.name, flags, dir_fd=root_fd)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+    finally:
+        os.close(root_fd)
+
+
+def _secret_file_location(path: Path, parent_fd: int | None) -> tuple[str, dict[str, Any]]:
+    return (str(path), {}) if parent_fd is None else (path.name, {"dir_fd": parent_fd})
+
+
+def _open_secret_file(path: Path, parent_fd: int | None, flags: int) -> int:
+    name, kwargs = _secret_file_location(path, parent_fd)
+    before = os.stat(name, follow_symlinks=False, **kwargs)
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError("Refusing non-regular secret file")
+    fd = os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), **kwargs)
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode) or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+        os.close(fd)
+        raise OSError("Secret file changed during open")
+    return fd
+
+
 def secure_wipe_file(path: Path) -> bool:
-    """Zero-overwrite a regular file (never following symlinks) and unlink it."""
-    if path.is_symlink():
-        path.unlink(missing_ok=True)
-        return True
-    if not path.is_file():
+    """Wipe through a no-follow descriptor and unlink relative to the pinned parent."""
+    try:
+        with _secret_parent(path) as parent_fd:
+            name, kwargs = _secret_file_location(path, parent_fd)
+            metadata = os.stat(name, follow_symlinks=False, **kwargs)
+            if stat.S_ISLNK(metadata.st_mode):
+                os.unlink(name, **kwargs)
+                return True
+            if not stat.S_ISREG(metadata.st_mode):
+                return False
+            fd = _open_secret_file(path, parent_fd, os.O_RDWR)
+            with os.fdopen(fd, "r+b") as fh:
+                remaining = os.fstat(fh.fileno()).st_size
+                chunk = b"\x00" * min(remaining, 65536)
+                while remaining > 0:
+                    written = fh.write(chunk[:remaining])
+                    if not written:
+                        raise OSError("Short write wiping secret file")
+                    remaining -= written
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.unlink(name, **kwargs)
+            return True
+    except FileNotFoundError:
         return False
-    size = path.stat().st_size
-    if size > 0:
-        chunk = b"\x00" * min(size, 65536)
-        with path.open("r+b") as fh:
-            remaining = size
-            while remaining > 0:
-                to_write = min(remaining, len(chunk))
-                fh.write(chunk[:to_write])
-                remaining -= to_write
-            fh.flush()
-            os.fsync(fh.fileno())
-    path.unlink(missing_ok=True)
-    return True
 
 
 @runtime_checkable
@@ -310,20 +355,37 @@ class LinuxSecretServiceBackend:
     def is_available(self) -> bool:
         return sys.platform.startswith("linux") and bool(shutil.which(self.secret_tool_bin))
 
+    def _run(self, action: str, service: str, account: str, *, legacy: bool = False) -> subprocess.CompletedProcess[str]:
+        attrs = ["service", service, "account", account] if legacy else [
+            "service", service, "username", account, "target", "default",
+        ]
+        return self._runner(
+            [self.secret_tool_bin, action, *attrs],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", check=False,
+        )
+
     def get(self, service: str, account: str) -> str | None:
         svc = _validate_identifier(service, "service")
         acc = _validate_identifier(account, "account")
-        proc = self._runner(
-            [self.secret_tool_bin, "lookup", "service", svc, "account", acc],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        if proc.returncode != 0:
+        proc = self._run("lookup", svc, acc)
+        if proc.returncode == 0:
+            return _decode_payload(proc.stdout.rstrip("\r\n"))
+        if proc.returncode != 1:
+            raise OSError("Linux secret-tool lookup failed")
+        legacy = self._run("lookup", svc, acc, legacy=True)
+        if legacy.returncode == 1:
             return None
-        return _decode_payload(proc.stdout.rstrip("\r\n"))
+        if legacy.returncode != 0:
+            raise OSError("Linux legacy secret-tool lookup failed")
+        value = _decode_payload(legacy.stdout.rstrip("\r\n"))
+        self.set(svc, acc, value)
+        verified = self._run("lookup", svc, acc)
+        if verified.returncode != 0 or _decode_payload(verified.stdout.rstrip("\r\n")) != value:
+            raise OSError("Keyring migration readback mismatch")
+        if self._run("clear", svc, acc, legacy=True).returncode not in (0, 1):
+            raise OSError("Linux legacy secret-tool delete failed")
+        return value
 
     def set(self, service: str, account: str, value: str) -> None:
         svc = _validate_identifier(service, "service")
@@ -331,21 +393,9 @@ class LinuxSecretServiceBackend:
         with SecretValue(value) as sec:
             payload = _encode_payload(sec.reveal_str())
         proc = self._runner(
-            [
-                self.secret_tool_bin,
-                "store",
-                "--label",
-                f"DataForge ({acc})",
-                "service",
-                svc,
-                "account",
-                acc,
-            ],
-            input=payload,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
+            [self.secret_tool_bin, "store", "--label", f"DataForge ({acc})",
+             "service", svc, "username", acc, "target", "default", "application", "rust-keyring"],
+            input=payload, capture_output=True, text=True, encoding="utf-8", check=False,
         )
         if proc.returncode != 0:
             raise OSError(f"Linux secret-tool write failed (rc={proc.returncode})")
@@ -353,15 +403,19 @@ class LinuxSecretServiceBackend:
     def delete(self, service: str, account: str) -> bool:
         svc = _validate_identifier(service, "service")
         acc = _validate_identifier(account, "account")
-        proc = self._runner(
-            [self.secret_tool_bin, "clear", "service", svc, "account", acc],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        return proc.returncode == 0
+        deleted = False
+        errors = []
+        for legacy in (False, True):
+            try:
+                proc = self._run("clear", svc, acc, legacy=legacy)
+                if proc.returncode not in (0, 1):
+                    raise OSError("Linux secret-tool delete failed")
+                deleted |= proc.returncode == 0
+            except OSError as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+        return deleted
 
 
 class _WinFileTime(ctypes.Structure):
@@ -445,24 +499,38 @@ class WindowsCredentialBackend:
         acc = _validate_identifier(account, "account")
         return f"{svc}/{acc}"
 
-    def get(self, service: str, account: str) -> str | None:
-        if not self.is_available():
-            return None
+    def _read(self, target: str, encoding: str) -> str | None:
         advapi32 = self._get_advapi32()
         p_cred = ctypes.POINTER(_WinCredentialW)()
-        target = self._target(service, account)
         ok = advapi32.CredReadW(target, self._CRED_TYPE_GENERIC, 0, ctypes.byref(p_cred))
         if not ok:
+            err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+            if err not in (0, 1168):  # ERROR_NOT_FOUND
+                raise OSError(f"CredReadW failed (winerror={err})")
             return None
         try:
             cred = p_cred.contents
             size = int(cred.CredentialBlobSize)
-            if size <= 0 or not cred.CredentialBlob:
-                return ""
-            raw = ctypes.string_at(cred.CredentialBlob, size)
-            return _decode_payload(raw.decode("utf-8"))
+            raw = ctypes.string_at(cred.CredentialBlob, size) if size and cred.CredentialBlob else b""
+            return _decode_payload(raw.decode(encoding))
         finally:
             advapi32.CredFree(p_cred)
+
+    def get(self, service: str, account: str) -> str | None:
+        if not self.is_available():
+            return None
+        target = self._target(service, account)
+        value = self._read(target, "utf-8")
+        if value is not None:
+            return value
+        legacy_target = f"{account}.{service}"
+        value = self._read(legacy_target, "utf-16-le")
+        if value is not None:
+            self.set(service, account, value)
+            if self._read(target, "utf-8") != value:
+                raise OSError("Keyring migration readback mismatch")
+            self._delete_target(legacy_target)
+        return value
 
     def set(self, service: str, account: str, value: str) -> None:
         if not self.is_available():
@@ -505,12 +573,28 @@ class WindowsCredentialBackend:
             if len(blob_bytes) > 0:
                 ctypes.memset(ctypes.addressof(blob_arr), 0, len(blob_bytes))
 
+    def _delete_target(self, target: str) -> bool:
+        deleted = self._get_advapi32().CredDeleteW(target, self._CRED_TYPE_GENERIC, 0)
+        if not deleted:
+            err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+            if err not in (0, 1168):
+                raise OSError(f"CredDeleteW failed (winerror={err})")
+        return bool(deleted)
+
     def delete(self, service: str, account: str) -> bool:
         if not self.is_available():
             return False
-        advapi32 = self._get_advapi32()
         target = self._target(service, account)
-        return bool(advapi32.CredDeleteW(target, self._CRED_TYPE_GENERIC, 0))
+        deleted = False
+        errors = []
+        for entry in (target, f"{account}.{service}"):
+            try:
+                deleted |= self._delete_target(entry)
+            except OSError as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+        return deleted
 
 
 class FileFallbackSecretBackend:
@@ -533,10 +617,11 @@ class FileFallbackSecretBackend:
         _validate_identifier(service, "service")
         _validate_identifier(account, "account")
         target = self.slot_path(account)
-        if not target.is_file() or target.is_symlink():
-            return None
         try:
-            return target.read_text(encoding="utf-8")
+            with _secret_parent(target) as parent_fd:
+                fd = _open_secret_file(target, parent_fd, os.O_RDONLY)
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    return fh.read()
         except OSError:
             return None
 
@@ -547,39 +632,35 @@ class FileFallbackSecretBackend:
         if target.parent.is_symlink():
             raise OSError("Refusing to write secrets into symlinked directory")
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if os.name == "posix":
-            os.chmod(target.parent, 0o700)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.{std_secrets.token_hex(6)}.tmp")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         raw_bytes = value.encode("utf-8")
-        fd = os.open(str(tmp), flags, 0o600)
-        try:
-            view = memoryview(raw_bytes)
-            written = 0
-            while written < len(view):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError("Short write writing secret fallback file")
-                written += n
-            os.fsync(fd)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
-            raise
-        os.close(fd)
-        if os.name == "posix":
-            os.chmod(tmp, 0o600)
-        tmp.replace(target)
-        if os.name == "posix":
-            os.chmod(target, 0o600)
+        with _secret_parent(target) as parent_fd:
+            if parent_fd is not None:
+                os.fchmod(parent_fd, 0o700)
+            tmp_name, kwargs = _secret_file_location(tmp, parent_fd)
+            fd = os.open(tmp_name, flags, 0o600, **kwargs)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if parent_fd is None:
+                    os.replace(tmp, target)
+                else:
+                    os.replace(tmp.name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp_name, **kwargs)
 
     def delete(self, service: str, account: str) -> bool:
         _validate_identifier(service, "service")
         _validate_identifier(account, "account")
         target = self.slot_path(account)
-        return secure_wipe_file(target)
+        try:
+            return secure_wipe_file(target)
+        except OSError:
+            return False
 
 
 class InMemorySecretBackend:
@@ -606,7 +687,7 @@ def _select_backend(workspace: Path, backend: SecretBackend | None) -> SecretBac
     if backend is not None:
         return backend
     mode = str(os.environ.get("DATAFORGE_SECRET_BACKEND") or "auto").strip().lower()
-    if mode == "file":
+    if mode in {"file", "file_fallback"}:
         return FileFallbackSecretBackend(workspace)
     if mode == "memory":
         return InMemorySecretBackend()
@@ -699,10 +780,11 @@ class WorkspaceSecretVault:
         if self.backend.backend_name == FileFallbackSecretBackend.backend_name:
             return False
         path = Path(legacy_path)
-        if path.is_symlink() or not path.is_file():
-            return False
         try:
-            raw_text = path.read_text(encoding="utf-8")
+            with _secret_parent(path) as parent_fd:
+                fd = _open_secret_file(path, parent_fd, os.O_RDONLY)
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    raw_text = fh.read()
         except OSError:
             return False
         if not raw_text.strip():

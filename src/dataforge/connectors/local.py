@@ -222,6 +222,9 @@ class LocalIndexer(Indexer):
             metadata={
                 "connection_id": connection_id,
                 "provider_item_key": logical,
+                "filesystem_relative_path": (
+                    path.relative_to(connection.endpoint).as_posix() if logical != "." else "."
+                ),
                 "size_bytes": entry_stat.st_size,
                 "modified_at": datetime.fromtimestamp(entry_stat.st_mtime, UTC).isoformat(),
                 **({"original_filename": path.name} if logical == "." else {}),
@@ -331,10 +334,17 @@ class LocalMaterializer(Materializer):
                 diagnostic_code="DF103",
             )
         logical = _logical_path(descriptor.locator, connection_id)
+        filesystem_path = descriptor.metadata.get("filesystem_relative_path", logical)
+        if not isinstance(filesystem_path, str) or _normalize_relative_path(filesystem_path) != logical:
+            raise ConnectorError(
+                ConnectorErrorKind.SOURCE_STATE_INVALID,
+                "local source filesystem path does not match its identity",
+                diagnostic_code="DF109",
+            )
         if logical == ".":
             candidate = root
         else:
-            relative = Path(logical)
+            relative = Path(filesystem_path)
             if relative.is_absolute() or ".." in relative.parts:
                 raise ConnectorError(
                     ConnectorErrorKind.SOURCE_UNSUPPORTED,

@@ -14,6 +14,9 @@ class TempArtifactWriter(Protocol):
     def close(self) -> None:
         ...
 
+    def discard(self) -> None:
+        ...
+
     def open_for_read(self) -> BinaryIO:
         ...
 

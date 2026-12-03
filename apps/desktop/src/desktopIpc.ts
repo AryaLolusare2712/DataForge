@@ -42,6 +42,8 @@ export type BackendStatus = {
 };
 
 export type WorkspaceResult = {
+  /** Frontend identity from the host's path-based recent-workspace ID. */
+  workspaceId?: string;
   state: "not_selected" | "missing" | "valid" | "invalid" | "version_mismatch";
   created?: boolean | null;
   displayName?: string | null;

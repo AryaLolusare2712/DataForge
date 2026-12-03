@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from dataforge.security.secrets import redact_secret_text
+from dataforge.state import LocalFileLock
 from dataforge.security.supply_chain import (
     UNSAFE_WEIGHT_EXTENSIONS,
     assert_model_artifact_safe,
@@ -81,6 +83,24 @@ _LIBRARY_BY_KIND = {
     "hf_merged": "transformers",
     "steering_vector": "transformers",
 }
+
+
+def _validate_https_url(url: str) -> urllib.parse.ParseResult:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if (
+            parsed.scheme.lower() != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or (parsed.port is not None and not 1 <= parsed.port <= 65535)
+            or any(char.isspace() or ord(char) < 32 for char in url)
+            or "\\" in parsed.netloc
+        ):
+            raise ValueError("invalid HTTPS URL")
+    except ValueError:
+        raise StudioError("DF618", "Hugging Face request URL must use HTTPS with a valid authority") from None
+    return parsed
 
 
 def mask_hf_token(token: str | None) -> str:
@@ -181,6 +201,8 @@ class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
         parsed_new = urllib.parse.urlparse(redirected.full_url)
         if self._enforce_https and parsed_new.scheme.lower() != "https":
             raise StudioError("DF618", "Blocked non-HTTPS Hugging Face redirect")
+        if self._enforce_https:
+            _validate_https_url(redirected.full_url)
         target_host = (parsed_new.hostname or "").lower()
         if target_host not in self._allowed_auth_hosts:
             for key in list(redirected.headers.keys()):
@@ -383,9 +405,7 @@ class HuggingFaceHubClient:
         timeout_s: float = 60.0,
     ) -> None:
         cleaned_base = str(base_url or HF_HUB_BASE_URL).rstrip("/")
-        parsed = urllib.parse.urlparse(cleaned_base)
-        if opener is None and parsed.scheme.lower() != "https":
-            raise StudioError("DF618", "Hugging Face Hub endpoint must use HTTPS")
+        parsed = _validate_https_url(cleaned_base)
         self._token = str(token or "").strip()
         self.base_url = cleaned_base
         self._base_host = (parsed.hostname or "huggingface.co").lower()
@@ -421,6 +441,7 @@ class HuggingFaceHubClient:
         headers: Mapping[str, str] | None = None,
         include_auth: bool = True,
     ) -> Any:
+        _validate_https_url(url)
         merged = self._auth_headers(url) if include_auth else {"User-Agent": "DataForge-Studio/0.3.0"}
         if headers:
             merged.update(headers)
@@ -712,10 +733,8 @@ class HuggingFaceHubClient:
         staging_parent = Path(dest_root) / ".staging"
         staging_parent.mkdir(parents=True, exist_ok=True)
         slug = clean_repo.replace("/", "--")
-        staging_dir = staging_parent / f"{slug}--{pinned_rev[:12]}--{os.getpid()}"
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(tempfile.mkdtemp(prefix=f"{slug}--{pinned_rev[:12]}--", dir=staging_parent))
+        final_dir = kind_dir / f"{slug}--{pinned_rev[:12]}"
 
         downloaded_files: list[dict[str, Any]] = []
         security_report: dict[str, Any] = {"passed": True, "blocked": False, "findings": [], "scanned_files": 0}
@@ -743,29 +762,39 @@ class HuggingFaceHubClient:
                     "findings": [],
                 }
 
-            final_dir = kind_dir / f"{slug}--{pinned_rev[:12]}"
+            total_bytes = sum(int(item["size"]) for item in downloaded_files)
+            manifest = {
+                "repo_id": clean_repo,
+                "kind": kind,
+                "revision": pinned_rev,
+                "local_dir": str(final_dir),
+                "files": downloaded_files,
+                "skipped_files": skipped,
+                "total_bytes": total_bytes,
+                "security_report": security_report,
+                "pulled_at": utc_now_iso(),
+            }
+            (staging_dir / "manifest.json").write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
             kind_dir.mkdir(parents=True, exist_ok=True)
-            if final_dir.exists():
-                shutil.rmtree(final_dir)
-            shutil.move(str(staging_dir), str(final_dir))
+            lock_id = hashlib.sha256(str(final_dir.resolve()).encode()).hexdigest()
+            with LocalFileLock(Path(dest_root) / ".locks" / f"pull-{lock_id}.lock", timeout=120):
+                backup_dir = staging_dir.with_name(staging_dir.name + ".previous")
+                if final_dir.exists():
+                    os.replace(final_dir, backup_dir)
+                try:
+                    os.replace(staging_dir, final_dir)
+                except BaseException:
+                    if backup_dir.exists():
+                        os.replace(backup_dir, final_dir)
+                    raise
+                shutil.rmtree(backup_dir, ignore_errors=True)
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
-        total_bytes = sum(int(item["size"]) for item in downloaded_files)
-        manifest = {
-            "repo_id": clean_repo,
-            "kind": kind,
-            "revision": pinned_rev,
-            "local_dir": str(final_dir),
-            "files": downloaded_files,
-            "skipped_files": skipped,
-            "total_bytes": total_bytes,
-            "security_report": security_report,
-            "pulled_at": utc_now_iso(),
-        }
         manifest_path = final_dir / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
         manifest["manifest_path"] = str(manifest_path)
         return manifest
 
@@ -776,7 +805,7 @@ class HuggingFaceHubClient:
         item: _PreparedUploadFile,
         extra_headers: Mapping[str, str],
     ) -> None:
-        parsed = urllib.parse.urlparse(upload_url)
+        parsed = _validate_https_url(upload_url)
         target_host = (parsed.hostname or "").lower()
         include_auth = target_host in HF_ALLOWED_API_HOSTS or target_host == self._base_host
         headers = {str(k): str(v) for k, v in extra_headers.items()}
@@ -827,9 +856,17 @@ class HuggingFaceHubClient:
         }
         if len(parts) == 2:
             create_payload["organization"] = parts[0]
-        self._request_json("/api/repos/create", method="POST", payload=create_payload, allow_conflict=True)
+        created = self._request_json("/api/repos/create", method="POST", payload=create_payload, allow_conflict=True)
 
         encoded_repo = "/".join(urllib.parse.quote(seg, safe="") for seg in parts)
+        actual_private = bool(private)
+        if isinstance(created, Mapping) and created.get("already_exists"):
+            info = self._request_json(f"/api/models/{encoded_repo}")
+            if not isinstance(info, Mapping) or type(info.get("private")) is not bool:
+                raise StudioError("DF618", "Cannot verify existing Hugging Face repository visibility")
+            actual_private = info["private"]
+            if private and not actual_private:
+                raise StudioError("DF618", "Private upload refused: existing Hugging Face repository is public")
         encoded_branch = urllib.parse.quote(clean_branch, safe="")
         preupload_req = {
             "files": [
@@ -887,7 +924,7 @@ class HuggingFaceHubClient:
                 verify_action = actions.get("verify") if isinstance(actions.get("verify"), Mapping) else None
                 if verify_action and verify_action.get("href"):
                     verify_url = str(verify_action["href"])
-                    verify_host = (urllib.parse.urlparse(verify_url).hostname or "").lower()
+                    verify_host = (_validate_https_url(verify_url).hostname or "").lower()
                     self._request_json(
                         verify_url,
                         method="POST",
@@ -955,7 +992,7 @@ class HuggingFaceHubClient:
             "commit_url": commit_url or f"{self.base_url}/{clean_repo}/tree/{clean_branch}",
             "commit_oid": commit_oid,
             "branch": clean_branch,
-            "private": bool(private),
+            "private": actual_private,
             "uploaded_files": [item.rfilename for item in prepared],
             "lfs_files": [item.rfilename for item in lfs_items],
             "total_bytes": sum(item.size for item in prepared),

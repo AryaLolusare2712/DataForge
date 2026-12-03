@@ -278,23 +278,29 @@ export function ExportPage({ ready }: { ready: boolean }) {
   const [selected, setSelected] = useState("");
   const [prepared, setPrepared] = useState<ExportPreparation | null>(null);
   const [destination, setDestination] = useState<(ExportDestination & { displayName: string; displayPath: string }) | null>(null);
-  const [result, setResult] = useState<ExportResult | null>(null);
+  const [completed, setCompleted] = useState<{ manifestId: string; result: ExportResult } | null>(null);
+  const result = completed?.manifestId === selected ? completed.result : null;
+  const [exporting, setExporting] = useState(false);
+  const exportInFlight = useRef(false);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dataset = listing.datasets.find((item) => item.manifestArtifactId === selected);
 
   useEffect(() => {
+    if (exporting) return;
     if (!listing.datasets.some((item) => item.manifestArtifactId === selected)) {
       const first = listing.datasets.find((item) => item.verificationState === "VALID") ?? listing.datasets[0];
       setSelected(first?.manifestArtifactId ?? "");
       setPrepared(null);
     }
-  }, [listing.datasets, selected]);
+  }, [listing.datasets, selected, exporting]);
   useEffect(() => {
     let active = true;
     if (!ready || !dataset || dataset.verificationState !== "VALID") { setPrepared(null); return; }
     setPrepared(null);
-    setResult(null);
+    setCompleted(null);
     setLoading(true);
     void desktopIpc.prepareExport(dataset.manifestArtifactId, dataset.manifestContentHash)
       .then((value) => { if (active) { setPrepared(value); setError(null); } })
@@ -310,19 +316,23 @@ export function ExportPage({ ready }: { ready: boolean }) {
       setDestination(selection.selected && selection.displayName && selection.displayPath
         ? { ...selection, displayName: selection.displayName, displayPath: selection.displayPath }
         : null);
-      setResult(null);
+      setCompleted(null);
       if (selection.selected && (!selection.displayName || !selection.displayPath)) setError(t("export.destinationUnavailable"));
-    } catch (reason) { setDestination(null); setResult(null); setError(safeError(reason, t)); }
+    } catch (reason) { setDestination(null); setCompleted(null); setError(safeError(reason, t)); }
   }
 
   async function runExport() {
-    if (!dataset || !prepared || prepared.verificationState !== "VALID" || !destination) return;
+    if (exportInFlight.current || !dataset || !prepared || prepared.verificationState !== "VALID" || !destination) return;
+    const manifestId = dataset.manifestArtifactId;
+    exportInFlight.current = true;
+    setExporting(true);
     setLoading(true);
     setError(null);
-    setResult(null);
+    setCompleted(null);
     try {
       const exportResult = await desktopIpc.runExport(dataset.manifestArtifactId, dataset.manifestContentHash);
-      setResult(exportResult);
+      if (selectedRef.current !== manifestId) return;
+      setCompleted({ manifestId, result: exportResult });
       pushToast({ kind: "success", title: t("toast.exportComplete"), detail: exportResult.outputName });
       appendOutput({ level: "success", source: "export", message: exportResult.outputName });
     }
@@ -330,7 +340,7 @@ export function ExportPage({ ready }: { ready: boolean }) {
       setError(safeError(reason, t));
       if (reason instanceof DesktopIpcError && reason.diagnostic.code === "DF612") setDestination(null);
     }
-    finally { setLoading(false); }
+    finally { exportInFlight.current = false; setExporting(false); setLoading(false); }
   }
 
   if (!ready) return <section className="d5-panel"><Empty>{t("export.localWorkspace")}</Empty><button type="button" className="primary-action empty-inline-action" onClick={requestWorkspacePick}>{t("workbench.chooseWorkspace")}</button></section>;
@@ -359,15 +369,16 @@ export function ExportPage({ ready }: { ready: boolean }) {
               key={item.manifestArtifactId}
               type="button"
               className={`d5-export-dataset${item.manifestArtifactId === selected ? " selected" : ""}`}
+              disabled={exporting}
               aria-pressed={item.manifestArtifactId === selected}
-              onClick={() => { setSelected(item.manifestArtifactId); setError(null); setDestination(null); setResult(null); }}
+              onClick={() => { setSelected(item.manifestArtifactId); setError(null); setDestination(null); setCompleted(null); }}
             >
               <strong>{datasetTitle(item, t)}</strong>
               <span>{dateLabel(item.publishedAt, language, t)} · {countLabel(item.counts?.accepted, t)} · {t(item.verificationState === "VALID" ? "export.verified" : "export.needsAttention")}</span>
               <span>{splitCountLabel(item.splitCounts, t)}</span>
             </button>)}
           </div>}
-      {listing.datasets.length > 0 && <div className="d5-page-nav"><button type="button" className="secondary-action" onClick={listing.previous} disabled={!listing.hasPrevious || listing.loading}>{t("export.previousDatasets")}</button><span>{listing.loading ? t("export.loading") : t("export.shown", { count: listing.datasets.length })}</span><button type="button" className="secondary-action" onClick={listing.next} disabled={!listing.hasNext || listing.loading}>{t("export.moreDatasets")}</button></div>}
+      {listing.datasets.length > 0 && <div className="d5-page-nav"><button type="button" className="secondary-action" onClick={listing.previous} disabled={exporting || !listing.hasPrevious || listing.loading}>{t("export.previousDatasets")}</button><span>{listing.loading ? t("export.loading") : t("export.shown", { count: listing.datasets.length })}</span><button type="button" className="secondary-action" onClick={listing.next} disabled={exporting || !listing.hasNext || listing.loading}>{t("export.moreDatasets")}</button></div>}
       {dataset && <section className="d5-selected-dataset" aria-label={t("export.selectedDataset")}>
         <h3>{t("export.selectedDataset")}</h3>
         <strong>{datasetTitle(dataset, t)}</strong>
@@ -385,7 +396,7 @@ export function ExportPage({ ready }: { ready: boolean }) {
     </div>
     <section className={`d5-export-step d5-export-step-${step2State}`} data-export-step="2" data-state={step2State} aria-labelledby="export-destination-heading">
       <div className="d5-export-step-heading"><span className="step-number" aria-hidden="true">2</span><div><span className="export-step-label">{t("export.step2")}</span><h2 id="export-destination-heading">{t("export.chooseDestination")}</h2><p>{t("export.step2Help")}</p></div><span className={`export-step-state ${step2State}`}>{t(exportStateKeys[step2State])}</span></div>
-      <button type="button" className="secondary-action" onClick={() => void chooseDestination()} disabled={loading || !exportReady}>{t("export.chooseDestination")}</button>
+      <button type="button" className="secondary-action" onClick={() => void chooseDestination()} disabled={exporting || loading || !exportReady}>{t("export.chooseDestination")}</button>
       {destination ? <p className="export-path"><strong>{t("export.saveTo")}</strong><code title={destination.displayPath} tabIndex={0}>{destination.displayPath}</code></p> : <p className="export-destination-required" role="status">{!dataset ? t("export.step3SelectDataset") : !exportReady ? t("export.step3VerifyDataset") : t("export.noDestination")}</p>}
     </section>
     <section className={`d5-export-step d5-export-step-${step3State}`} data-export-step="3" data-state={step3State} aria-labelledby="export-action-heading">
@@ -393,7 +404,7 @@ export function ExportPage({ ready }: { ready: boolean }) {
       <h3>{t("export.willExport")}</h3>
       {files.length > 0 ? <ul className="export-expected-files">{files.map((file) => <li key={file}>{file}</li>)}</ul> : <p>{t("export.waitingContents")}</p>}
       {step3Reason && <p className="export-destination-required" role="status">{t(step3Reason)}</p>}
-      <button type="button" className="primary-action" onClick={() => void runExport()} disabled={loading || !exportReady || !destination}>{loading ? t("export.exporting") : t("export.exportDataset")}</button>
+      <button type="button" className="primary-action" onClick={() => void runExport()} disabled={exporting || loading || !exportReady || !destination}>{loading ? t("export.exporting") : t("export.exportDataset")}</button>
     </section>
     {result && <div className="d5-panel d5-success" role="status"><strong>{t("export.complete")}</strong><span>{t("export.successFiles", { quality: result.qualityCeiling })}</span>{outputPath ? <p className="export-path"><strong>{t("export.savedToLabel")}</strong><code data-testid="export-success-path" title={outputPath} tabIndex={0}>{outputPath}</code></p> : <p>{t("export.destinationUnavailable")}</p>}<ul>{result.files.map((file) => <li key={file}><code>{file}</code></li>)}</ul></div>}
   </section>;

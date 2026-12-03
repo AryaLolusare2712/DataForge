@@ -5,7 +5,6 @@ import queue
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -834,7 +833,10 @@ class PluginHost:
         cleanup_fn = None
         preexec_fn = None
         if sandbox_policy is not None:
-            launch = prepare_sandboxed_command(command, sandbox_policy)
+            try:
+                launch = prepare_sandboxed_command(command, sandbox_policy)
+            except (OSError, RuntimeError):
+                raise PluginError("process_start_failed") from None
             launch_argv = launch.argv
             cleanup_fn = launch.cleanup
             preexec_fn = launch.preexec_fn
@@ -857,7 +859,7 @@ class PluginHost:
             if cleanup_fn is not None:
                 process._dataforge_sandbox_cleanup = cleanup_fn  # type: ignore[attr-defined]
             return process
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             if cleanup_fn is not None:
                 cleanup_fn()
             raise PluginError("process_start_failed") from None
@@ -885,13 +887,21 @@ class PluginHost:
             ]
         storage_root = runtime.parents[1] if runtime.parent.name == "installed" and len(runtime.parents) >= 2 else environment.parent
         plugin_tmp = storage_root / "tmp" / manifest.plugin_id
-        plugin_tmp.mkdir(parents=True, exist_ok=True)
-        sys_tmp = Path(tempfile.gettempdir())
+        plugin_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if plugin_tmp.is_symlink():
+            raise PluginError("process_start_failed")
+        if os.name == "posix":
+            plugin_tmp.chmod(0o700)
+        readable_dirs = [runtime, environment]
+        if not getattr(sys, "frozen", False):
+            readable_dirs.append(Path(__file__).resolve().parents[2])
         policy = SandboxPolicy(
             workspace_dir=storage_root,
-            writable_dirs=(plugin_tmp, sys_tmp),
-            readable_dirs=(runtime, environment, storage_root, sys_tmp),
+            writable_dirs=(plugin_tmp,),
+            readable_dirs=tuple(readable_dirs),
             allow_network=("network" in manifest.permissions),
+            mode="auto",
+            read_workspace=False,
         )
         return PluginHost._spawn_process(
             command,

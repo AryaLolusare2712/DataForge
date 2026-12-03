@@ -54,6 +54,7 @@ from dataforge.segmenters import ConversationSegmentStage
 from dataforge.sources import SourceIngestionService
 from dataforge.state import (
     LocalFileLock,
+    RunLockBusyError,
     RunPlanMismatchError,
     RunState,
     SQLiteExternalJobRepository,
@@ -323,8 +324,9 @@ class WorkflowFailure(StateError):
 
 
 class RunExecutionFailure(WorkflowFailure):
-    def __init__(self, run_id: str, diagnostic_code: str):
+    def __init__(self, run_id: str, diagnostic_code: str, *, run_state: str = "FAILED"):
         self.run_id = run_id
+        self.run_state = run_state
         super().__init__(diagnostic_code)
 
 
@@ -1302,6 +1304,8 @@ def _run_m11_identity(
             )
         except RunPlanMismatchError:
             raise
+        except RunLockBusyError:
+            raise RunExecutionFailure(run_id, "DF108", run_state="RUNNING") from None
         except Exception as exc:  # noqa: BLE001 - persist failure; CLI emits only a catalog code
             try:
                 state.mark_run_failed(run_id)
@@ -1451,6 +1455,8 @@ def run_workspace(
             )
         except RunPlanMismatchError:
             raise
+        except RunLockBusyError:
+            raise RunExecutionFailure(run_id, "DF108", run_state="RUNNING") from None
         except Exception as exc:  # noqa: BLE001 - persist failure, then expose only its catalog code
             try:
                 state.mark_run_failed(run_id)
@@ -1529,6 +1535,8 @@ def _resume_or_retry(
             )
         except RunPlanMismatchError:
             raise
+        except RunLockBusyError:
+            raise RunExecutionFailure(new_id, "DF108", run_state="RUNNING") from None
         except Exception as exc:  # noqa: BLE001 - preserve failed history and expose only its catalog code
             try:
                 state.mark_run_failed(new_id)

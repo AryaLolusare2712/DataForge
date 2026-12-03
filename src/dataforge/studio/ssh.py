@@ -32,7 +32,7 @@ from dataforge.security.secrets import (
 from .compute import ComputeLaunchRequest, ComputeRunHandle
 from .local import StudioRunCancelled, terminate_local_process_tree
 from .models import SshHostConfig, SshHostKeyPolicy, StudioError, require_text
-from .telemetry import consume_dataforge_event_lines, extract_emitted_artifact_targets
+from .telemetry import append_telemetry_event, consume_dataforge_event_lines, extract_emitted_artifact_targets
 
 _REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9_./~+-]{1,512}$")
 _UNSAFE_REMOTE_DIR_RE = re.compile(r"[\x00\r\n;|&$`'\"\\]")
@@ -42,7 +42,7 @@ _SHA256_STREAM_CHUNK_BYTES = 1024 * 1024
 _REMOTE_PROBE_SCRIPT = (
     "import importlib.metadata, importlib.util, json, platform, shutil, sys; "
     "pkgs = {}; "
-    "names = ('torch', 'transformers', 'peft', 'trl', 'datasets', 'accelerate', 'safetensors', 'bitsandbytes', 'unsloth'); "
+    "names = ('torch', 'transformers', 'peft', 'trl', 'datasets', 'accelerate', 'safetensors', 'bitsandbytes', 'unsloth')\n"
     "for n in names:\n"
     "    v = None\n"
     "    try:\n"
@@ -137,6 +137,12 @@ def _strict_host_key_option(policy: SshHostKeyPolicy) -> str:
     return "yes" if policy == "strict" else "accept-new"
 
 
+def _format_known_hosts_option(known_hosts_path: str) -> str:
+    if any(ch.isspace() for ch in known_hosts_path):
+        return f'UserKnownHostsFile="{known_hosts_path}"'
+    return f"UserKnownHostsFile={known_hosts_path}"
+
+
 def build_ssh_base_args(
     host: SshHostConfig,
     *,
@@ -172,7 +178,7 @@ def build_ssh_base_args(
         "ServerAliveCountMax=3",
     ]
     if host.known_hosts_path:
-        args.extend(["-o", f"UserKnownHostsFile={host.known_hosts_path}"])
+        args.extend(["-o", _format_known_hosts_option(host.known_hosts_path)])
     args.extend(["--", f"{host.username}@{host.hostname}"])
     return args
 
@@ -205,7 +211,7 @@ def build_scp_base_args(
         f"ConnectTimeout={max(1, int(effective_timeout))}",
     ]
     if host.known_hosts_path:
-        args.extend(["-o", f"UserKnownHostsFile={host.known_hosts_path}"])
+        args.extend(["-o", _format_known_hosts_option(host.known_hosts_path)])
     if recursive:
         args.append("-r")
     args.append("--")
@@ -619,9 +625,6 @@ def run_ssh_script(
             "start_new_session": (os.name != "nt"),
         }
         proc = popen_factory(ssh_exec_cmd, **popen_kwargs)
-        if on_process_start is not None:
-            on_process_start(proc)
-
         timed_out = threading.Event()
 
         def _on_timeout() -> None:
@@ -630,7 +633,6 @@ def run_ssh_script(
 
         timer = threading.Timer(float(timeout_s), _on_timeout)
         timer.daemon = True
-        timer.start()
 
         stderr_chunks: list[str] = []
 
@@ -650,12 +652,16 @@ def run_ssh_script(
                     proc.stderr.close()
 
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        stderr_thread.start()
 
         events: list[dict[str, Any]] = []
         tail_buf = ""
         line_buf = ""
+        returncode = None
         try:
+            if on_process_start is not None:
+                on_process_start(proc)
+            timer.start()
+            stderr_thread.start()
             assert proc.stdout is not None
             for chunk in iter(proc.stdout.readline, ""):
                 if cancel_event is not None and cancel_event.is_set():
@@ -664,7 +670,7 @@ def run_ssh_script(
                 tail_buf = (tail_buf + chunk)[-_MAX_STDIO_TAIL_CHARS:]
                 line_buf, parsed = consume_dataforge_event_lines(line_buf, chunk)
                 for ev in parsed:
-                    events.append(ev)
+                    append_telemetry_event(events, ev)
                     if on_event is not None:
                         on_event(ev)
             if cancel_event is not None and cancel_event.is_set():
@@ -672,7 +678,7 @@ def run_ssh_script(
             else:
                 line_buf, final_parsed = consume_dataforge_event_lines(line_buf, "", flush=True)
                 for ev in final_parsed:
-                    events.append(ev)
+                    append_telemetry_event(events, ev)
                     if on_event is not None:
                         on_event(ev)
             with contextlib.suppress(OSError):
@@ -680,7 +686,24 @@ def run_ssh_script(
             returncode = proc.wait()
         finally:
             timer.cancel()
-            stderr_thread.join(timeout=2.0)
+            if returncode is None:
+                try:
+                    with contextlib.suppress(Exception):  # Cleanup must preserve the worker/callback error.
+                        _best_effort_remote_kill(
+                            host, key_path=key_path, ssh_bin=resolved_ssh,
+                            remote_job_dir=remote_job_dir, env=env, run_cmd=run_cmd,
+                        )
+                finally:
+                    terminate_local_process_tree(proc)
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            proc.wait()
+            if stderr_thread.ident is not None:
+                stderr_thread.join(timeout=2.0)
+            if proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
 
         stderr_text = redact_secret_text("".join(stderr_chunks)[-_MAX_STDIO_TAIL_CHARS:])
 
@@ -735,51 +758,12 @@ def run_ssh_script(
                     tmp_file = download_dir / f".{safe_name}.{os.getpid()}.{threading.get_ident()}.tmp"
                     with contextlib.suppress(OSError):
                         tmp_file.unlink()
-                    scp_dl = build_scp_base_args(host, key_path=key_path, scp_bin=resolved_scp)
-                    scp_dl.extend([f"{host.username}@{host.hostname}:{resolved_remote}", str(tmp_file)])
-                    dl_proc = run_cmd(
-                        scp_dl,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        env=env,
-                        timeout=1800,
-                        check=False,
-                    )
-                    if dl_proc.returncode == 0 and tmp_file.is_file():
-                        actual_sha, actual_size = _sha256_file_stream(tmp_file)
-                        if expected_sha is not None and actual_sha != expected_sha:
-                            with contextlib.suppress(OSError):
-                                tmp_file.unlink()
-                            raise StudioError(
-                                "DF099",
-                                f"Downloaded SSH artifact SHA-256 mismatch for {safe_name}",
-                            )
-                        tmp_file.replace(local_path)
-                        downloaded[local_key] = str(local_path)
-                        download_metadata[local_key] = {
-                            "path": str(local_path),
-                            "size_bytes": actual_size,
-                            "sha256": actual_sha,
-                            "verified_sha256": expected_sha is not None,
-                        }
-                    else:
-                        with contextlib.suppress(OSError):
-                            tmp_file.unlink()
-                        tmp_dir = download_dir / f".{safe_name}.{os.getpid()}.{threading.get_ident()}.dir.tmp"
-                        if tmp_dir.exists():
-                            shutil.rmtree(tmp_dir, ignore_errors=True)
-                        scp_dir = build_scp_base_args(
-                            host,
-                            key_path=key_path,
-                            scp_bin=resolved_scp,
-                            recursive=True,
-                        )
-                        scp_dir.extend([f"{host.username}@{host.hostname}:{resolved_remote}", str(tmp_dir)])
-                        dir_proc = run_cmd(
-                            scp_dir,
+                    tmp_dir = download_dir / f".{safe_name}.{os.getpid()}.{threading.get_ident()}.dir.tmp"
+                    try:
+                        scp_dl = build_scp_base_args(host, key_path=key_path, scp_bin=resolved_scp)
+                        scp_dl.extend([f"{host.username}@{host.hostname}:{resolved_remote}", str(tmp_file)])
+                        dl_proc = run_cmd(
+                            scp_dl,
                             stdin=subprocess.DEVNULL,
                             capture_output=True,
                             text=True,
@@ -789,21 +773,65 @@ def run_ssh_script(
                             timeout=1800,
                             check=False,
                         )
-                        if dir_proc.returncode != 0 or not tmp_dir.is_dir():
-                            shutil.rmtree(tmp_dir, ignore_errors=True)
-                            err_msg = redact_secret_text(
-                                (dir_proc.stderr or dl_proc.stderr or dl_proc.stdout or "").strip()
+                        if dl_proc.returncode == 0 and tmp_file.is_file():
+                            actual_sha, actual_size = _sha256_file_stream(tmp_file)
+                            if expected_sha is not None and actual_sha != expected_sha:
+                                raise StudioError(
+                                    "DF099",
+                                    f"Downloaded SSH artifact SHA-256 mismatch for {safe_name}",
+                                )
+                            tmp_file.replace(local_path)
+                            downloaded[local_key] = str(local_path)
+                            download_metadata[local_key] = {
+                                "path": str(local_path),
+                                "size_bytes": actual_size,
+                                "sha256": actual_sha,
+                                "verified_sha256": expected_sha is not None,
+                            }
+                        else:
+                            with contextlib.suppress(OSError):
+                                tmp_file.unlink()
+                            if tmp_dir.exists():
+                                shutil.rmtree(tmp_dir, ignore_errors=True)
+                            scp_dir = build_scp_base_args(
+                                host,
+                                key_path=key_path,
+                                scp_bin=resolved_scp,
+                                recursive=True,
                             )
-                            raise StudioError(
-                                "DF099",
-                                err_msg[:400] or f"Failed to download SSH artifact {safe_name}",
+                            scp_dir.extend([f"{host.username}@{host.hostname}:{resolved_remote}", str(tmp_dir)])
+                            dir_proc = run_cmd(
+                                scp_dir,
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                env=env,
+                                timeout=1800,
+                                check=False,
                             )
-                        if local_path.is_dir():
-                            shutil.rmtree(local_path)
-                        elif local_path.exists() or local_path.is_symlink():
-                            local_path.unlink()
-                        tmp_dir.replace(local_path)
-                        downloaded[local_key] = str(local_path)
+                            if dir_proc.returncode != 0 or not tmp_dir.is_dir():
+                                err_msg = redact_secret_text(
+                                    (dir_proc.stderr or dl_proc.stderr or dl_proc.stdout or "").strip()
+                                )
+                                raise StudioError(
+                                    "DF099",
+                                    err_msg[:400] or f"Failed to download SSH artifact {safe_name}",
+                                )
+                            if local_path.is_dir():
+                                shutil.rmtree(local_path)
+                            elif local_path.exists() or local_path.is_symlink():
+                                local_path.unlink()
+                            tmp_dir.replace(local_path)
+                            downloaded[local_key] = str(local_path)
+                    finally:
+                        for partial in (tmp_file, tmp_dir):
+                            with contextlib.suppress(OSError):
+                                if partial.is_dir() and not partial.is_symlink():
+                                    shutil.rmtree(partial)
+                                else:
+                                    partial.unlink(missing_ok=True)
 
     return {
         "ok": True,

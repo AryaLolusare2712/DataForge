@@ -11,12 +11,13 @@ use uuid::Uuid;
 
 use crate::live_ipc::{
     classify_error, default_home_dir, dispatch_live_op_inprocess, find_method_spec, is_valid_route,
-    live_discovery_path, normalize_rpc_payload, schema_document_filtered, validate_required_params,
-    ErrorDetail, LiveDiscoveryFile, LiveState, RpcTarget, LIVE_CAPABILITIES, LIVE_PROTOCOL,
+    live_discovery_path, normalize_rpc_payload, redact_rpc_payload_for_preview,
+    schema_document_filtered, validate_required_params, ErrorDetail, LiveDiscoveryFile, LiveState,
+    RpcTarget, LIVE_CAPABILITIES, LIVE_PROTOCOL,
 };
+
 use crate::{
-    encode_frame, parse_response, read_frame, sidecar_forwarded_env_keys, validate_ready,
-    PROTOCOL, SIDE_CAR_DIR, SIDE_CAR_EXECUTABLE, SidecarResponse,
+    SIDE_CAR_DIR, SIDE_CAR_EXECUTABLE, Sidecar, SidecarResponse,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -1450,12 +1451,18 @@ fn build_command_dispatch(
                 "hf-auth" => {
                     let action = args
                         .get(1)
-                        .ok_or("usage: dataforge studio hf-auth <set|clear|verify> [--token-stdin | --token-env <VAR> | --token <TOK>]")?
+                        .ok_or("usage: dataforge studio hf-auth <set|clear|verify> [--token-stdin | --token-env <VAR>]")?
                         .as_str();
                     let rest = if args.len() > 2 { &args[2..] } else { &[] };
                     let mut obj = Map::new();
                     obj.insert("action".to_owned(), Value::String(action.to_owned()));
                     if action == "set" {
+                        if rest.iter().any(|a| a == "--token" || a.starts_with("--token=")) {
+                            return Err(
+                                "Refusing --token on CLI argv (exposes secret in process list/shell history); pass --token-stdin or --token-env <VAR> instead."
+                                    .to_owned(),
+                            );
+                        }
                         let token = if rest.iter().any(|a| a == "--token-stdin") {
                             let mut buf = String::new();
                             std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
@@ -1465,10 +1472,8 @@ fn build_command_dispatch(
                             std::env::var(&var_name).map_err(|_| {
                                 format!("environment variable '{var_name}' is not set")
                             })?
-                        } else if let Some(tok) = flag_value(rest, "--token") {
-                            tok
                         } else {
-                            return Err("usage: dataforge studio hf-auth set --token-stdin | --token-env <VAR> | --token <TOK>".to_owned());
+                            return Err("usage: dataforge studio hf-auth set (--token-stdin | --token-env <VAR>)".to_owned());
                         };
                         if token.trim().is_empty() {
                             return Err("Hugging Face token cannot be empty".to_owned());
@@ -1490,7 +1495,9 @@ fn build_command_dispatch(
                     if let Some(kind) = flag_value(rest, "--kind") {
                         obj.insert("kind".to_owned(), Value::String(kind));
                     }
-                    if let Some(limit) = flag_value(rest, "--limit") {
+                    if let Some(limit) = opts.limit {
+                        obj.insert("limit".to_owned(), serde_json::json!(limit));
+                    } else if let Some(limit) = flag_value(rest, "--limit") {
                         obj.insert("limit".to_owned(), Value::String(limit));
                     }
                     if rest.iter().any(|a| a == "--all-formats") {
@@ -1877,6 +1884,12 @@ fn build_command_dispatch(
     {
         maybe_inject_workspace(method, payload, opts.workspace.as_deref());
     }
+    if let DispatchPlan::LiveOp {
+        ref mut payload, ..
+    } = plan
+    {
+        payload["dryRun"] = Value::Bool(opts.dry_run);
+    }
     Ok(plan)
 }
 
@@ -1985,7 +1998,6 @@ fn handle_batch(args: &[String], opts: &CliGlobalOpts) -> i32 {
         "stopOnError": stop_on_error,
         "dryRun": batch_opts.dry_run,
         "confirm": batch_opts.yes,
-        "enforceConfirm": true,
         "actor": batch_opts.actor,
     });
     if let Some(ws) = batch_opts.workspace.as_deref() {
@@ -2049,7 +2061,8 @@ fn handle_watch(opts: &CliGlobalOpts) -> i32 {
     0
 }
 
-fn execute_live_op(opts: &CliGlobalOpts, op: &str, payload: Value) -> i32 {
+fn execute_live_op(opts: &CliGlobalOpts, op: &str, mut payload: Value) -> i32 {
+    payload["dryRun"] = Value::Bool(opts.dry_run);
     if opts.headless {
         let detail = ErrorDetail {
             code: "DF_IPC_OFFLINE".to_owned(),
@@ -2096,7 +2109,6 @@ fn call_rpc_value(
                 "follow": follow_override.unwrap_or(!opts.no_follow),
                 "dryRun": opts.dry_run,
                 "confirm": opts.yes,
-                "enforceConfirm": true,
                 "actor": opts.actor,
             });
             return client.request("live.rpc", rpc_payload);
@@ -2120,7 +2132,7 @@ fn call_rpc_value(
             "needsConfirmation": spec.destructive,
             "route": spec.route,
             "refreshScopes": spec.refresh_scopes,
-            "normalizedPayload": normalized,
+            "normalizedPayload": redact_rpc_payload_for_preview(spec.canonical, &normalized),
         }));
     }
     if spec.destructive && !opts.yes {
@@ -2136,7 +2148,9 @@ fn call_rpc_value(
             exit_code: 10,
         });
     }
-    run_headless_sidecar(spec.canonical, &normalized).map_err(|msg| classify_error(&msg))
+    validate_headless_submission(spec.canonical)?;
+    let timeout = Duration::from_secs(opts.timeout_s.unwrap_or(if spec.long_timeout { 900 } else { 60 }));
+    run_headless_sidecar(spec.canonical, &normalized, timeout).map_err(|msg| classify_error(&msg))
 }
 
 fn execute_wait(opts: &CliGlobalOpts, kind: WaitKind, id: &str) -> i32 {
@@ -2432,77 +2446,56 @@ fn find_bundled_sidecar() -> Option<PathBuf> {
     None
 }
 
-fn run_headless_sidecar(method: &str, payload: &Value) -> Result<Value, String> {
+fn validate_headless_submission(method: &str) -> Result<(), ErrorDetail> {
+    if matches!(
+        method,
+        "job.submit"
+            | "job.resume"
+            | "job.retry"
+            | "plugin.repository.install"
+            | "plugin.capability.install"
+            | "studio.finetune.launch"
+    ) {
+        return Err(ErrorDetail {
+            code: "DF_HEADLESS_ASYNC_UNSUPPORTED".to_owned(),
+            category: "policy".to_owned(),
+            message: format!("DF_HEADLESS_ASYNC_UNSUPPORTED: '{method}' requires a durable worker owner; one-shot headless execution cannot safely start this job"),
+            hint: Some("Run this command through DataForge Desktop Live IPC (omit --headless and start DataForge.app).".to_owned()),
+            retryable: false,
+            exit_code: 2,
+        });
+    }
+    Ok(())
+}
+
+fn run_headless_sidecar(
+    method: &'static str,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
     let executable = find_bundled_sidecar().ok_or_else(|| {
         "headless sidecar executable not found (set DATAFORGE_SIDECAR_BIN or run from installed DataForge.app)".to_owned()
     })?;
-    let mut cmd = Command::new(&executable);
-    cmd.env_clear()
-        .env("PYTHONNOUSERSITE", "1")
-        .env("PYTHONUTF8", "1");
-    for key in sidecar_forwarded_env_keys() {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed spawning sidecar: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("missing sidecar stdin")?;
-    let mut stdout = child.stdout.take().ok_or("missing sidecar stdout")?;
-
-    let hello = serde_json::json!({ "protocol": PROTOCOL, "type": "hello" });
-    write_sidecar_frame(&mut stdin, &hello)?;
-    let ready_bytes = read_frame(&mut stdout)
-        .map_err(|code| format!("{code}: sidecar handshake frame error"))?
-        .ok_or_else(|| "DF622: sidecar closed during handshake".to_owned())?;
-    validate_ready(&ready_bytes).map_err(|f| format!("{}: handshake failed", f.0))?;
-
-    let req_id = Uuid::new_v4().to_string();
-    let req = serde_json::json!({
-        "protocol": PROTOCOL,
-        "type": "request",
-        "id": req_id,
-        "method": method,
-        "payload": payload,
-    });
-    write_sidecar_frame(&mut stdin, &req)?;
-    let resp_bytes = read_frame(&mut stdout)
-        .map_err(|code| format!("{code}: sidecar response frame error"))?
-        .ok_or_else(|| "DF625: sidecar closed before responding".to_owned())?;
-    let parsed = parse_response(&resp_bytes, &req_id)
-        .map_err(|f| format!("{}: invalid sidecar response", f.0))?;
-
-    let shutdown = serde_json::json!({
-        "protocol": PROTOCOL,
-        "type": "request",
-        "id": Uuid::new_v4().to_string(),
-        "method": "shutdown",
-        "payload": {},
-    });
-    let _ = write_sidecar_frame(&mut stdin, &shutdown);
-    drop(stdin);
-    let _ = child.wait();
-
-    match parsed {
-        SidecarResponse::Success(v) => Ok(v),
-        SidecarResponse::Diagnostic(fault, _) => {
-            let diag = fault.diagnostic();
-            Err(format!("{}: {}", diag.code, diag.summary))
-        }
-    }
+    run_headless_sidecar_at(&executable, method, payload, timeout)
+        .map_err(|fault| format!("{}: {}", fault.0, fault.diagnostic().summary))
 }
 
-fn write_sidecar_frame<W: Write>(writer: &mut W, value: &Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec(value).map_err(|e| format!("json encode error: {e}"))?;
-    let frame = encode_frame(&bytes).map_err(|code| format!("{code}: frame too large"))?;
-    writer
-        .write_all(&frame)
-        .and_then(|_| writer.flush())
-        .map_err(|e| format!("DF625: write error: {e}"))
+pub(super) fn run_headless_sidecar_at(
+    executable: &Path,
+    method: &'static str,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<Value, crate::BridgeFault> {
+    validate_headless_submission(method).map_err(|_| crate::BridgeFault("DF619"))?;
+    let deadline = Instant::now() + timeout;
+    // Sidecar owns the child and kills/reaps it on every early return.
+    let mut sidecar = Sidecar::spawn_until(executable, deadline)?;
+    let response = sidecar.request_payload_until(method, payload, deadline)?;
+    sidecar.graceful_shutdown_until(deadline.min(Instant::now() + crate::SHUTDOWN_TIMEOUT))?;
+    match response {
+        SidecarResponse::Success(value) => Ok(value),
+        SidecarResponse::Diagnostic(fault, _) => Err(fault),
+    }
 }
 
 fn try_launch_desktop_app() -> bool {
@@ -3808,7 +3801,6 @@ fn run_embedded_single(
                 "stopOnError": stop_on_error,
                 "dryRun": opts.dry_run,
                 "confirm": opts.yes,
-                "enforceConfirm": true,
                 "actor": actor,
             });
             if let Some(ws) = opts.workspace.as_deref() {
@@ -3866,7 +3858,6 @@ fn run_embedded_single(
                 "follow": effective_follow,
                 "dryRun": opts.dry_run,
                 "confirm": opts.yes,
-                "enforceConfirm": true,
                 "actor": actor,
             });
             let reply = dispatch_live_op_inprocess("live.rpc", &wrapped, live, target);
@@ -3902,7 +3893,6 @@ fn run_embedded_single(
                     "follow": effective_follow,
                     "dryRun": opts.dry_run,
                     "confirm": opts.yes,
-                    "enforceConfirm": true,
                     "actor": actor,
                 });
                 let reply = dispatch_live_op_inprocess("live.rpc", &wrapped, live, target);
@@ -4025,7 +4015,6 @@ pub(crate) fn run_embedded_cli_command(
             Ok(ops) => {
                 let batch_payload = serde_json::json!({
                     "ops": ops,
-                    "enforceConfirm": true,
                     "actor": actor,
                 });
                 let reply = dispatch_live_op_inprocess("live.batch", &batch_payload, live, target);
@@ -4145,6 +4134,156 @@ pub(crate) fn run_embedded_cli_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hf_search_uses_global_limit_after_cli_parsing() {
+        for args in [
+            vec!["--limit", "7", "studio", "hf-search", "Qwen"],
+            vec!["studio", "hf-search", "Qwen", "--limit", "7"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let (opts, rest) = parse_global_opts(&args).unwrap();
+            match build_command_dispatch(&rest[0], &rest[1..], &opts).unwrap() {
+                DispatchPlan::Rpc { method, payload } => {
+                    assert_eq!(method, "studio.hf.search");
+                    assert_eq!(payload["limit"], 7);
+                }
+                _ => panic!("expected HF search RPC"),
+            }
+        }
+    }
+
+    #[test]
+    fn dry_run_flag_reaches_live_workspace_and_ui_operations() {
+        let opts = CliGlobalOpts {
+            dry_run: true,
+            ..CliGlobalOpts::default()
+        };
+        for (cmd, args) in [
+            ("ws", vec!["init", "/not-created"]),
+            ("go", vec!["studio"]),
+            ("gpu", vec!["on"]),
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            match build_command_dispatch(cmd, &args, &opts).unwrap() {
+                DispatchPlan::LiveOp { payload, .. } => assert_eq!(payload["dryRun"], true),
+                _ => panic!("expected live operation"),
+            }
+        }
+    }
+
+    #[test]
+    fn headless_background_operations_fail_even_with_confirmation() {
+        let mut opts = CliGlobalOpts {
+            headless: true,
+            yes: true,
+            workspace: Some("/tmp/headless-policy".to_owned()),
+            ..CliGlobalOpts::default()
+        };
+        for (method, payload) in [
+            (
+                "studio.finetune.launch",
+                serde_json::json!({"base_model":"Qwen/test", "manifest_artifact_id":"manifest"}),
+            ),
+            (
+                "plugin.repository.install",
+                serde_json::json!({"repository_url":"https://example.com/plugin", "revision":"a".repeat(40), "manifest_sha256":"b".repeat(64), "tree_sha256":"c".repeat(64)}),
+            ),
+            (
+                "plugin.capability.install",
+                serde_json::json!({"capability":"asr"}),
+            ),
+        ] {
+            assert_eq!(
+                call_rpc_value(&opts, method, payload.clone(), None, false)
+                    .unwrap_err()
+                    .code,
+                "DF_HEADLESS_ASYNC_UNSUPPORTED"
+            );
+            opts.dry_run = true;
+            assert_eq!(
+                call_rpc_value(&opts, method, payload, None, false).unwrap()["dryRun"],
+                true
+            );
+            opts.dry_run = false;
+            // The lower-level entry point must reject before trying to spawn even a missing executable.
+            assert_eq!(
+                run_headless_sidecar_at(
+                    Path::new("/missing-sidecar"),
+                    method,
+                    &serde_json::json!({}),
+                    Duration::from_secs(1)
+                )
+                .unwrap_err()
+                .0,
+                "DF619"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_job_submission_resume_and_retry_fail_before_spawning_a_worker() {
+        let mut opts = CliGlobalOpts {
+            headless: true,
+            workspace: Some("/tmp/headless-policy".to_owned()),
+            ..CliGlobalOpts::default()
+        };
+        for (method, payload) in [
+            (
+                "job.submit",
+                serde_json::json!({"materialization_id": "m1", "profile": "media"}),
+            ),
+            (
+                "job.submit",
+                serde_json::json!({"materialization_id": "m1", "profile": "document"}),
+            ),
+            (
+                "job.submit",
+                serde_json::json!({"materialization_id": "m1", "profile": "text"}),
+            ),
+            ("job.resume", serde_json::json!({"job_id": "job-1"})),
+            ("job.retry", serde_json::json!({"job_id": "job-1"})),
+        ] {
+            let error = call_rpc_value(&opts, method, payload.clone(), None, false).unwrap_err();
+            assert_eq!(error.code, "DF_HEADLESS_ASYNC_UNSUPPORTED");
+            assert_eq!(error.exit_code, 2);
+            opts.dry_run = true;
+            assert_eq!(
+                call_rpc_value(&opts, method, payload, None, false).unwrap()["dryRun"],
+                true
+            );
+            opts.dry_run = false;
+        }
+    }
+
+    #[test]
+    fn headless_dry_run_redacts_secrets_without_starting_sidecar() {
+        let opts = CliGlobalOpts {
+            headless: true,
+            dry_run: true,
+            workspace: Some("/tmp/ws-preview".to_owned()),
+            ..CliGlobalOpts::default()
+        };
+        for (method, payload, field) in [
+            (
+                "secrets.set",
+                serde_json::json!({"slot": "ssh_key:default", "value": "preview-secret"}),
+                "value",
+            ),
+            (
+                "studio.hf.auth",
+                serde_json::json!({"action": "set", "token": "preview-secret"}),
+                "token",
+            ),
+        ] {
+            let preview = call_rpc_value(&opts, method, payload, None, false).unwrap();
+            assert_eq!(preview["headless"], true);
+            assert_eq!(preview["dryRun"], true);
+            assert_eq!(preview["normalizedPayload"][field], "[REDACTED]");
+            assert_eq!(preview["normalizedPayload"]["workspace"], "/tmp/ws-preview");
+            assert!(!preview.to_string().contains("preview-secret"));
+        }
+    }
 
     #[test]
     fn parses_global_flags_before_and_after_subcommand() {
@@ -4672,6 +4811,7 @@ mod tests {
         let prefs = std::sync::Mutex::new(crate::WorkspacePreference {
             workspace: Some(PathBuf::from("/tmp/df-embedded-ws")),
             recent_workspaces: vec![PathBuf::from("/tmp/df-embedded-ws")],
+            ..crate::WorkspacePreference::default()
         });
         let job_polls = std::sync::atomic::AtomicUsize::new(0);
         let run_polls = std::sync::atomic::AtomicUsize::new(0);
@@ -4928,7 +5068,15 @@ mod tests {
             _ => panic!("expected secrets.status Rpc"),
         }
 
-        // Raw --value flag on argv MUST be rejected
+        // Raw --value / --token flags on argv MUST be rejected
+        let hf_tok_err = build_command_dispatch(
+            "studio",
+            &["hf-auth".into(), "set".into(), "--token".into(), "hf_secret".into()],
+            &opts,
+        )
+        .unwrap_err();
+        assert!(hf_tok_err.contains("argv") && hf_tok_err.contains("--token-stdin"));
+
         let err = build_command_dispatch(
             "secrets",
             &["set".into(), "ssh_key:default".into(), "--value".into(), "secret-pem".into()],

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dataforge.security.secrets import (
     SECRET_COLAB_TOKEN,
@@ -462,6 +462,36 @@ class ColabTokenStore:
         secure_wipe_file(self.path)
 
 
+class _ColabRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        source = urlparse(req.full_url)
+        target = urlparse(newurl)
+        if target.scheme.lower() != "https" or target.username is not None or target.password is not None:
+            raise StudioError("DF618", "Blocked insecure Colab redirect")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        source_origin = (source.scheme.lower(), source.hostname, source.port if source.port is not None else 443)
+        target_origin = (target.scheme.lower(), target.hostname, target.port if target.port is not None else 443)
+        if source_origin != target_origin:
+            if redirected.data is not None:
+                raise StudioError("DF618", "Blocked Colab request body redirect across origins")
+            safe_headers = {"accept", "accept-encoding", "user-agent", "range", "if-range"}
+            for bucket in (redirected.headers, redirected.unredirected_hdrs):
+                for key in list(bucket):
+                    if key.lower() not in safe_headers:
+                        del bucket[key]
+        return redirected
+
+
+def _open_https(req: Request, *, timeout: float):
+    return build_opener(_ColabRedirectHandler()).open(req, timeout=timeout)
+
+
+class ColabExecutionNotStartedError(StudioError):
+    """The code was never submitted to a kernel, so retrying cannot repeat side effects."""
+
+
 def _urllib_transport(
     method: str,
     url: str,
@@ -472,7 +502,7 @@ def _urllib_transport(
         raise StudioError("DF618", "Colab API endpoints must use https://")
     req = Request(url=url, data=body, headers=headers, method=method)
     try:
-        with urlopen(req, timeout=120) as resp:
+        with _open_https(req, timeout=120) as resp:
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), resp_headers, resp.read()
     except HTTPError as err:
@@ -524,7 +554,7 @@ def _urllib_open_stream(
         raise StudioError("DF618", "Colab API endpoints must use https://")
     req = Request(url=url, headers=headers, method="GET")
     try:
-        resp = urlopen(req, timeout=timeout_s)
+        resp = _open_https(req, timeout=timeout_s)
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
         return int(resp.status), resp_headers, resp
     except HTTPError as err:
@@ -1011,8 +1041,6 @@ def _execute_via_jupyter_ws(
             try:
                 opcode, data = recv_message()
             except TimeoutError:
-                if got_idle:
-                    break
                 if time.time() >= deadline:
                     raise StudioError("DF099", "Timed out waiting for Colab Jupyter execution") from None
                 with contextlib.suppress(OSError):
@@ -1044,7 +1072,7 @@ def _execute_via_jupyter_ws(
                         with contextlib.suppress(Exception):
                             on_event(item)
             elif mtype == "execute_reply":
-                got_reply = True
+                got_reply = content.get("status") in ("ok", "error", "aborted")
             elif mtype == "status" and content.get("execution_state") == "idle":
                 got_idle = True
                 if not got_reply:
@@ -1056,10 +1084,10 @@ def _execute_via_jupyter_ws(
             for item in tail_events:
                 with contextlib.suppress(Exception):
                     on_event(item)
-        if not got_reply and not got_idle and time.time() >= deadline:
-            raise StudioError("DF099", "Timed out waiting for Colab Jupyter execution")
+        if not (got_reply and got_idle):
+            raise StudioError("DF099", "Colab Jupyter execution ended before matching reply and idle state")
         result = extract_jupyter_ws_result(collected, msg_id=msg_id)
-        if result["status"] == "error" or result["error"]:
+        if result["status"] != "ok" or result["error"]:
             raise StudioError("DF099", f"Colab remote kernel error: {result['error'] or 'execution failed'}")
         return result
     finally:
@@ -1631,26 +1659,29 @@ class ColabApiClient:
         host = (urlparse(base_url).hostname or "").lower()
         runner_name = f"dataforge_{job_tag}.py"
         runner_path = f"content/{runner_name}" if "colab.dev" in host else runner_name
-        self.upload_file_to_jupyter(connection_info, runner_path, code.encode("utf-8"))
-        session = self._request_json(
-            "POST",
-            f"{base_url}/api/sessions",
-            payload={
-                "path": runner_path,
-                "type": "notebook",
-                "name": runner_name,
-                "kernel": {"name": kernel_name},
-            },
-            extra_headers=j_headers,
-            include_oauth_bearer=False,
-        )
+        try:
+            self.upload_file_to_jupyter(connection_info, runner_path, code.encode("utf-8"))
+            session = self._request_json(
+                "POST",
+                f"{base_url}/api/sessions",
+                payload={
+                    "path": runner_path,
+                    "type": "notebook",
+                    "name": runner_name,
+                    "kernel": {"name": kernel_name},
+                },
+                extra_headers=j_headers,
+                include_oauth_bearer=False,
+            )
+        except StudioError as exc:
+            raise ColabExecutionNotStartedError(exc.code, exc.message) from exc
         session_id = str(session.get("id") or uuid.uuid4().hex)
         kernel = session.get("kernel") if isinstance(session.get("kernel"), Mapping) else {}
         kernel_id = str(kernel.get("id") or "")
         executor = self._ws_executor or (_execute_via_jupyter_ws if self._is_default_transport else None)
         if executor is not None:
             if not kernel_id:
-                raise StudioError("DF099", "Jupyter session response missing kernel id")
+                raise ColabExecutionNotStartedError("DF099", "Jupyter session response missing kernel id")
             if executor is _execute_via_jupyter_ws:
                 exec_resp = _execute_via_jupyter_ws(
                     base_url,

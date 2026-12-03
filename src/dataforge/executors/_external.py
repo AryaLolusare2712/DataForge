@@ -44,7 +44,7 @@ class ExternalStageAttemptRunner:
                     outputs=(result.ref,),
                     cache_enabled=False,
                 )
-            if result.status == ExternalJobState.READY:
+            if result.status in {ExternalJobState.READY, ExternalJobState.IMPORTED}:
                 response = self.coordinator.response_for_job(result)
                 return self.commit.commit_published_outputs(
                     stage.stage_execution_id,

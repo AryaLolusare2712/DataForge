@@ -33,6 +33,7 @@ import {
   type EvalCellTab,
   type StudioCellTab,
 } from "./studioDrafts";
+import { isActiveStudioStatus } from "./runStatus";
 import { computeWordDiff, type DiffSegment } from "./textDiff";
 import {
   appendOutput,
@@ -269,17 +270,6 @@ const MODEL_PRESETS = [
   { id: "Qwen/Qwen3-0.6B", labelKey: "studio.modelPresetLocalQwen3" },
 ] as const;
 
-const ACTIVE_RUN_STATUSES = new Set([
-  "queued",
-  "allocating_gpu",
-  "uploading_dataset",
-  "running_training",
-  "downloading_adapter",
-  "downloading_artifacts",
-  "exporting_model",
-  "running",
-]);
-
 const SEQ2SEQ_MODEL_MARKERS = ["nllb", "m2m100", "mbart", "opus-mt", "helsinki-nlp/", "mt5"];
 
 function isSeq2SeqModelName(baseModel: string): boolean {
@@ -342,7 +332,11 @@ function canListenTauriEvents(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export function ModelStudioPage({
+export function ModelStudioPage(props: StudioPageProps) {
+  return <ModelStudioContent key={props.workspace?.workspaceId ?? "__default__"} {...props} />;
+}
+
+function ModelStudioContent({
   ready,
   workspace,
   backend,
@@ -353,10 +347,16 @@ export function ModelStudioPage({
   onInitializeWorkspace,
 }: StudioPageProps) {
   const { t } = useI18n();
-  const draftWsKey = workspace?.displayName || "__default__";
+  const draftWsKey = workspace?.workspaceId || "__default__";
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const initialDraftRef = useRef(loadStudioDraft(draftWsKey));
-  const prevDraftWsKeyRef = useRef(draftWsKey);
   const [overview, setOverview] = useState<StudioOverview | null>(null);
+  const overviewRef = useRef(overview);
+  overviewRef.current = overview;
   const [specs, setSpecs] = useState<StudioColabSpec[]>([]);
   const [pairs, setPairs] = useState<StudioPair[]>([]);
   const [busy, setBusy] = useState(false);
@@ -428,28 +428,6 @@ export function ModelStudioPage({
   const [layerFraction, setLayerFraction] = useState(() => initialDraftRef.current.layerFraction ?? "0.6");
 
   useEffect(() => {
-    if (prevDraftWsKeyRef.current === draftWsKey) return;
-    prevDraftWsKeyRef.current = draftWsKey;
-    const next = loadStudioDraft(draftWsKey);
-    setActiveCell(next.activeCell ?? "all");
-    setGpuPowerOn(next.gpuPowerOn ?? true);
-    setPreferredGpuTarget(next.preferredGpuTarget ?? "");
-    setCollapsedCells(next.collapsedCells ?? []);
-    setBaseModel(next.baseModel ?? MODEL_PRESETS[0].id);
-    setCustomModelSelected(next.customModelSelected ?? false);
-    setEpochs(next.epochs ?? "1");
-    setLoraR(next.loraR ?? "16");
-    setLearningRate(next.learningRate ?? "0.0002");
-    setLisaLayers(next.lisaLayers ?? "0");
-    setVaccineVectorId(next.vaccineVectorId ?? "");
-    setTraitName(next.traitName ?? "concise_technical");
-    setLayerFraction(next.layerFraction ?? "0.6");
-    setPairPrompt(next.pairPrompt ?? "");
-    setPositiveResp(next.positiveResp ?? "");
-    setNegativeResp(next.negativeResp ?? "");
-  }, [draftWsKey]);
-
-  useEffect(() => {
     saveStudioDraft(draftWsKey, {
       activeCell,
       gpuPowerOn,
@@ -488,64 +466,125 @@ export function ModelStudioPage({
     negativeResp,
   ]);
 
-  const refreshAll = useCallback(async () => {
-    if (!ready) return;
-    const [ov, specRes, pairRes] = await Promise.all([
-      desktopIpc.studioOverview(),
-      desktopIpc.studioColabSpecs(),
-      desktopIpc.studioPairsList(""),
-    ]);
-    setOverview(ov);
-    setSpecs(specRes.specs);
-    setPairs(pairRes.pairs);
-    setClientId((prev) => prev || ov.colab.client_id);
-    setDefaultSpec((prev) => prev || ov.colab.default_spec);
-    setExecutionMode(ov.colab.execution_mode);
-    setAllowGpuFallback(Boolean(ov.colab.allow_gpu_fallback));
-    setLocalPython((prev) => prev || ov.colab.local_python || "");
-    if (ov.colab.local_device) {
-      setLocalDevice(ov.colab.local_device);
-    }
-    if (typeof ov.colab.idle_timeout_minutes === "number") {
-      setIdleTimeoutMinutes(ov.colab.idle_timeout_minutes);
-    }
-    if (ov.colab.ssh_host) {
-      setSshHostId(ov.colab.ssh_host.host_id || "default");
-      setSshHostname((prev) => prev || ov.colab.ssh_host?.hostname || "");
-      setSshPort((prev) => (prev !== "22" ? prev : String(ov.colab.ssh_host?.port ?? 22)));
-      setSshUsername((prev) => (prev !== "root" ? prev : ov.colab.ssh_host?.username || "root"));
-      setSshWorkDir((prev) =>
-        prev !== "~/dataforge_studio" ? prev : ov.colab.ssh_host?.remote_work_dir || "~/dataforge_studio",
-      );
-      setSshPython((prev) => (prev !== "python3" ? prev : ov.colab.ssh_host?.remote_python || "python3"));
-      setSshHostKeyPolicy(ov.colab.ssh_host.host_key_policy || "strict");
-      setSshKnownHosts((prev) => prev || ov.colab.ssh_host?.known_hosts_path || "");
-    }
-    if (!colabInitRef.current) {
-      colabInitRef.current = true;
-      if (ov.colab.default_spec) {
-        setDefaultSpec(ov.colab.default_spec);
-      }
-    }
-    const hashDataset = readDatasetParamFromHash();
-    setManifestId((prev) => {
-      if (hashDataset && ov.datasets.some((d) => d.manifestArtifactId === hashDataset)) {
-        return hashDataset;
-      }
-      if (prev && ov.datasets.some((d) => d.manifestArtifactId === prev)) {
-        return prev;
-      }
-      return ov.datasets[0]?.manifestArtifactId ?? "";
-    });
+  const refreshFlight = useRef<Promise<void> | null>(null);
+  const refreshPending = useRef(false);
+  const pairsPending = useRef(false);
+  const overviewPending = useRef(false);
+  const refreshSequence = useRef(0);
+  const specsConfig = useRef<string | null>(null);
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
+  useEffect(() => () => {
+    refreshSequence.current += 1;
+    refreshPending.current = false;
   }, [ready]);
 
+  const refreshAll = useCallback((includePairs = false, runsOnly = false): Promise<void> => {
+    if (!readyRef.current || !mounted.current) return Promise.resolve();
+    refreshSequence.current += 1;
+    refreshPending.current = true;
+    pairsPending.current ||= includePairs;
+    overviewPending.current ||= !runsOnly;
+    if (refreshFlight.current) return refreshFlight.current;
+    refreshFlight.current = (async () => {
+      try {
+        let failure: unknown;
+        while (refreshPending.current && readyRef.current && mounted.current) {
+          refreshPending.current = false;
+          const sequence = refreshSequence.current;
+          const loadOverview = overviewPending.current;
+          overviewPending.current = false;
+          const loadPairs = pairsPending.current;
+          pairsPending.current = false;
+          const isCurrent = () => mounted.current && readyRef.current && sequence === refreshSequence.current;
+          try {
+            if (!loadOverview) {
+              const result = await desktopIpc.studioRunsList();
+              if (isCurrent()) {
+                const finishedRun = (overviewRef.current?.runs ?? []).some((previous) =>
+                  isActiveStudioStatus(previous.status) && result.runs.some((run) =>
+                    run.run_id === previous.run_id && !isActiveStudioStatus(run.status)));
+                setOverview((current) => current ? { ...current, runs: result.runs } : current);
+                if (finishedRun) {
+                  overviewPending.current = true;
+                  refreshPending.current = true;
+                }
+              }
+              failure = undefined;
+              continue;
+            }
+            const ov = await desktopIpc.studioOverview();
+            if (!isCurrent()) { pairsPending.current ||= loadPairs; overviewPending.current = true; continue; }
+            const { active_runtime: _runtime, ...config } = ov.colab;
+            const configKey = JSON.stringify(config);
+            const [specResult, pairResult] = await Promise.allSettled([
+              specsConfig.current !== configKey ? desktopIpc.studioColabSpecs() : null,
+              loadPairs ? desktopIpc.studioPairsList("") : null,
+            ]);
+            if (!isCurrent()) { pairsPending.current ||= loadPairs; overviewPending.current = true; continue; }
+            if (specResult.status === "rejected") throw specResult.reason;
+            if (pairResult.status === "rejected") throw pairResult.reason;
+            const specRes = specResult.value;
+            const pairRes = pairResult.value;
+            setOverview(ov);
+            if (specRes) { setSpecs(specRes.specs); specsConfig.current = configKey; }
+            if (pairRes) setPairs(pairRes.pairs);
+            if (!colabInitRef.current) {
+              colabInitRef.current = true;
+              setClientId(ov.colab.client_id);
+              setDefaultSpec(ov.colab.default_spec);
+              setExecutionMode(ov.colab.execution_mode);
+              setAllowGpuFallback(Boolean(ov.colab.allow_gpu_fallback));
+              setLocalPython(ov.colab.local_python || "");
+              setLocalDevice(ov.colab.local_device ?? "auto");
+              setIdleTimeoutMinutes(ov.colab.idle_timeout_minutes ?? 30);
+              const ssh = ov.colab.ssh_host;
+              setSshHostId(ssh?.host_id || "default");
+              setSshHostname(ssh?.hostname || "");
+              setSshPort(String(ssh?.port ?? 22));
+              setSshUsername(ssh?.username || "root");
+              setSshWorkDir(ssh?.remote_work_dir || "~/dataforge_studio");
+              setSshPython(ssh?.remote_python || "python3");
+              setSshHostKeyPolicy(ssh?.host_key_policy || "strict");
+              setSshKnownHosts(ssh?.known_hosts_path || "");
+            }
+            const hashDataset = readDatasetParamFromHash();
+            setManifestId((prev) => {
+              if (hashDataset && ov.datasets.some((d) => d.manifestArtifactId === hashDataset)) {
+                return hashDataset;
+              }
+              if (prev && ov.datasets.some((d) => d.manifestArtifactId === prev)) {
+                return prev;
+              }
+              return ov.datasets[0]?.manifestArtifactId ?? "";
+            });
+            failure = undefined;
+          } catch (error) {
+            if (isCurrent()) failure = error;
+            else { pairsPending.current ||= loadPairs; overviewPending.current ||= loadOverview; }
+          }
+        }
+        if (failure) throw failure;
+      } finally { refreshFlight.current = null; }
+    })();
+    return refreshFlight.current;
+  }, []);
+
+  const manualRefresh = () => {
+    void refreshAll(true).catch((error) => {
+      if (mounted.current) setErrorMsg(formatStudioError(error, t));
+    });
+  };
+
   useEffect(() => {
-    void refreshAll().catch(() => setErrorMsg(t("common.error.action")));
-  }, [refreshAll, t]);
+    void refreshAll(true).catch(() => {
+      if (mounted.current) setErrorMsg(t("common.error.action"));
+    });
+  }, [ready, refreshAll, t]);
 
   useEffect(() => {
     if (!ready || !pairsRefreshNonce) return;
-    void refreshAll().catch(() => undefined);
+    void refreshAll(true).catch(() => undefined);
   }, [ready, pairsRefreshNonce, refreshAll]);
 
   useEffect(() => {
@@ -557,18 +596,24 @@ export function ModelStudioPage({
     return () => window.removeEventListener("hashchange", syncHashDataset);
   }, []);
 
-  const hasActiveRun = (overview?.runs ?? []).some((run) => ACTIVE_RUN_STATUSES.has(run.status));
+  const hasActiveRun = (overview?.runs ?? []).some((run) => isActiveStudioStatus(run.status));
   const hasCompletedFinetune = (overview?.runs ?? []).some(
     (run) => run.kind === "finetune" && run.status === "completed",
   );
 
+  const hasActiveRuntime = Boolean(overview?.colab.active_runtime?.active);
   useEffect(() => {
-    if (!ready || !hasActiveRun) return;
-    const timer = window.setInterval(() => {
-      void refreshAll().catch(() => undefined);
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [ready, hasActiveRun, refreshAll]);
+    if (!ready || (!hasActiveRun && !hasActiveRuntime)) return;
+    let active = true;
+    let timer = 0;
+    const delay = hasActiveRun ? 1500 : 30_000;
+    const poll = async () => {
+      try { await refreshAll(false, hasActiveRun); } catch { /* A later tick can recover from a transient failure. */ }
+      if (active) timer = window.setTimeout(poll, delay);
+    };
+    timer = window.setTimeout(poll, delay);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [ready, hasActiveRun, hasActiveRuntime, refreshAll]);
 
   const autoDisconnectingRef = useRef(false);
   useEffect(() => {
@@ -581,8 +626,9 @@ export function ModelStudioPage({
       if (autoDisconnectingRef.current) return;
       autoDisconnectingRef.current = true;
       void desktopIpc
-        .studioColabDisconnect(true)
+        .studioColabDisconnect(false)
         .then(() => {
+          if (!mounted.current) return;
           const msg = t("studio.disconnectDone");
           setNotice(msg);
           pushToast({ kind: "info", title: msg });
@@ -603,12 +649,8 @@ export function ModelStudioPage({
     const remainingSecs = activeRuntime.expires_in_seconds ?? timeoutMin * 60;
     const delayMs = Math.max(1000, remainingSecs * 1000 + 500);
     const disconnectTimer = window.setTimeout(triggerAutoDisconnect, delayMs);
-    const pollTimer = window.setInterval(() => {
-      void refreshAll().catch(() => undefined);
-    }, 30_000);
     return () => {
       window.clearTimeout(disconnectTimer);
-      window.clearInterval(pollTimer);
     };
   }, [
     ready,
@@ -621,14 +663,15 @@ export function ModelStudioPage({
   ]);
 
   const gpuPowerOnRef = useRef(gpuPowerOn);
+  const gpuPowerChangingRef = useRef(false);
   gpuPowerOnRef.current = gpuPowerOn;
   const lastHandledGpuOpRef = useRef<string | null>(null);
   const applyGpuSyncRef = useRef<(opId: string, action: { power?: "on" | "off" | "toggle"; target?: string }) => void>(() => undefined);
 
   useEffect(() => {
     if (!ready) return;
-    return subscribeRefreshScopes(["studio", "workspace"], () => {
-      void refreshAll().catch(() => undefined);
+    return subscribeRefreshScopes(["studio", "workspace"], (event) => {
+      void refreshAll(event.method.includes("pairs")).catch(() => undefined);
     });
   }, [ready, refreshAll]);
 
@@ -653,7 +696,7 @@ export function ModelStudioPage({
     void import("@tauri-apps/api/event")
       .then(({ listen }) =>
         listen("dataforge:studio-runs-changed", () => {
-          if (active) void refreshAll().catch(() => undefined);
+          if (active) void refreshAll(false, true).catch(() => undefined);
         }),
       )
       .then((dispose) => {
@@ -674,6 +717,7 @@ export function ModelStudioPage({
     setNotice(null);
     try {
       await desktopIpc.studioRunCancel(runId);
+      if (!mounted.current) return;
       const msg = `${t("studio.runCancelled")}: ${runId}`;
       setNotice(msg);
       pushToast({ kind: "info", title: t("toast.runCancelled"), detail: runId });
@@ -686,14 +730,15 @@ export function ModelStudioPage({
     }
   }
 
-  async function runBusy(fn: () => Promise<void>) {
+  async function runBusy(fn: () => Promise<void>, refreshPairs = false) {
     if (busy) return;
     setBusy(true);
     setErrorMsg(null);
     setNotice(null);
     try {
       await fn();
-      await refreshAll();
+      if (!mounted.current) return;
+      await refreshAll(refreshPairs);
     } catch (err) {
       setErrorMsg(formatStudioError(err, t));
     } finally {
@@ -732,7 +777,7 @@ export function ModelStudioPage({
 
   const hasRuns = (overview?.runs.length ?? 0) > 0;
   const activeFinetuneRun = (overview?.runs ?? []).find(
-    (run) => run.kind === "finetune" && ACTIVE_RUN_STATUSES.has(run.status),
+    (run) => run.kind === "finetune" && isActiveStudioStatus(run.status),
   );
   const studioTabs: { id: "all" | "runtime" | "finetune" | "steering" | "runs"; label: string }[] = [
     { id: "all", label: t("studio.cellAll") },
@@ -796,6 +841,9 @@ export function ModelStudioPage({
   }
 
   async function handleToggleGpuPower(nextOn: boolean, overrideTargetKey?: string) {
+    if (busy || gpuPowerChangingRef.current) return;
+    gpuPowerChangingRef.current = true;
+    setBusy(true);
     const options = buildGpuTargetOptions(localProbe, specs);
     const desiredKey = overrideTargetKey || preferredGpuTarget;
     const targetKey =
@@ -806,21 +854,23 @@ export function ModelStudioPage({
 
     setErrorMsg(null);
     setNotice(null);
-    setGpuPowerOn(nextOn);
     try {
       if (!nextOn) {
-        const runningJob = (overview?.runs ?? []).find((run) => ACTIVE_RUN_STATUSES.has(run.status));
+        const runningJob = (overview?.runs ?? []).find((run) => isActiveStudioStatus(run.status));
         if (runningJob) {
-          await desktopIpc.studioRunCancel(runningJob.run_id).catch(() => undefined);
+          await desktopIpc.studioRunCancel(runningJob.run_id);
+          if (!mounted.current) return;
         }
         if (overview?.colab.active_runtime?.active) {
-          await desktopIpc.studioColabDisconnect(true).catch(() => undefined);
+          await desktopIpc.studioColabDisconnect(false);
+          if (!mounted.current) return;
         }
         const offMode: StudioExecutionMode = isLocalExecutionMode(executionMode) ? "local" : "notebook_fallback";
         const offDev: StudioLocalDevicePreference = isLocalExecutionMode(executionMode) ? "cpu" : localDevice;
         await desktopIpc
-          .studioColabConfigure(clientId.trim(), defaultSpec, offMode, allowGpuFallback, localPython.trim(), offDev, idleTimeoutMinutes)
-          .catch(() => undefined);
+          .studioColabConfigure(clientId.trim(), defaultSpec, offMode, allowGpuFallback, localPython.trim(), offDev, idleTimeoutMinutes);
+        if (!mounted.current) return;
+        setGpuPowerOn(false);
         const msg = t("studio.gpuTurnedOffToast");
         setNotice(msg);
         pushToast({ kind: "info", title: msg });
@@ -830,8 +880,8 @@ export function ModelStudioPage({
           setExecutionMode("local_mlx");
           setLocalDevice("mps");
           await desktopIpc
-            .studioColabConfigure(clientId.trim(), defaultSpec, "local_mlx", allowGpuFallback, localPython.trim(), "mps")
-            .catch(() => undefined);
+            .studioColabConfigure(clientId.trim(), defaultSpec, "local_mlx", allowGpuFallback, localPython.trim(), "mps");
+          if (!mounted.current) return;
           void desktopIpc
             .studioLocalProbe(localPython.trim() || undefined)
             .then((res) => setLocalProbe(res))
@@ -841,8 +891,8 @@ export function ModelStudioPage({
           setExecutionMode("local");
           setLocalDevice(nextDev);
           await desktopIpc
-            .studioColabConfigure(clientId.trim(), defaultSpec, "local", allowGpuFallback, localPython.trim(), nextDev)
-            .catch(() => undefined);
+            .studioColabConfigure(clientId.trim(), defaultSpec, "local", allowGpuFallback, localPython.trim(), nextDev);
+          if (!mounted.current) return;
           void desktopIpc
             .studioLocalProbe(localPython.trim() || undefined)
             .then((res) => setLocalProbe(res))
@@ -852,9 +902,10 @@ export function ModelStudioPage({
           setExecutionMode("colab_api");
           setDefaultSpec(nextSpec);
           await desktopIpc
-            .studioColabConfigure(clientId.trim(), nextSpec, "colab_api", allowGpuFallback)
-            .catch(() => undefined);
+            .studioColabConfigure(clientId.trim(), nextSpec, "colab_api", allowGpuFallback);
+          if (!mounted.current) return;
         }
+        setGpuPowerOn(true);
         const msg = t("studio.gpuTurnedOnToast", { target: target?.label ?? defaultSpec });
         setNotice(msg);
         pushToast({ kind: "success", title: msg });
@@ -862,7 +913,10 @@ export function ModelStudioPage({
       }
       await refreshAll().catch(() => undefined);
     } catch (err) {
-      setErrorMsg(formatStudioError(err, t));
+      if (mounted.current) setErrorMsg(formatStudioError(err, t));
+    } finally {
+      gpuPowerChangingRef.current = false;
+      if (mounted.current) setBusy(false);
     }
   }
 
@@ -895,6 +949,7 @@ export function ModelStudioPage({
         vaccineVectorId,
         ...(Number(lisaLayers) > 0 ? { lisaLayers } : {}),
       });
+      if (!mounted.current) return;
       setHideTelemetryOutputs(false);
       const msg = `${t("studio.runCreated")}: ${res.run.run_id} (${res.run.status})`;
       setNotice(msg);
@@ -913,6 +968,7 @@ export function ModelStudioPage({
         runtimeSpec: defaultSpec,
         executionMode,
       });
+      if (!mounted.current) return;
       setHideTelemetryOutputs(false);
       const msg = `${t("studio.vectorExtracted")}: ${res.vector.vector_id}`;
       setNotice(msg);
@@ -927,7 +983,8 @@ export function ModelStudioPage({
     setErrorMsg(null);
     setNotice(null);
     try {
-      await desktopIpc.studioColabDisconnect(true);
+      await desktopIpc.studioColabDisconnect(false);
+      if (!mounted.current) return;
       const msg = t("studio.disconnectDone");
       setNotice(msg);
       pushToast({ kind: "info", title: msg });
@@ -948,6 +1005,7 @@ export function ModelStudioPage({
       timeoutS: 120,
       resetRuntime,
     });
+    if (!mounted.current) return res;
     appendOutput({
       level: res.ok ? "success" : "error",
       source: "scratchpad",
@@ -974,6 +1032,7 @@ export function ModelStudioPage({
         lisaLayers,
         scratchpadCode,
       });
+      if (!mounted.current) return;
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
         const blob = new Blob([res.notebook_json], { type: "application/x-ipynb+json" });
         const objectUrl = URL.createObjectURL(blob);
@@ -1021,19 +1080,33 @@ export function ModelStudioPage({
   function applyFinetunePreset() {
     try {
       const parsed = JSON.parse(presetJsonDraft) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== "object") throw new Error("invalid");
-      if (typeof parsed.baseModel === "string" && parsed.baseModel.trim()) {
-        const bm = parsed.baseModel.trim();
-        setBaseModel(bm);
-        setCustomModelSelected(!MODEL_PRESETS.some((p) => p.id === bm));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid");
+      const { baseModel: model, runtimeSpec, executionMode: mode, vaccineVectorId: vaccine } = parsed;
+      const modes: readonly unknown[] = ["colab_api", "notebook_fallback", "local", "local_mlx", "ssh_remote"];
+      if (typeof model !== "string" || !model.trim()
+        || typeof runtimeSpec !== "string" || !runtimeSpec.trim()
+        || !modes.includes(mode)
+        || (vaccine !== undefined && typeof vaccine !== "string")) throw new Error("invalid");
+      for (const key of ["epochs", "loraR", "learningRate", "lisaLayers"] as const) {
+        const value = parsed[key];
+        if ((typeof value !== "number" && typeof value !== "string")
+          || (typeof value === "string" && !value.trim())) throw new Error("invalid");
+        const number = Number(value);
+        if (!Number.isFinite(number) || (key === "lisaLayers" ? number < 0 : number <= 0)
+          || ((key === "loraR" || key === "lisaLayers") && !Number.isInteger(number))) {
+          throw new Error("invalid");
+        }
       }
-      if (parsed.epochs !== undefined) setEpochs(String(parsed.epochs));
-      if (parsed.loraR !== undefined) setLoraR(String(parsed.loraR));
-      if (parsed.learningRate !== undefined) setLearningRate(String(parsed.learningRate));
-      if (parsed.lisaLayers !== undefined) setLisaLayers(String(parsed.lisaLayers));
-      if (typeof parsed.runtimeSpec === "string" && parsed.runtimeSpec.trim()) {
-        setDefaultSpec(parsed.runtimeSpec.trim());
-      }
+      // Validate the entire preset before changing any live form state.
+      setBaseModel(model.trim());
+      setCustomModelSelected(!MODEL_PRESETS.some((p) => p.id === model.trim()));
+      setEpochs(String(parsed.epochs));
+      setLoraR(String(parsed.loraR));
+      setLearningRate(String(parsed.learningRate));
+      setLisaLayers(String(parsed.lisaLayers));
+      setDefaultSpec(runtimeSpec.trim());
+      setExecutionMode(mode as StudioExecutionMode);
+      setVaccineVectorId(typeof vaccine === "string" ? vaccine.trim() : "");
       setPresetImportError(null);
       setPresetImportOpen(false);
       pushToast({ kind: "success", title: t("studio.presetApplied") });
@@ -1085,7 +1158,7 @@ export function ModelStudioPage({
         onRun={() => {
           if (isLocalExecutionMode(executionMode)) probeLocalHardware();
           else if (executionMode === "ssh_remote") probeSshHardware();
-          else void refreshAll();
+          else manualRefresh();
         }}
         runDisabled={busy || probingLocal || probingSsh}
         runLabel={`${t("studio.cellRun")}: ${t("studio.colabTitle")}`}
@@ -1324,6 +1397,7 @@ export function ModelStudioPage({
                     localCustomized ? localDevice : undefined,
                     idleCustomized ? idleTimeoutMinutes : undefined,
                   );
+                  colabInitRef.current = false;
                   setNotice(t("studio.colabSaved"));
                 })}
               >
@@ -1527,6 +1601,7 @@ export function ModelStudioPage({
                     knownHostsPath: sshKnownHosts.trim(),
                     setAsDefaultMode: true,
                   });
+                  colabInitRef.current = false;
                   setNotice(t("studio.sshSaved"));
                 })}
               >
@@ -1885,7 +1960,7 @@ export function ModelStudioPage({
               setPositiveResp("");
               setNegativeResp("");
               setNotice(t("studio.pairAdded"));
-            })}
+            }, true)}
           >
             {t("studio.addPair")}
           </button>
@@ -1896,7 +1971,7 @@ export function ModelStudioPage({
             onClick={() => void runBusy(async () => {
               const res = await desktopIpc.studioPairsFromDataset(manifestId, traitName.trim());
               setNotice(t("studio.pairsImported", { count: res.imported_count }));
-            })}
+            }, true)}
           >
             {t("studio.importPairs")}
           </button>
@@ -1927,7 +2002,7 @@ export function ModelStudioPage({
                   disabled={busy}
                   onClick={() => void runBusy(async () => {
                     await desktopIpc.studioPairsDelete(pair.pair_id);
-                  })}
+                  }, true)}
                 >
                   {t("studio.delete")}
                 </button>
@@ -1944,7 +2019,7 @@ export function ModelStudioPage({
           index={4}
           status={hasActiveRun ? "active" : "done"}
           ariaLabelledBy="studio-runs-title"
-          onRun={() => void refreshAll()}
+          onRun={manualRefresh}
           running={hasActiveRun}
           runDisabled={busy}
           runLabel={`${t("studio.cellRun")}: ${t("studio.recentRuns")}`}
@@ -1963,7 +2038,7 @@ export function ModelStudioPage({
                 type="button"
                 className="secondary-action"
                 disabled={busy}
-                onClick={() => void refreshAll()}
+                onClick={manualRefresh}
               >
                 {t("studio.refreshRuns")}
               </button>
@@ -2004,7 +2079,7 @@ export function ModelStudioPage({
                           <span> · {t("studio.trainLossLabel")}: <strong>{String(trainLoss)}</strong></span>
                         )}
                       </div>
-                      {ACTIVE_RUN_STATUSES.has(run.status) && (
+                      {isActiveStudioStatus(run.status) && (
                         <button
                           type="button"
                           className="secondary-action studio-cancel-btn"
@@ -2047,7 +2122,7 @@ export function ModelStudioPage({
                         <code>{run.artifacts.notebook_path}</code>
                       </div>
                     )}
-                    {!hideTelemetryOutputs && (events.length > 0 || ACTIVE_RUN_STATUSES.has(run.status)) && (
+                    {!hideTelemetryOutputs && (events.length > 0 || isActiveStudioStatus(run.status)) && (
                       <RunLiveTelemetryPanel run={run} />
                     )}
                     {run.error && <div className="action-error">{run.error}</div>}
@@ -2063,7 +2138,11 @@ export function ModelStudioPage({
   );
 }
 
-export function EvalLabPage({
+export function EvalLabPage(props: StudioPageProps) {
+  return <EvalLabContent key={props.workspace?.workspaceId ?? "__default__"} {...props} />;
+}
+
+function EvalLabContent({
   ready,
   workspace,
   backend,
@@ -2073,9 +2152,13 @@ export function EvalLabPage({
   onInitializeWorkspace,
 }: StudioPageProps) {
   const { t } = useI18n();
-  const draftWsKey = workspace?.displayName || "__default__";
+  const draftWsKey = workspace?.workspaceId || "__default__";
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const initialDraftRef = useRef(loadEvalDraft(draftWsKey));
-  const prevDraftWsKeyRef = useRef(draftWsKey);
   const [highlightDiff, setHighlightDiff] = useState(true);
   const [droppedWeightPath, setDroppedWeightPath] = useState<string | null>(null);
   const [vectors, setVectors] = useState<StudioVector[]>([]);
@@ -2119,29 +2202,6 @@ export function EvalLabPage({
   );
 
   useEffect(() => {
-    if (prevDraftWsKeyRef.current === draftWsKey) return;
-    prevDraftWsKeyRef.current = draftWsKey;
-    const next = loadEvalDraft(draftWsKey);
-    setActiveCell(next.activeCell ?? "adapters");
-    setCollapsedCells(next.collapsedCells ?? []);
-    setAdapterPrompt(next.adapterPrompt ?? "");
-    setAdapterBatchMode(next.adapterBatchMode ?? false);
-    setPrompt(next.prompt ?? "");
-    setSteeringBatchMode(next.steeringBatchMode ?? false);
-    setAlpha(next.alpha ?? "1.0");
-    setBakeMode(next.bakeMode ?? "none");
-    setExportFormat(next.exportFormat ?? "gguf_q4_k_m");
-    setExportBakeMode(next.exportBakeMode ?? "none");
-    setExportOutputName(next.exportOutputName ?? "");
-    setStreamSourcePath(next.streamSourcePath ?? "");
-    setStreamMode(next.streamMode ?? "orthogonalize");
-    setStreamAlpha(next.streamAlpha ?? "1.0");
-    setStreamLayerScale(next.streamLayerScale ?? "1.0");
-    setStreamLayersText(next.streamLayersText ?? "");
-    setStreamOutputName(next.streamOutputName ?? "");
-  }, [draftWsKey]);
-
-  useEffect(() => {
     saveEvalDraft(draftWsKey, {
       activeCell,
       collapsedCells,
@@ -2183,8 +2243,10 @@ export function EvalLabPage({
   ]);
 
   const refreshOverview = useCallback(async (preserveError = false) => {
+    if (!mounted.current) return;
     try {
       const ov = await desktopIpc.studioOverview();
+      if (!mounted.current) return;
       setVectors(ov.vectors);
       setStudioRuns(ov.runs);
       const ftRuns = ov.runs.filter((run) => run.kind === "finetune");
@@ -2216,7 +2278,7 @@ export function EvalLabPage({
         return preferredRunId;
       });
     } catch {
-      if (!preserveError) setErrorMsg(t("common.error.action"));
+      if (mounted.current && !preserveError) setErrorMsg(t("common.error.action"));
     }
   }, [t]);
 
@@ -2273,6 +2335,7 @@ export function EvalLabPage({
         runtimeSpec: "",
         executionMode,
       });
+      if (!mounted.current) return;
       setAdapterComparison(res.comparison);
       appendOutput({
         level: "success",
@@ -2303,6 +2366,7 @@ export function EvalLabPage({
         bakeMode,
         executionMode,
       });
+      if (!mounted.current) return;
       setComparison(res.comparison);
       appendOutput({
         level: "success",
@@ -2343,6 +2407,7 @@ export function EvalLabPage({
         runtimeSpec: "",
         executionMode,
       });
+      if (!mounted.current) return;
       setExportResult(res);
       pushToast({ kind: "success", title: t("eval.exportResultReady") });
       appendOutput({ level: "success", source: "export", message: `${res.export_format} (${res.run.status})` });
@@ -2382,6 +2447,7 @@ export function EvalLabPage({
         ...(parsedLayers.length > 0 ? { layerIndices: JSON.stringify(parsedLayers) } : {}),
         targetSubmodules: JSON.stringify(streamSubmodules),
       });
+      if (!mounted.current) return;
       setStreamResult(res);
       void refreshOverview(true);
     } catch (err) {
@@ -2390,6 +2456,41 @@ export function EvalLabPage({
       setStreamingBusy(false);
     }
   }
+
+  const downloadedAdapters = finetuneRuns.filter(
+    (run) => Boolean(run.artifacts.adapter_zip_path) || run.status === "completed",
+  );
+  const selectableAdapters = finetuneRuns.filter((run) => Boolean(run.artifacts.adapter_zip_path));
+  const selectedExportAdapter = selectableAdapters.find((run) => run.run_id === exportRunId);
+  const exportIsSeq2Seq = selectedExportAdapter
+    ? isSeq2SeqModelName(selectedExportAdapter.base_model)
+    : false;
+  const effectiveExportFormat: StudioExportFormat = exportIsSeq2Seq ? "hf_merged" : exportFormat;
+  const effectiveExportVectorId = exportIsSeq2Seq ? "" : exportVectorId;
+  const adapterBatchRows = adapterComparison?.batch_results ?? [];
+  const steeringBatchRows = comparison?.batch_results ?? [];
+  const adapterBatchDiffs = useMemo(
+    () => highlightDiff ? adapterComparison?.batch_results?.map((row) => computeWordDiff(row.base_output, row.finetuned_output)) ?? [] : [],
+    [adapterComparison, highlightDiff],
+  );
+  const steeringBatchDiffs = useMemo(
+    () => highlightDiff ? comparison?.batch_results?.map((row) => computeWordDiff(row.base_output, row.steered_output)) ?? [] : [],
+    [comparison, highlightDiff],
+  );
+  const adapterSingleDiff = useMemo(
+    () =>
+      adapterComparison && adapterBatchRows.length <= 1
+        ? computeWordDiff(adapterComparison.base_output, adapterComparison.finetuned_output)
+        : null,
+    [adapterComparison, adapterBatchRows.length],
+  );
+  const steeringSingleDiff = useMemo(
+    () =>
+      comparison && steeringBatchRows.length <= 1
+        ? computeWordDiff(comparison.base_output, comparison.steered_output)
+        : null,
+    [comparison, steeringBatchRows.length],
+  );
 
   if (!ready) {
     return (
@@ -2420,32 +2521,6 @@ export function EvalLabPage({
     );
   }
 
-  const downloadedAdapters = finetuneRuns.filter(
-    (run) => Boolean(run.artifacts.adapter_zip_path) || run.status === "completed",
-  );
-  const selectableAdapters = finetuneRuns.filter((run) => Boolean(run.artifacts.adapter_zip_path));
-  const selectedExportAdapter = selectableAdapters.find((run) => run.run_id === exportRunId);
-  const exportIsSeq2Seq = selectedExportAdapter
-    ? isSeq2SeqModelName(selectedExportAdapter.base_model)
-    : false;
-  const effectiveExportFormat: StudioExportFormat = exportIsSeq2Seq ? "hf_merged" : exportFormat;
-  const effectiveExportVectorId = exportIsSeq2Seq ? "" : exportVectorId;
-  const adapterBatchRows = adapterComparison?.batch_results ?? [];
-  const steeringBatchRows = comparison?.batch_results ?? [];
-  const adapterSingleDiff = useMemo(
-    () =>
-      adapterComparison && adapterBatchRows.length <= 1
-        ? computeWordDiff(adapterComparison.base_output, adapterComparison.finetuned_output)
-        : null,
-    [adapterComparison, adapterBatchRows.length],
-  );
-  const steeringSingleDiff = useMemo(
-    () =>
-      comparison && steeringBatchRows.length <= 1
-        ? computeWordDiff(comparison.base_output, comparison.steered_output)
-        : null,
-    [comparison, steeringBatchRows.length],
-  );
   const evalTabs: { id: "all" | "adapters" | "surgery" | "steering" | "export"; label: string }[] = [
     { id: "adapters", label: t("eval.cellAdapters") },
     { id: "surgery", label: t("eval.cellSurgery") },
@@ -2640,10 +2715,8 @@ export function EvalLabPage({
                             </tr>
                           </thead>
                           <tbody>
-                            {adapterBatchRows.map((row) => {
-                              const rowDiff = highlightDiff
-                                ? computeWordDiff(row.base_output, row.finetuned_output)
-                                : null;
+                            {adapterBatchRows.map((row, index) => {
+                              const rowDiff = adapterBatchDiffs[index];
                               return (
                                 <tr key={`adp-batch-${row.index}`}>
                                   <td><pre className="eval-batch-pre">{row.prompt}</pre></td>
@@ -3030,10 +3103,8 @@ export function EvalLabPage({
                   </tr>
                 </thead>
                 <tbody>
-                  {steeringBatchRows.map((row) => {
-                    const rowDiff = highlightDiff
-                      ? computeWordDiff(row.base_output, row.steered_output)
-                      : null;
+                  {steeringBatchRows.map((row, index) => {
+                    const rowDiff = steeringBatchDiffs[index];
                     return (
                       <tr key={`steer-batch-${row.index}`}>
                         <td><pre className="eval-batch-pre">{row.prompt}</pre></td>

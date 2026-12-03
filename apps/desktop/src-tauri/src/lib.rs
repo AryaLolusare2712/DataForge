@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
@@ -63,6 +64,18 @@ pub struct PluginInvocationDiagnostic {
     pub child_exit_code: Option<i32>,
     #[serde(alias = "teardown_class")]
     pub teardown_class: Option<String>,
+    #[serde(
+        default,
+        alias = "failure_class",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub failure_class: Option<String>,
+    #[serde(
+        default,
+        alias = "timeout_stage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout_stage: Option<String>,
 }
 
 impl DesktopDiagnostic {
@@ -219,6 +232,8 @@ struct WorkspacePreference {
     workspace: Option<PathBuf>,
     #[serde(default)]
     recent_workspaces: Vec<PathBuf>,
+    #[serde(skip)]
+    selections: WorkspaceSelections,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -239,14 +254,83 @@ const MAX_RECENT_WORKSPACES: usize = 6;
 
 #[derive(Clone, Debug)]
 struct SelectedSource {
+    workspace: Option<WorkspaceIdentity>,
     path: PathBuf,
     suffix: String,
     display_name: String,
     size_bytes: u64,
 }
 
-#[derive(Clone)]
-struct DroppedFileState(Arc<Mutex<Option<PathBuf>>>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceIdentity {
+    path: PathBuf,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WorkspaceSelections {
+    generation: u64,
+    source: Option<SelectedSource>,
+    dropped_file: Option<PathBuf>,
+    export_destination: Option<PathBuf>,
+}
+
+fn clear_workspace_selections(pref: &mut WorkspacePreference) {
+    pref.selections = WorkspaceSelections {
+        generation: pref.selections.generation.wrapping_add(1),
+        ..WorkspaceSelections::default()
+    };
+}
+
+fn workspace_identity(pref: &WorkspacePreference) -> Result<WorkspaceIdentity, DesktopDiagnostic> {
+    let path = pref
+        .workspace
+        .as_deref()
+        .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
+    validate_workspace_selection(path)?;
+    Ok(WorkspaceIdentity {
+        path: path
+            .canonicalize()
+            .map_err(|_| DesktopDiagnostic::new("DF003"))?,
+        generation: pref.selections.generation,
+    })
+}
+
+fn require_workspace_identity(
+    pref: &WorkspacePreference,
+    expected: &WorkspaceIdentity,
+) -> Result<(), DesktopDiagnostic> {
+    if workspace_identity(pref)? != *expected {
+        return Err(DesktopDiagnostic::new("DF618"));
+    }
+    Ok(())
+}
+
+fn select_source_for_workspace(
+    pref: &mut WorkspacePreference,
+    expected: &WorkspaceIdentity,
+    mut source: SelectedSource,
+) -> Result<(), DesktopDiagnostic> {
+    require_workspace_identity(pref, expected)?;
+    source.workspace = Some(expected.clone());
+    pref.selections.source = Some(source);
+    Ok(())
+}
+
+fn selected_source_snapshot(
+    pref: &WorkspacePreference,
+) -> Result<(PathBuf, SelectedSource), DesktopDiagnostic> {
+    let identity = workspace_identity(pref)?;
+    let source = pref
+        .selections
+        .source
+        .as_ref()
+        .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
+    if source.workspace.as_ref() != Some(&identity) {
+        return Err(DesktopDiagnostic::new("DF618"));
+    }
+    Ok((identity.path, source.clone()))
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -889,10 +973,11 @@ enum SidecarResponse {
 }
 
 type FrameMessage = Result<Option<Vec<u8>>, &'static str>;
+type SidecarWrite = (Vec<u8>, SyncSender<Result<(), &'static str>>);
 
 struct Sidecar {
     child: Child,
-    stdin: ChildStdin,
+    writes: SyncSender<SidecarWrite>,
     frames: Receiver<FrameMessage>,
 }
 
@@ -915,6 +1000,7 @@ fn sidecar_forwarded_env_keys() -> &'static [&'static str] {
             "SSL_CERT_FILE",
             "REQUESTS_CA_BUNDLE",
             "VIRTUAL_ENV",
+            "DATAFORGE_SECRET_BACKEND",
         ]
     }
     #[cfg(target_os = "macos")]
@@ -931,6 +1017,7 @@ fn sidecar_forwarded_env_keys() -> &'static [&'static str] {
             "SSL_CERT_FILE",
             "REQUESTS_CA_BUNDLE",
             "VIRTUAL_ENV",
+            "DATAFORGE_SECRET_BACKEND",
         ]
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -951,6 +1038,7 @@ fn sidecar_forwarded_env_keys() -> &'static [&'static str] {
             "SSL_CERT_FILE",
             "REQUESTS_CA_BUNDLE",
             "VIRTUAL_ENV",
+            "DATAFORGE_SECRET_BACKEND",
         ]
     }
 }
@@ -964,6 +1052,13 @@ impl Sidecar {
         executable: &Path,
         handshake_timeout: Duration,
     ) -> Result<Self, BridgeFault> {
+        Self::spawn_until(executable, Instant::now() + handshake_timeout)
+    }
+
+    fn spawn_until(executable: &Path, deadline: Instant) -> Result<Self, BridgeFault> {
+        if Instant::now() >= deadline {
+            return Err(BridgeFault("DF623"));
+        }
         if !executable.is_file() {
             return Err(BridgeFault("DF620"));
         }
@@ -1013,30 +1108,90 @@ impl Sidecar {
             return Err(BridgeFault("DF621"));
         }
 
+        let (writes, pending_writes) = mpsc::sync_channel::<SidecarWrite>(1);
+        if thread::Builder::new()
+            .name("dataforge-sidecar-stdin".to_owned())
+            .spawn(move || {
+                let mut stdin = stdin;
+                while let Ok((frame, done)) = pending_writes.recv() {
+                    let result = stdin
+                        .write_all(&frame)
+                        .and_then(|_| stdin.flush())
+                        .map_err(|_| "DF625");
+                    let failed = result.is_err();
+                    let _ = done.send(result);
+                    if failed {
+                        break;
+                    }
+                }
+            })
+            .is_err()
+        {
+            terminate_child(&mut child);
+            return Err(BridgeFault("DF621"));
+        }
         let mut sidecar = Self {
             child,
-            stdin,
+            writes,
             frames,
         };
-        sidecar.write_json(&serde_json::json!({"protocol": PROTOCOL, "type": "hello"}))?;
-        let frame = match sidecar.frames.recv_timeout(handshake_timeout) {
+        sidecar.write_json_until(
+            &serde_json::json!({"protocol": PROTOCOL, "type": "hello"}),
+            deadline,
+            "DF623",
+        )?;
+        let frame = match sidecar
+            .frames
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
             Ok(Ok(Some(frame))) => frame,
             Ok(Ok(None)) => return Err(BridgeFault("DF622")),
             Ok(Err(code)) => return Err(BridgeFault(code)),
             Err(RecvTimeoutError::Timeout) => return Err(BridgeFault("DF623")),
             Err(RecvTimeoutError::Disconnected) => return Err(BridgeFault("DF622")),
         };
+        if Instant::now() >= deadline {
+            return Err(BridgeFault("DF623"));
+        }
         validate_ready(&frame)?;
         Ok(sidecar)
     }
 
-    fn write_json(&mut self, value: &Value) -> Result<(), BridgeFault> {
+    fn write_json_until(
+        &mut self,
+        value: &Value,
+        deadline: Instant,
+        timeout_code: &'static str,
+    ) -> Result<(), BridgeFault> {
         let payload = serde_json::to_vec(value).map_err(|_| BridgeFault("DF629"))?;
         let frame = encode_frame(&payload).map_err(BridgeFault)?;
-        self.stdin
-            .write_all(&frame)
-            .and_then(|_| self.stdin.flush())
-            .map_err(|_| BridgeFault("DF625"))
+        let (done, result) = mpsc::sync_channel(1);
+        let sent = if Instant::now() >= deadline {
+            Err(BridgeFault(timeout_code))
+        } else {
+            self.writes
+                .try_send((frame, done))
+                .map_err(|_| BridgeFault("DF625"))
+        };
+        let result = sent.and_then(|()| {
+            match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(code)) => Err(BridgeFault(code)),
+                Err(RecvTimeoutError::Timeout) => Err(BridgeFault(timeout_code)),
+                Err(RecvTimeoutError::Disconnected) => Err(BridgeFault("DF625")),
+            }
+        });
+        let result = result.and_then(|()| {
+            if Instant::now() >= deadline {
+                Err(BridgeFault(timeout_code))
+            } else {
+                Ok(())
+            }
+        });
+        if result.is_err() {
+            self.force_reap();
+        }
+        result
     }
 
     fn request_with_timeout(
@@ -1061,6 +1216,15 @@ impl Sidecar {
         payload: &Value,
         timeout: Duration,
     ) -> Result<SidecarResponse, BridgeFault> {
+        self.request_payload_until(method, payload, Instant::now() + timeout)
+    }
+
+    fn request_payload_until(
+        &mut self,
+        method: &'static str,
+        payload: &Value,
+        deadline: Instant,
+    ) -> Result<SidecarResponse, BridgeFault> {
         if self
             .child
             .try_wait()
@@ -1070,20 +1234,34 @@ impl Sidecar {
             return Err(BridgeFault("DF624"));
         }
         let request_id = Uuid::new_v4().to_string();
-        self.write_json(&serde_json::json!({
-            "protocol": PROTOCOL,
-            "type": "request",
-            "id": request_id,
-            "method": method,
-            "payload": payload,
-        }))?;
-        let frame = match self.frames.recv_timeout(timeout) {
+        self.write_json_until(
+            &serde_json::json!({
+                "protocol": PROTOCOL,
+                "type": "request",
+                "id": request_id,
+                "method": method,
+                "payload": payload,
+            }),
+            deadline,
+            "DF626",
+        )?;
+        let frame = match self
+            .frames
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
             Ok(Ok(Some(frame))) => frame,
             Ok(Ok(None)) => return Err(self.closed_code()),
             Ok(Err(code)) => return Err(BridgeFault(code)),
-            Err(RecvTimeoutError::Timeout) => return Err(BridgeFault("DF626")),
+            Err(RecvTimeoutError::Timeout) => {
+                self.force_reap();
+                return Err(BridgeFault("DF626"));
+            }
             Err(RecvTimeoutError::Disconnected) => return Err(self.closed_code()),
         };
+        if Instant::now() >= deadline {
+            self.force_reap();
+            return Err(BridgeFault("DF626"));
+        }
         parse_response(&frame, &request_id)
     }
 
@@ -1095,15 +1273,34 @@ impl Sidecar {
     }
 
     fn graceful_shutdown(&mut self) -> Result<(), BridgeFault> {
+        self.graceful_shutdown_until(Instant::now() + SHUTDOWN_TIMEOUT)
+    }
+
+    fn graceful_shutdown_until(&mut self, deadline: Instant) -> Result<(), BridgeFault> {
+        let result = self.shutdown_until(deadline);
+        if result.is_err() {
+            self.force_reap();
+        }
+        result
+    }
+
+    fn shutdown_until(&mut self, deadline: Instant) -> Result<(), BridgeFault> {
         let request_id = Uuid::new_v4().to_string();
-        self.write_json(&serde_json::json!({
-            "protocol": PROTOCOL,
-            "type": "request",
-            "id": request_id,
-            "method": "shutdown",
-            "payload": {},
-        }))?;
-        let frame = match self.frames.recv_timeout(SHUTDOWN_TIMEOUT) {
+        self.write_json_until(
+            &serde_json::json!({
+                "protocol": PROTOCOL,
+                "type": "request",
+                "id": request_id,
+                "method": "shutdown",
+                "payload": {},
+            }),
+            deadline,
+            "DF628",
+        )?;
+        let frame = match self
+            .frames
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
             Ok(Ok(Some(frame))) => frame,
             _ => return Err(BridgeFault("DF628")),
         };
@@ -1113,12 +1310,17 @@ impl Sidecar {
         ) {
             return Err(BridgeFault("DF628"));
         }
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         loop {
+            if Instant::now() >= deadline {
+                return Err(BridgeFault("DF628"));
+            }
             match self.child.try_wait() {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(
+                        Duration::from_millis(10)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                 }
                 _ => return Err(BridgeFault("DF628")),
             }
@@ -1303,24 +1505,30 @@ fn parse_response(payload: &[u8], expected_id: &str) -> Result<SidecarResponse, 
     Ok(SidecarResponse::Diagnostic(BridgeFault(code), details))
 }
 
-fn parse_plugin_invocation_details(value: &Value) -> Result<PluginInvocationDiagnostic, BridgeFault> {
-    if !object_has_exact_keys(
-        value,
-        &[
-            "response_received",
-            "response_valid",
-            "operation_completed",
-            "operation_phase",
-            "protocol_stage",
-            "child_spawn_attempted",
-            "child_exit_code",
-            "teardown_class",
-        ],
-    ) {
+fn parse_plugin_invocation_details(
+    value: &Value,
+) -> Result<PluginInvocationDiagnostic, BridgeFault> {
+    let required = [
+        "response_received",
+        "response_valid",
+        "operation_completed",
+        "operation_phase",
+        "protocol_stage",
+        "child_spawn_attempted",
+        "child_exit_code",
+        "teardown_class",
+    ];
+    let optional = ["failure_class", "timeout_stage"];
+    let object = value.as_object().ok_or(BridgeFault("DF627"))?;
+    if required.iter().any(|key| !object.contains_key(*key))
+        || object
+            .keys()
+            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+    {
         return Err(BridgeFault("DF627"));
     }
-    let details: PluginInvocationDiagnostic = serde_json::from_value(value.clone())
-        .map_err(|_| BridgeFault("DF627"))?;
+    let details: PluginInvocationDiagnostic =
+        serde_json::from_value(value.clone()).map_err(|_| BridgeFault("DF627"))?;
     let phase_valid = details.operation_phase.as_deref().is_none_or(|phase| {
         matches!(
             phase,
@@ -1363,7 +1571,31 @@ fn parse_plugin_invocation_details(value: &Value) -> Result<PluginInvocationDiag
                 | "FORCED_REAP"
         )
     });
-    if !phase_valid
+    let failure_valid = details.failure_class.as_deref().is_none_or(|value| {
+        matches!(
+            value,
+            "TIMEOUT" | "PROTOCOL" | "CHILD_EXIT" | "IO" | "OUTPUT_LIMIT" | "CANCELLED"
+        )
+    });
+    let timeout_valid = details.timeout_stage.as_deref().is_none_or(|value| {
+        matches!(
+            value,
+            "HANDSHAKE_WRITE"
+                | "HANDSHAKE_READ"
+                | "REQUEST_WRITE"
+                | "RESPONSE_READ"
+                | "STDIN_CLOSE"
+                | "STDOUT_DRAIN"
+                | "STDERR_DRAIN"
+                | "WAIT"
+                | "TERM"
+                | "KILL"
+                | "REAP"
+        )
+    });
+    if !failure_valid
+        || !timeout_valid
+        || !phase_valid
         || !stage_valid
         || !teardown_valid
         || details
@@ -1664,6 +1896,9 @@ fn preference_path(app: &tauri::AppHandle) -> Result<PathBuf, DesktopDiagnostic>
 }
 
 fn record_recent_workspace(pref: &mut WorkspacePreference, workspace: PathBuf) {
+    if pref.workspace.as_ref() != Some(&workspace) {
+        clear_workspace_selections(pref);
+    }
     pref.recent_workspaces.retain(|entry| entry != &workspace);
     pref.recent_workspaces.insert(0, workspace.clone());
     pref.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
@@ -1703,7 +1938,9 @@ fn has_initialized_workspace_layout(path: &Path) -> bool {
     if validate_workspace_selection(path).is_err() {
         return false;
     }
-    let db_ok = path.join("state").join("dataforge.sqlite").is_file();
+    let db_ok = fs::symlink_metadata(path.join("state").join("dataforge.sqlite"))
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        .unwrap_or(false);
     let artifacts_ok = fs::symlink_metadata(path.join("artifacts"))
         .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
         .unwrap_or(false);
@@ -1727,6 +1964,7 @@ fn sanitize_preferences_for_persistence(pref: &WorkspacePreference) -> Workspace
     WorkspacePreference {
         workspace: persisted_ws,
         recent_workspaces: filtered_recent,
+        ..WorkspacePreference::default()
     }
 }
 
@@ -1773,11 +2011,43 @@ fn load_workspace_preference(app: &tauri::AppHandle) -> WorkspacePreference {
     pref
 }
 
+fn update_workspace_preference(
+    app: &tauri::AppHandle,
+    preferences: &Mutex<WorkspacePreference>,
+    update: impl FnOnce(&mut WorkspacePreference),
+) -> Result<(), DesktopDiagnostic> {
+    update_workspace_preference_with(preferences, update, |pref| {
+        save_workspace_preference(app, pref)
+    })
+}
+
+fn update_workspace_preference_with(
+    preferences: &Mutex<WorkspacePreference>,
+    update: impl FnOnce(&mut WorkspacePreference),
+    persist: impl FnOnce(&WorkspacePreference) -> Result<(), DesktopDiagnostic>,
+) -> Result<(), DesktopDiagnostic> {
+    let mut guard = preferences
+        .lock()
+        .map_err(|_| DesktopDiagnostic::new("DF629"))?;
+    let mut updated = guard.clone();
+    update(&mut updated);
+    // Keep the same lock until disk and memory both describe this revision.
+    persist(&updated)?;
+    *guard = updated;
+    Ok(())
+}
+
 fn save_workspace_preference(
     app: &tauri::AppHandle,
     pref: &WorkspacePreference,
 ) -> Result<(), DesktopDiagnostic> {
-    let path = preference_path(app)?;
+    save_workspace_preference_at(&preference_path(app)?, pref)
+}
+
+fn save_workspace_preference_at(
+    path: &Path,
+    pref: &WorkspacePreference,
+) -> Result<(), DesktopDiagnostic> {
     let parent = path
         .parent()
         .ok_or_else(|| DesktopDiagnostic::new("DF629"))?;
@@ -1805,12 +2075,14 @@ fn save_workspace_preference(
 fn checked_workspace_path(
     preferences: &Mutex<WorkspacePreference>,
 ) -> Result<PathBuf, DesktopDiagnostic> {
-    preferences
+    let path = preferences
         .lock()
         .map_err(|_| DesktopDiagnostic::new("DF629"))?
         .workspace
         .clone()
-        .ok_or_else(|| DesktopDiagnostic::new("DF618"))
+        .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
+    validate_workspace_selection(&path)?;
+    Ok(path)
 }
 
 async fn spawn_ipc<T, F>(task: F) -> Result<T, DesktopDiagnostic>
@@ -1887,14 +2159,15 @@ fn workspace_request_with_timeout<T: DeserializeOwned + Serialize>(
     call_sidecar_with_timeout(app, bridge, method, payload, timeout)
 }
 
-pub(crate) fn use_rust_native_keychain() -> bool {
+fn native_keychain_for_backend(backend: &str) -> bool {
     !matches!(
-        std::env::var("DATAFORGE_SECRET_BACKEND")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("file") | Some("file_fallback")
+        backend.trim().to_ascii_lowercase().as_str(),
+        "file" | "file_fallback"
     )
+}
+
+pub(crate) fn use_rust_native_keychain() -> bool {
+    native_keychain_for_backend(&std::env::var("DATAFORGE_SECRET_BACKEND").unwrap_or_default())
 }
 
 async fn workspace_secret_rpc_async(
@@ -1981,6 +2254,31 @@ fn validate_workspace_selection(path: &Path) -> Result<(), DesktopDiagnostic> {
     if !path.is_absolute() || metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(DesktopDiagnostic::new("DF003"));
     }
+    let root = path
+        .canonicalize()
+        .map_err(|_| DesktopDiagnostic::new("DF003"))?;
+    for (relative, directory) in [
+        ("state", true),
+        ("state/dataforge.sqlite", false),
+        ("artifacts", true),
+    ] {
+        let component = path.join(relative);
+        let metadata = match fs::symlink_metadata(&component) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(DesktopDiagnostic::new("DF003")),
+        };
+        if metadata.file_type().is_symlink()
+            || (directory && !metadata.is_dir())
+            || (!directory && !metadata.is_file())
+            || !component
+                .canonicalize()
+                .map_err(|_| DesktopDiagnostic::new("DF003"))?
+                .starts_with(&root)
+        {
+            return Err(DesktopDiagnostic::new("DF003"));
+        }
+    }
     Ok(())
 }
 
@@ -2008,6 +2306,7 @@ fn validate_source_selection(path: &Path) -> Result<SelectedSource, DesktopDiagn
         .filter(|name| !name.is_empty())
         .ok_or_else(|| DesktopDiagnostic::new("DF103"))?;
     Ok(SelectedSource {
+        workspace: None,
         path: path.to_path_buf(),
         suffix,
         display_name,
@@ -2040,11 +2339,22 @@ async fn initialize_backend(
     .await
 }
 
+fn backend_status_snapshot(bridge: &Mutex<Bridge>) -> Result<BackendStatus, DesktopDiagnostic> {
+    match bridge.try_lock() {
+        Ok(mut guard) => Ok(guard.status()),
+        Err(std::sync::TryLockError::WouldBlock) => Ok(BackendStatus {
+            state: "connected".to_owned(),
+            diagnostic: None,
+        }),
+        Err(std::sync::TryLockError::Poisoned(_)) => Err(DesktopDiagnostic::new("DF629")),
+    }
+}
+
 #[tauri::command]
 fn backend_status(
     state: State<'_, Arc<Mutex<Bridge>>>,
 ) -> Result<BackendStatus, DesktopDiagnostic> {
-    Ok(lock_bridge(state.inner())?.status())
+    backend_status_snapshot(state.inner())
 }
 
 #[tauri::command]
@@ -2103,6 +2413,7 @@ fn workspace_check_for(
             display_name: None,
         });
     };
+    validate_workspace_selection(&workspace)?;
     let mut result: WorkspaceResult = call_sidecar(
         app,
         bridge,
@@ -2118,11 +2429,9 @@ async fn workspace_select(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Bridge>>>,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    selected_source: State<'_, Arc<Mutex<Option<SelectedSource>>>>,
 ) -> Result<WorkspaceResult, DesktopDiagnostic> {
     let bridge = Arc::clone(state.inner());
     let prefs = Arc::clone(preferences.inner());
-    let source = Arc::clone(selected_source.inner());
     let (sender, mut receiver) = tauri::async_runtime::channel(1);
     app.dialog()
         .file()
@@ -2142,15 +2451,7 @@ async fn workspace_select(
             None => return workspace_check_for(&app, &bridge, &prefs),
         };
         validate_workspace_selection(&selected)?;
-        let updated_pref = {
-            let mut guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
-            record_recent_workspace(&mut guard, selected);
-            guard.clone()
-        };
-        save_workspace_preference(&app, &updated_pref)?;
-        *source
-            .lock()
-            .map_err(|_| DesktopDiagnostic::new("DF629"))? = None;
+        update_workspace_preference(&app, &prefs, |pref| record_recent_workspace(pref, selected))?;
         workspace_check_for(&app, &bridge, &prefs)
     })
     .await
@@ -2188,12 +2489,10 @@ async fn workspace_select_recent(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Bridge>>>,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    selected_source: State<'_, Arc<Mutex<Option<SelectedSource>>>>,
     id: String,
 ) -> Result<WorkspaceResult, DesktopDiagnostic> {
     let bridge = Arc::clone(state.inner());
     let prefs = Arc::clone(preferences.inner());
-    let source = Arc::clone(selected_source.inner());
     spawn_ipc(move || {
         let matched = {
             let guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
@@ -2205,15 +2504,7 @@ async fn workspace_select_recent(
         }
         .ok_or_else(|| DesktopDiagnostic::new("DF003"))?;
         validate_workspace_selection(&matched)?;
-        let updated_pref = {
-            let mut guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
-            record_recent_workspace(&mut guard, matched);
-            guard.clone()
-        };
-        save_workspace_preference(&app, &updated_pref)?;
-        *source
-            .lock()
-            .map_err(|_| DesktopDiagnostic::new("DF629"))? = None;
+        update_workspace_preference(&app, &prefs, |pref| record_recent_workspace(pref, matched))?;
         workspace_check_for(&app, &bridge, &prefs)
     })
     .await
@@ -2235,12 +2526,11 @@ async fn workspace_init(
             "workspace.init",
             serde_json::json!({ "workspace": workspace }),
         )?;
-        let updated_pref = {
-            let mut guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
-            record_recent_workspace(&mut guard, workspace.clone());
-            guard.clone()
-        };
-        let _ = save_workspace_preference(&app, &updated_pref);
+        update_workspace_preference(&app, &prefs, |pref| {
+            if pref.workspace.as_ref() == Some(&workspace) {
+                record_recent_workspace(pref, workspace.clone());
+            }
+        })?;
         result.display_name = workspace_display_name(&workspace);
         Ok(result)
     })
@@ -2251,24 +2541,17 @@ async fn workspace_init(
 async fn workspace_clear(
     app: tauri::AppHandle,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    selected_source: State<'_, Arc<Mutex<Option<SelectedSource>>>>,
 ) -> Result<WorkspaceResult, DesktopDiagnostic> {
     let prefs = Arc::clone(preferences.inner());
-    let source = Arc::clone(selected_source.inner());
     spawn_ipc(move || {
-        let updated_pref = {
-            let mut guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
-            if let Some(removed) = guard.workspace.take() {
+        update_workspace_preference(&app, &prefs, |pref| {
+            clear_workspace_selections(pref);
+            if let Some(removed) = pref.workspace.take() {
                 if !has_initialized_workspace_layout(&removed) {
-                    guard.recent_workspaces.retain(|entry| entry != &removed);
+                    pref.recent_workspaces.retain(|entry| entry != &removed);
                 }
             }
-            guard.clone()
-        };
-        save_workspace_preference(&app, &updated_pref)?;
-        *source
-            .lock()
-            .map_err(|_| DesktopDiagnostic::new("DF629"))? = None;
+        })?;
         Ok(WorkspaceResult {
             state: "not_selected".to_owned(),
             created: None,
@@ -2283,19 +2566,27 @@ async fn source_select_file(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Bridge>>>,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    selected_source: State<'_, Arc<Mutex<Option<SelectedSource>>>>,
 ) -> Result<Option<SelectedFileResult>, DesktopDiagnostic> {
     let bridge = Arc::clone(state.inner());
     let prefs = Arc::clone(preferences.inner());
-    let source_state = Arc::clone(selected_source.inner());
     let app_check = app.clone();
-    spawn_ipc(move || {
-        let _ = checked_workspace_path(&prefs)?;
-        let workspace_state = workspace_check_for(&app_check, &bridge, &prefs)?;
+    let check_prefs = Arc::clone(&prefs);
+    let identity = spawn_ipc(move || {
+        let identity = workspace_identity(
+            &*check_prefs
+                .lock()
+                .map_err(|_| DesktopDiagnostic::new("DF629"))?,
+        )?;
+        let workspace_state: WorkspaceResult = call_sidecar(
+            &app_check,
+            &bridge,
+            "workspace.check",
+            serde_json::json!({"workspace": identity.path}),
+        )?;
         if workspace_state.state != "valid" {
             return Err(DesktopDiagnostic::new("DF003"));
         }
-        Ok(())
+        Ok(identity)
     })
     .await?;
     let (sender, mut receiver) = tauri::async_runtime::channel(1);
@@ -2325,76 +2616,67 @@ async fn source_select_file(
         };
         let source = validate_source_selection(&selected)?;
         let result = selected_source_result(&source);
-        *source_state
-            .lock()
-            .map_err(|_| DesktopDiagnostic::new("DF629"))? = Some(source);
+        let mut guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
+        select_source_for_workspace(&mut guard, &identity, source)?;
         Ok(Some(result))
     })
     .await
 }
 
 fn take_dropped_path_if_valid_workspace(
-    app: &tauri::AppHandle,
-    bridge: &Arc<Mutex<Bridge>>,
-    prefs: &Arc<Mutex<WorkspacePreference>>,
-    dropped: &Arc<Mutex<Option<PathBuf>>>,
-) -> Result<Option<PathBuf>, DesktopDiagnostic> {
-    let _ = checked_workspace_path(prefs)?;
-    let workspace_state = workspace_check_for(app, bridge, prefs)?;
-    if workspace_state.state != "valid" {
+    prefs: &Mutex<WorkspacePreference>,
+) -> Result<Option<(WorkspaceIdentity, PathBuf)>, DesktopDiagnostic> {
+    let mut guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
+    let identity = workspace_identity(&guard)?;
+    if !has_initialized_workspace_layout(&identity.path) {
         return Err(DesktopDiagnostic::new("DF003"));
     }
-    let mut guard = dropped.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
-    Ok(guard.take())
+    Ok(guard
+        .selections
+        .dropped_file
+        .take()
+        .map(|path| (identity, path)))
 }
+
 
 #[tauri::command]
 async fn source_accept_dropped(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<Mutex<Bridge>>>,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    selected_source: State<'_, Arc<Mutex<Option<SelectedSource>>>>,
-    dropped_file: State<'_, DroppedFileState>,
 ) -> Result<Option<SelectedFileResult>, DesktopDiagnostic> {
-    let bridge = Arc::clone(state.inner());
     let prefs = Arc::clone(preferences.inner());
-    let source_state = Arc::clone(selected_source.inner());
-    let dropped = Arc::clone(&dropped_file.inner().0);
     spawn_ipc(move || {
-        let Some(picked) = take_dropped_path_if_valid_workspace(&app, &bridge, &prefs, &dropped)? else {
+        let Some((identity, picked)) = take_dropped_path_if_valid_workspace(&prefs)? else {
             return Ok(None);
         };
         let source = validate_source_selection(&picked)?;
         let result = selected_source_result(&source);
-        *source_state
-            .lock()
-            .map_err(|_| DesktopDiagnostic::new("DF629"))? = Some(source);
+        let mut guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
+        select_source_for_workspace(&mut guard, &identity, source)?;
         Ok(Some(result))
     })
     .await
 }
+
 
 #[tauri::command]
 async fn studio_import_dropped_pairs(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Bridge>>>,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    dropped_file: State<'_, DroppedFileState>,
 ) -> Result<Option<Value>, DesktopDiagnostic> {
     let bridge = Arc::clone(state.inner());
     let prefs = Arc::clone(preferences.inner());
-    let dropped = Arc::clone(&dropped_file.inner().0);
     spawn_ipc(move || {
-        let Some(picked) = take_dropped_path_if_valid_workspace(&app, &bridge, &prefs, &dropped)? else {
+        let Some((identity, picked)) = take_dropped_path_if_valid_workspace(&prefs)? else {
             return Ok(None);
         };
         let source = validate_regular_file_with_exts(&picked, PAIRS_DROP_EXTENSIONS)?;
-        let res = workspace_request_with_timeout(
+        let res = call_sidecar_with_timeout(
             &app,
             &bridge,
-            &prefs,
             "studio.dataset.import_pairs",
             serde_json::json!({
+                "workspace": identity.path,
                 "source": source,
                 "display_name": "",
             }),
@@ -2405,21 +2687,21 @@ async fn studio_import_dropped_pairs(
     .await
 }
 
+
 #[tauri::command]
 async fn studio_accept_dropped_weights(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<Mutex<Bridge>>>,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    dropped_file: State<'_, DroppedFileState>,
 ) -> Result<Option<Value>, DesktopDiagnostic> {
-    let bridge = Arc::clone(state.inner());
     let prefs = Arc::clone(preferences.inner());
-    let dropped = Arc::clone(&dropped_file.inner().0);
     spawn_ipc(move || {
-        let Some(picked) = take_dropped_path_if_valid_workspace(&app, &bridge, &prefs, &dropped)? else {
+        let Some((identity, picked)) = take_dropped_path_if_valid_workspace(&prefs)? else {
             return Ok(None);
         };
         let valid_src = validate_checkpoint_or_file_with_exts(&picked, &[".safetensors"])?;
+        require_workspace_identity(
+            &*prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?,
+            &identity,
+        )?;
         let display_name = picked
             .file_name()
             .map(|name| name.to_string_lossy().chars().take(240).collect::<String>())
@@ -2433,18 +2715,19 @@ async fn studio_accept_dropped_weights(
     .await
 }
 
+
 #[tauri::command]
 async fn profile_list(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Bridge>>>,
-    selected_source: State<'_, Arc<Mutex<Option<SelectedSource>>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
 ) -> Result<ProfileListResult, DesktopDiagnostic> {
     let bridge = Arc::clone(state.inner());
-    let source = selected_source
-        .lock()
-        .map_err(|_| DesktopDiagnostic::new("DF629"))?
-        .clone()
-        .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
+    let (_, source) = selected_source_snapshot(
+        &*preferences
+            .lock()
+            .map_err(|_| DesktopDiagnostic::new("DF629"))?,
+    )?;
     call_sidecar_async(
         app,
         bridge,
@@ -2453,6 +2736,7 @@ async fn profile_list(
     )
     .await
 }
+
 
 #[tauri::command]
 async fn profile_list_for_suffix(
@@ -2510,22 +2794,15 @@ async fn source_ingest_file(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Bridge>>>,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    selected_source: State<'_, Arc<Mutex<Option<SelectedSource>>>>,
 ) -> Result<SourceIngestResult, DesktopDiagnostic> {
     let bridge = Arc::clone(state.inner());
     let prefs = Arc::clone(preferences.inner());
-    let source_state = Arc::clone(selected_source.inner());
     spawn_ipc(move || {
-        let workspace = checked_workspace_path(&prefs)?;
-        let workspace_state = workspace_check_for(&app, &bridge, &prefs)?;
-        if workspace_state.state != "valid" {
+        let (workspace, source) =
+            selected_source_snapshot(&*prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?)?;
+        if !has_initialized_workspace_layout(&workspace) {
             return Err(DesktopDiagnostic::new("DF003"));
         }
-        let source = source_state
-            .lock()
-            .map_err(|_| DesktopDiagnostic::new("DF629"))?
-            .clone()
-            .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
         call_sidecar(
             &app,
             &bridge,
@@ -2535,6 +2812,7 @@ async fn source_ingest_file(
     })
     .await
 }
+
 
 #[tauri::command]
 async fn job_submit(
@@ -2771,11 +3049,16 @@ async fn search_query(
 #[tauri::command]
 async fn export_pick_destination(
     app: tauri::AppHandle,
-    destination: State<'_, Arc<Mutex<Option<PathBuf>>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
 ) -> Result<ExportDestinationResult, DesktopDiagnostic> {
-    *destination
+    preferences
         .lock()
-        .map_err(|_| DesktopDiagnostic::new("DF629"))? = None;
+        .map_err(|_| DesktopDiagnostic::new("DF629"))?
+        .selections
+        .export_destination = None;
+    let prefs = Arc::clone(preferences.inner());
+    let identity =
+        workspace_identity(&*prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?)?;
     let (sender, mut receiver) = tauri::async_runtime::channel(1);
     app.dialog()
         .file()
@@ -2787,7 +3070,6 @@ async fn export_pick_destination(
         .recv()
         .await
         .ok_or_else(|| DesktopDiagnostic::new("DF601"))?;
-    let dest = Arc::clone(destination.inner());
     spawn_ipc(move || {
         let Some(selection) = selection else {
             return Ok(ExportDestinationResult {
@@ -2805,9 +3087,9 @@ async fn export_pick_destination(
             .to_str()
             .ok_or_else(|| DesktopDiagnostic::new("DF601"))?
             .to_owned();
-        *dest
-            .lock()
-            .map_err(|_| DesktopDiagnostic::new("DF629"))? = Some(path);
+        let mut guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
+        require_workspace_identity(&guard, &identity)?;
+        guard.selections.export_destination = Some(path);
         Ok(ExportDestinationResult {
             selected: true,
             display_name,
@@ -2851,20 +3133,22 @@ async fn export_run(
     app: tauri::AppHandle,
     state: State<'_, Arc<Mutex<Bridge>>>,
     preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
-    destination: State<'_, Arc<Mutex<Option<PathBuf>>>>,
     manifest_artifact_id: String,
     manifest_content_hash: String,
 ) -> Result<ExportResult, DesktopDiagnostic> {
     let bridge = Arc::clone(state.inner());
     let prefs = Arc::clone(preferences.inner());
-    let dest = Arc::clone(destination.inner());
     spawn_ipc(move || {
-        let workspace = checked_workspace_path(&prefs)?;
-        let root = dest
-            .lock()
-            .map_err(|_| DesktopDiagnostic::new("DF629"))?
-            .clone()
-            .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
+        let (workspace, root) = {
+            let guard = prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?;
+            let identity = workspace_identity(&guard)?;
+            let root = guard
+                .selections
+                .export_destination
+                .clone()
+                .ok_or_else(|| DesktopDiagnostic::new("DF618"))?;
+            (identity.path, root)
+        };
         validate_export_destination(&root)?;
         let payload = serde_json::json!({
             "workspace": workspace,
@@ -2876,6 +3160,7 @@ async fn export_run(
     })
     .await
 }
+
 
 #[tauri::command]
 async fn diagnostics_status(
@@ -3528,12 +3813,17 @@ async fn studio_import_pairs_file(
     let app_check = app.clone();
     let bridge_check = Arc::clone(&bridge);
     let prefs_check = Arc::clone(&prefs);
-    spawn_ipc(move || {
+    let identity = spawn_ipc(move || {
+        let identity = workspace_identity(
+            &*prefs_check
+                .lock()
+                .map_err(|_| DesktopDiagnostic::new("DF629"))?,
+        )?;
         let workspace_state = workspace_check_for(&app_check, &bridge_check, &prefs_check)?;
         if workspace_state.state != "valid" {
             return Err(DesktopDiagnostic::new("DF003"));
         }
-        Ok(())
+        Ok(identity)
     })
     .await?;
     let (sender, mut receiver) = tauri::async_runtime::channel(1);
@@ -3555,13 +3845,17 @@ async fn studio_import_pairs_file(
                 .map_err(|_| DesktopDiagnostic::new("DF103"))?,
             None => return Ok(None),
         };
+        require_workspace_identity(
+            &*prefs.lock().map_err(|_| DesktopDiagnostic::new("DF629"))?,
+            &identity,
+        )?;
         let source = validate_regular_file_with_exts(&picked, &[".jsonl", ".csv", ".tsv"])?;
-        let res = workspace_request_with_timeout(
+        let res = call_sidecar_with_timeout(
             &app,
             &bridge,
-            &prefs,
             "studio.dataset.import_pairs",
             serde_json::json!({
+                "workspace": identity.path,
                 "source": source,
                 "display_name": "",
             }),
@@ -3571,6 +3865,7 @@ async fn studio_import_pairs_file(
     })
     .await
 }
+
 
 #[tauri::command]
 async fn studio_pairs_list(
@@ -4491,11 +4786,38 @@ async fn secrets_delete(
     .await
 }
 
+fn shutdown_bridge_if_idle(bridge: &Mutex<Bridge>) {
+    if let Ok(mut bridge) = bridge.try_lock() {
+        let _ = bridge.shutdown();
+    };
+}
+
+fn schedule_bounded_shutdown(
+    timeout: Duration,
+    cleanup: impl FnOnce() + Send + 'static,
+    finish: impl FnOnce() + Send + 'static,
+) {
+    let deadline = Instant::now() + timeout;
+    let (done, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        cleanup();
+        let _ = done.send(());
+    });
+    thread::spawn(move || {
+        let _ = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        finish();
+    });
+}
+
 #[tauri::command]
-fn shutdown_backend(state: State<'_, Arc<Mutex<Bridge>>>) -> Result<(), DesktopDiagnostic> {
-    lock_bridge(state.inner())?
-        .shutdown()
-        .map_err(|fault| fault.diagnostic())
+async fn shutdown_backend(state: State<'_, Arc<Mutex<Bridge>>>) -> Result<(), DesktopDiagnostic> {
+    let bridge = Arc::clone(state.inner());
+    spawn_ipc(move || {
+        lock_bridge(&bridge)?
+            .shutdown()
+            .map_err(|fault| fault.diagnostic())
+    })
+    .await
 }
 
 const GITHUB_RELEASE_API_URL: &str =
@@ -4582,26 +4904,31 @@ fn select_release_asset(
         candidates.iter().find(|(name, _, _)| pred(name)).cloned()
     };
 
-    match os {
-        "macos" => {
-            if arch == "aarch64" {
-                find_matching(&|n| n.ends_with("_aarch64.dmg") || n.ends_with("-aarch64.dmg"))
-                    .or_else(|| find_matching(&|n| n.ends_with(".dmg")))
-            } else {
-                find_matching(&|n| {
-                    n.ends_with("_x64.dmg")
-                        || n.ends_with("_x86_64.dmg")
-                        || n.ends_with("-x64.dmg")
-                })
-                .or_else(|| find_matching(&|n| n.ends_with(".dmg")))
-            }
+    let arch_suffixes: &[&str] = match arch {
+        "aarch64" | "arm64" => &["aarch64", "arm64"],
+        "x86_64" | "x64" | "amd64" => &["x86_64", "x64", "amd64"],
+        _ => return None,
+    };
+    let extensions: &[&str] = match os {
+        "macos" => &[".dmg"],
+        "windows" => &[".msi", ".exe"],
+        "linux" => &[".AppImage", ".deb"],
+        _ => return None,
+    };
+    for extension in extensions {
+        if let Some(asset) = find_matching(&|name| {
+            let Some(stem) = name.strip_suffix(extension) else {
+                return false;
+            };
+            let stem = stem.strip_suffix("-setup").unwrap_or(stem);
+            arch_suffixes.iter().any(|suffix| {
+                stem.ends_with(&format!("_{suffix}")) || stem.ends_with(&format!("-{suffix}"))
+            })
+        }) {
+            return Some(asset);
         }
-        "windows" => find_matching(&|n| n.ends_with(".msi"))
-            .or_else(|| find_matching(&|n| n.ends_with(".exe"))),
-        "linux" => find_matching(&|n| n.ends_with(".AppImage"))
-            .or_else(|| find_matching(&|n| n.ends_with(".deb"))),
-        _ => None,
     }
+    None
 }
 
 fn fetch_latest_github_release() -> Result<Value, DesktopDiagnostic> {
@@ -4667,6 +4994,15 @@ fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<Strin
     None
 }
 
+fn required_update_public_key(key: Option<&str>) -> Result<&str, DesktopDiagnostic> {
+    let key = key
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+    minisign_verify::PublicKey::from_base64(key).map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    Ok(key)
+}
+
 fn verify_minisign_bytes(
     public_key_str: &str,
     payload: &[u8],
@@ -4685,37 +5021,72 @@ fn verify_minisign_bytes(
 }
 
 fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), DesktopDiagnostic> {
-    #[cfg(target_os = "windows")]
-    let output = Command::new("certutil")
-        .arg("-hashfile")
-        .arg(path)
-        .arg("SHA256")
-        .output()
-        .map_err(|_| DesktopDiagnostic::new("DF632"))?;
-
-    #[cfg(not(target_os = "windows"))]
-    let output = Command::new("shasum")
-        .args(["-a", "256"])
-        .arg(path)
-        .output()
-        .or_else(|_| Command::new("sha256sum").arg(path).output())
-        .map_err(|_| DesktopDiagnostic::new("DF632"))?;
-
-    if !output.status.success() {
-        return Err(DesktopDiagnostic::new("DF632"));
+    use sha2::{Digest, Sha256};
+    let mut input = fs::File::open(path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = input
+            .read(&mut buffer)
+            .map_err(|_| DesktopDiagnostic::new("DF632"))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
     }
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    let actual_hex = text
-        .split_whitespace()
-        .find(|token| token.len() == 64 && token.chars().all(|ch| ch.is_ascii_hexdigit()))
-        .map(|token| token.to_ascii_lowercase())
-        .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+    let actual_hex = format!("{:x}", hasher.finalize());
 
     if actual_hex != expected_hex.to_ascii_lowercase() {
         return Err(DesktopDiagnostic::new("DF632"));
     }
     Ok(())
+}
+
+fn copy_installer_exclusively(
+    src: &Path,
+    downloads: &Path,
+    asset_name: &str,
+) -> Result<PathBuf, DesktopDiagnostic> {
+    let name = Path::new(asset_name);
+    if asset_name.is_empty() || name.file_name().and_then(|part| part.to_str()) != Some(asset_name)
+    {
+        return Err(DesktopDiagnostic::new("DF631"));
+    }
+    let mut input = fs::File::open(src).map_err(|_| DesktopDiagnostic::new("DF631"))?;
+    let mut dest = downloads.join(asset_name);
+    for _ in 0..8 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(mut output) => {
+                if io::copy(&mut input, &mut output)
+                    .and_then(|_| output.sync_all())
+                    .is_err()
+                {
+                    drop(output);
+                    let _ = fs::remove_file(&dest);
+                    return Err(DesktopDiagnostic::new("DF631"));
+                }
+                return Ok(dest);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let stem = name
+                    .file_stem()
+                    .and_then(|part| part.to_str())
+                    .unwrap_or("DataForge");
+                let extension = name
+                    .extension()
+                    .and_then(|part| part.to_str())
+                    .map(|ext| format!(".{ext}"))
+                    .unwrap_or_default();
+                dest = downloads.join(format!("{stem}-{}{extension}", Uuid::new_v4()));
+            }
+            Err(_) => return Err(DesktopDiagnostic::new("DF631")),
+        }
+    }
+    Err(DesktopDiagnostic::new("DF631"))
 }
 
 fn save_installer_to_downloads(src: &Path, asset_name: &str) -> Result<(), DesktopDiagnostic> {
@@ -4725,8 +5096,7 @@ fn save_installer_to_downloads(src: &Path, asset_name: &str) -> Result<(), Deskt
         .ok_or_else(|| DesktopDiagnostic::new("DF631"))?;
     let downloads = home.join("Downloads");
     fs::create_dir_all(&downloads).map_err(|_| DesktopDiagnostic::new("DF631"))?;
-    let dest = downloads.join(asset_name);
-    fs::copy(src, &dest).map_err(|_| DesktopDiagnostic::new("DF631"))?;
+    let dest = copy_installer_exclusively(src, &downloads, asset_name)?;
     #[cfg(target_os = "macos")]
     {
         let _ = Command::new("open").arg(&dest).status();
@@ -4897,11 +5267,21 @@ fn check_app_update_sync() -> Result<AppUpdateInfo, DesktopDiagnostic> {
         release_url,
         asset_name: selected.as_ref().map(|(name, _, _)| name.clone()),
         published_at,
-        can_install_in_app: selected.is_some(),
+        can_install_in_app: selected.is_some()
+            && required_update_public_key(DATAFORGE_MINISIGN_PUBKEY).is_ok()
+            && find_release_asset_url(assets, "SHA256SUMS.txt").is_some()
+            && find_release_asset_url(assets, "SHA256SUMS.txt.minisig").is_some(),
     })
 }
 
 fn install_app_update_sync() -> Result<AppUpdateInstallResult, DesktopDiagnostic> {
+    install_app_update_with_key(DATAFORGE_MINISIGN_PUBKEY)
+}
+
+fn install_app_update_with_key(
+    public_key: Option<&str>,
+) -> Result<AppUpdateInstallResult, DesktopDiagnostic> {
+    let pubkey = required_update_public_key(public_key)?;
     let current = env!("CARGO_PKG_VERSION").to_owned();
     let release = fetch_latest_github_release()?;
     let latest = release
@@ -4947,43 +5327,37 @@ fn install_app_update_sync() -> Result<AppUpdateInstallResult, DesktopDiagnostic
         return Err(DesktopDiagnostic::new("DF631"));
     }
 
-    let mut verified_sha256 = expected_sha256.clone();
-    if let Some(pubkey) = DATAFORGE_MINISIGN_PUBKEY.filter(|k| !k.trim().is_empty()) {
-        let sums_url = find_release_asset_url(assets, "SHA256SUMS.txt")
-            .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
-        let sig_url = find_release_asset_url(assets, "SHA256SUMS.txt.minisig")
-            .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
-        let sums_path = temp_dir.0.join("SHA256SUMS.txt");
-        let sig_path = temp_dir.0.join("SHA256SUMS.txt.minisig");
-        for (url, out_path) in [(&sums_url, &sums_path), (&sig_url, &sig_path)] {
-            let st = Command::new("curl")
-                .args(["-fL", "--max-time", "30", "-o"])
-                .arg(out_path)
-                .arg(url)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map_err(|_| DesktopDiagnostic::new("DF632"))?;
-            if !st.success() || !out_path.is_file() {
-                return Err(DesktopDiagnostic::new("DF632"));
-            }
+    let sums_url = find_release_asset_url(assets, "SHA256SUMS.txt")
+        .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+    let sig_url = find_release_asset_url(assets, "SHA256SUMS.txt.minisig")
+        .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+    let sums_path = temp_dir.0.join("SHA256SUMS.txt");
+    let sig_path = temp_dir.0.join("SHA256SUMS.txt.minisig");
+    for (url, out_path) in [(&sums_url, &sums_path), (&sig_url, &sig_path)] {
+        let st = Command::new("curl")
+            .args(["-fL", "--max-time", "30", "-o"])
+            .arg(out_path)
+            .arg(url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| DesktopDiagnostic::new("DF632"))?;
+        if !st.success() || !out_path.is_file() {
+            return Err(DesktopDiagnostic::new("DF632"));
         }
-        let sums_bytes = fs::read(&sums_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
-        let sig_text = fs::read_to_string(&sig_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
-        verify_minisign_bytes(pubkey, &sums_bytes, &sig_text)?;
-        let sums_text = String::from_utf8_lossy(&sums_bytes);
-        let signed_hex = parse_sha256sums_for_asset(&sums_text, &asset_name)
-            .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
-        if let Some(api_hex) = expected_sha256.as_deref() {
-            if api_hex != signed_hex {
-                return Err(DesktopDiagnostic::new("DF632"));
-            }
-        }
-        verified_sha256 = Some(signed_hex);
     }
-
-    let expected_hex = verified_sha256.as_deref().ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
-    verify_file_sha256(&downloaded_file, expected_hex)?;
+    let sums_bytes = fs::read(&sums_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    let sig_text = fs::read_to_string(&sig_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    verify_minisign_bytes(pubkey, &sums_bytes, &sig_text)?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let signed_hex = parse_sha256sums_for_asset(&sums_text, &asset_name)
+        .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+    if let Some(api_hex) = expected_sha256.as_deref() {
+        if api_hex != signed_hex {
+            return Err(DesktopDiagnostic::new("DF632"));
+        }
+    }
+    verify_file_sha256(&downloaded_file, &signed_hex)?;
 
     #[cfg(target_os = "macos")]
     {
@@ -5114,10 +5488,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(Mutex::new(Bridge::default())))
+        .manage(Arc::new(AtomicBool::new(false)))
         .manage(Arc::new(Mutex::new(WorkspacePreference::default())))
-        .manage(Arc::new(Mutex::new(None::<SelectedSource>)))
-        .manage(Arc::new(Mutex::new(None::<PathBuf>)))
-        .manage(DroppedFileState(Arc::new(Mutex::new(None))))
         .manage(Arc::new(live_ipc::LiveState::default()))
         .setup(|app| {
             let preferences = load_workspace_preference(app.handle());
@@ -5230,13 +5602,19 @@ pub fn run() {
         ])
         .on_window_event(|window, event| {
             match event {
-                tauri::WindowEvent::CloseRequested { .. } => {
-                    let state = window.state::<Arc<Mutex<Bridge>>>();
-                    if let Ok(mut bridge) = state.lock() {
-                        let _ = bridge.shutdown();
-                    };
-                    let live = window.state::<Arc<live_ipc::LiveState>>();
-                    live_ipc::shutdown_live_server(live.inner());
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let closing = window.state::<Arc<AtomicBool>>();
+                    if !closing.swap(true, Ordering::SeqCst) {
+                        let bridge = Arc::clone(window.state::<Arc<Mutex<Bridge>>>().inner());
+                        let live = Arc::clone(window.state::<Arc<live_ipc::LiveState>>().inner());
+                        let app = window.app_handle().clone();
+                        schedule_bounded_shutdown(SHUTDOWN_TIMEOUT, move || {
+                            live_ipc::shutdown_live_server(&live);
+                            // An in-flight RPC may own the bridge; closing must never wait for it.
+                            shutdown_bridge_if_idle(&bridge);
+                        }, move || app.exit(0));
+                    }
                 }
                 tauri::WindowEvent::DragDrop(drag_event) => match drag_event {
                     tauri::DragDropEvent::Enter { .. } => {
@@ -5269,9 +5647,9 @@ pub fn run() {
                                     kind: "unsupported".to_owned(),
                                 }
                             });
-                            let dropped_state = window.state::<DroppedFileState>();
-                            if let Ok(mut guard) = dropped_state.0.lock() {
-                                *guard = if payload.kind != "unsupported" {
+                            let preferences = window.state::<Arc<Mutex<WorkspacePreference>>>();
+                            if let Ok(mut guard) = preferences.lock() {
+                                guard.selections.dropped_file = if payload.kind != "unsupported" {
                                     Some(first.clone())
                                 } else {
                                     None
@@ -5288,13 +5666,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build DataForge desktop shell")
         .run(|app_handle, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                let state = app_handle.state::<Arc<Mutex<Bridge>>>();
-                if let Ok(mut bridge) = state.lock() {
-                    let _ = bridge.shutdown();
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                let closing = app_handle.state::<Arc<AtomicBool>>();
+                if !closing.swap(true, Ordering::SeqCst) {
+                    api.prevent_exit();
+                    let bridge = Arc::clone(app_handle.state::<Arc<Mutex<Bridge>>>().inner());
+                    let live = Arc::clone(app_handle.state::<Arc<live_ipc::LiveState>>().inner());
+                    let app = app_handle.clone();
+                    schedule_bounded_shutdown(
+                        SHUTDOWN_TIMEOUT,
+                        move || {
+                            live_ipc::shutdown_live_server(&live);
+                            shutdown_bridge_if_idle(&bridge);
+                        },
+                        move || app.exit(code.unwrap_or(0)),
+                    );
                 }
-                let live = app_handle.state::<Arc<live_ipc::LiveState>>();
-                live_ipc::shutdown_live_server(live.inner());
             }
         });
 }
@@ -5309,6 +5696,82 @@ mod tests {
     struct TestPeer {
         directory: PathBuf,
         executable: PathBuf,
+    }
+
+    #[test]
+    fn status_returns_immediately_while_bridge_is_busy() {
+        let bridge = Mutex::new(Bridge::default());
+        let mut rpc = bridge.lock().unwrap();
+        rpc.status.state = "connected".to_owned();
+        let start = Instant::now();
+        assert_eq!(backend_status_snapshot(&bridge).unwrap().state, "connected");
+        assert!(start.elapsed() < Duration::from_millis(100));
+        drop(rpc);
+        assert_eq!(backend_status_snapshot(&bridge).unwrap().state, "connected");
+    }
+
+    #[test]
+    fn secret_backend_selection_normalizes_like_python_and_is_forwarded() {
+        assert!(sidecar_forwarded_env_keys().contains(&"DATAFORGE_SECRET_BACKEND"));
+        for backend in ["file", "file_fallback", " FILE ", " File_Fallback\n"] {
+            assert!(!native_keychain_for_backend(backend));
+        }
+        for backend in ["", "auto", "os_keyring", "macos_keychain"] {
+            assert!(native_keychain_for_backend(backend));
+        }
+    }
+
+    #[test]
+    fn updater_requires_explicit_matching_architecture_for_each_os() {
+        let asset = |name: &str| serde_json::json!({"name":name, "browser_download_url":format!("{GITHUB_DOWNLOAD_PREFIX}v1/{name}")});
+        for (os, wrong, right) in [
+            ("macos", "DataForge_1_x64.dmg", "DataForge_1_aarch64.dmg"),
+            ("windows", "DataForge_1_x64.msi", "DataForge_1_arm64.msi"),
+            (
+                "linux",
+                "DataForge_1_amd64.AppImage",
+                "DataForge_1_aarch64.AppImage",
+            ),
+        ] {
+            assert!(select_release_asset(&[asset(wrong)], os, "aarch64").is_none());
+            let selected =
+                select_release_asset(&[asset(wrong), asset(right)], os, "aarch64").unwrap();
+            assert_eq!(selected.0, right);
+        }
+        for (os, name) in [
+            ("macos", "DataForge.dmg"),
+            ("linux", "DataForge.AppImage"),
+            ("windows", "DataForge.exe"),
+        ] {
+            assert!(select_release_asset(&[asset(name)], os, "x86_64").is_none());
+        }
+        assert!(
+            select_release_asset(&[asset("DataForge_x64-setup.exe")], "windows", "x86_64")
+                .is_some()
+        );
+        assert!(
+            select_release_asset(&[asset("DataForge_arm64.deb")], "linux", "aarch64").is_some()
+        );
+        assert!(select_release_asset(&[asset("DataForge_x64.msi")], "windows", "x86").is_none());
+    }
+
+    #[test]
+    fn native_sha256_streams_large_files_and_rejects_mismatch_or_missing_file() {
+        use sha2::{Digest, Sha256};
+        let path = std::env::temp_dir().join(format!("df-sha256-{}", Uuid::new_v4()));
+        let data = vec![0x91; 200_000];
+        fs::write(&path, &data).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&data));
+        verify_file_sha256(&path, &expected.to_uppercase()).unwrap();
+        assert_eq!(
+            verify_file_sha256(&path, &"0".repeat(64)).unwrap_err().code,
+            "DF632"
+        );
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            verify_file_sha256(&path, &expected).unwrap_err().code,
+            "DF632"
+        );
     }
 
     #[test]
@@ -5619,6 +6082,122 @@ mod tests {
     }
 
     #[test]
+    fn close_shutdown_returns_without_waiting_for_a_busy_bridge() {
+        let bridge = Arc::new(Mutex::new(Bridge::default()));
+        let _rpc = bridge.lock().unwrap();
+        let worker_bridge = Arc::clone(&bridge);
+        let (finished, result) = mpsc::channel();
+        thread::spawn(move || {
+            shutdown_bridge_if_idle(&worker_bridge);
+            let _ = finished.send(());
+        });
+        result.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn close_shutdown_deadline_completes_even_when_cleanup_stalls() {
+        let (release, blocked) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let start = Instant::now();
+        schedule_bounded_shutdown(
+            Duration::from_millis(50),
+            move || {
+                let _ = blocked.recv();
+            },
+            move || {
+                finished.send(()).unwrap();
+            },
+        );
+        result.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn selected_sources_reject_stale_workspace_identity_and_are_never_persisted() {
+        let root = std::env::temp_dir().join(format!("df-selection-{}", Uuid::new_v4()));
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let file = root.join("source.txt");
+        fs::write(&file, "source").unwrap();
+        let mut pref = WorkspacePreference::default();
+        record_recent_workspace(&mut pref, a.clone());
+        let identity = workspace_identity(&pref).unwrap();
+        select_source_for_workspace(
+            &mut pref,
+            &identity,
+            validate_source_selection(&file).unwrap(),
+        )
+        .unwrap();
+        let stale_source = pref.selections.source.clone().unwrap();
+        assert_eq!(
+            selected_source_snapshot(&pref).unwrap().0,
+            a.canonicalize().unwrap()
+        );
+        let json = serde_json::to_value(&pref).unwrap();
+        assert!(json.get("selections").is_none());
+        assert!(!json.to_string().contains("source.txt"));
+        record_recent_workspace(&mut pref, b);
+        assert!(pref.selections.source.is_none());
+        // Even a stale source restored by a racing callback cannot be consumed in B.
+        pref.selections.source = Some(stale_source);
+        assert_eq!(selected_source_snapshot(&pref).unwrap_err().code, "DF618");
+        record_recent_workspace(&mut pref, a);
+        assert_eq!(
+            select_source_for_workspace(
+                &mut pref,
+                &identity,
+                validate_source_selection(&file).unwrap()
+            )
+            .unwrap_err()
+            .code,
+            "DF618"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_validation_rejects_symlinked_state_and_database_components() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("df-state-links-{}", Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        let external = root.join("external");
+        fs::create_dir_all(workspace.join("artifacts")).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("dataforge.sqlite"), "external").unwrap();
+        validate_workspace_selection(&workspace).unwrap(); // empty workspaces may be initialized
+        symlink(&external, workspace.join("state")).unwrap();
+        assert_eq!(
+            validate_workspace_selection(&workspace).unwrap_err().code,
+            "DF003"
+        );
+        assert!(!has_initialized_workspace_layout(&workspace));
+        fs::remove_file(workspace.join("state")).unwrap();
+        fs::create_dir(workspace.join("state")).unwrap();
+        for target in [
+            external.join("dataforge.sqlite"),
+            workspace.join("inside.sqlite"),
+            root.join("missing.sqlite"),
+        ] {
+            fs::write(workspace.join("inside.sqlite"), "internal").unwrap();
+            symlink(target, workspace.join("state/dataforge.sqlite")).unwrap();
+            assert_eq!(
+                validate_workspace_selection(&workspace).unwrap_err().code,
+                "DF003"
+            );
+            assert!(!has_initialized_workspace_layout(&workspace));
+            fs::remove_file(workspace.join("state/dataforge.sqlite")).unwrap();
+        }
+        fs::write(workspace.join("state/dataforge.sqlite"), "valid").unwrap();
+        validate_workspace_selection(&workspace).unwrap();
+        assert!(has_initialized_workspace_layout(&workspace));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn native_selection_validation_rejects_symlinks_and_hides_paths() {
         let directory =
             std::env::temp_dir().join(format!("dataforge-d3-picker-{}", Uuid::new_v4()));
@@ -5677,6 +6256,302 @@ mod tests {
             Sidecar::spawn(&missing),
             Err(BridgeFault("DF620"))
         ));
+    }
+
+    #[test]
+    fn plugin_diagnostics_validate_optional_failure_and_timeout_fields() {
+        let base = serde_json::json!({
+            "response_received": false, "response_valid": false, "operation_completed": false,
+            "operation_phase": "RESPONSE_READ", "protocol_stage": "OPERATION_RESPONSE_READ",
+            "child_spawn_attempted": true, "child_exit_code": null, "teardown_class": "FORCED_REAP"
+        });
+        assert!(parse_plugin_invocation_details(&base).is_ok());
+        for class in [
+            "TIMEOUT",
+            "PROTOCOL",
+            "CHILD_EXIT",
+            "IO",
+            "OUTPUT_LIMIT",
+            "CANCELLED",
+        ] {
+            let mut details = base.clone();
+            details["failure_class"] = serde_json::json!(class);
+            details["timeout_stage"] = serde_json::json!("RESPONSE_READ");
+            let parsed = parse_plugin_invocation_details(&details).unwrap();
+            assert_eq!(parsed.failure_class.as_deref(), Some(class));
+            assert_eq!(parsed.timeout_stage.as_deref(), Some("RESPONSE_READ"));
+        }
+        for stage in [
+            "HANDSHAKE_WRITE",
+            "HANDSHAKE_READ",
+            "REQUEST_WRITE",
+            "RESPONSE_READ",
+            "STDIN_CLOSE",
+            "STDOUT_DRAIN",
+            "STDERR_DRAIN",
+            "WAIT",
+            "TERM",
+            "KILL",
+            "REAP",
+        ] {
+            let mut details = base.clone();
+            details["timeout_stage"] = serde_json::json!(stage);
+            assert_eq!(
+                parse_plugin_invocation_details(&details)
+                    .unwrap()
+                    .timeout_stage
+                    .as_deref(),
+                Some(stage)
+            );
+        }
+        for (key, value) in [
+            ("failure_class", serde_json::json!("untrusted")),
+            ("failure_class", serde_json::json!(42)),
+            ("timeout_stage", serde_json::json!("arbitrary")),
+            ("timeout_stage", serde_json::json!(true)),
+            ("path", serde_json::json!("/private/user")),
+        ] {
+            let mut details = base.clone();
+            details[key] = value;
+            assert_eq!(
+                parse_plugin_invocation_details(&details).unwrap_err().0,
+                "DF627"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_plugin_failure_stays_df910_and_keeps_the_bridge_connected() {
+        let peer = compile_peer("plugin_diagnostic_then_health");
+        let mut bridge = Bridge::default();
+        bridge.start(&peer.executable).unwrap();
+        assert_eq!(
+            bridge
+                .request(&peer.executable, "plugin.invoke", false)
+                .unwrap_err()
+                .0,
+            "DF910"
+        );
+        assert_eq!(
+            bridge
+                .last_plugin_invocation_diagnostic
+                .as_ref()
+                .unwrap()
+                .failure_class
+                .as_deref(),
+            Some("TIMEOUT")
+        );
+        assert!(bridge.child.is_some());
+        assert_eq!(
+            bridge
+                .request(&peer.executable, "health.ping", false)
+                .unwrap()["state"],
+            "healthy"
+        );
+    }
+
+    #[test]
+    fn transport_deadline_covers_blocked_stdin_and_combined_write_read_time() {
+        for (mode, timeout) in [("never_reads", 50), ("split_deadline", 120)] {
+            let peer = compile_peer(mode);
+            let mut sidecar = Sidecar::spawn(&peer.executable).unwrap();
+            let start = Instant::now();
+            let result = sidecar.request_payload_with_timeout(
+                "health.ping",
+                &serde_json::json!({"padding": "x".repeat(MAX_FRAME / 2)}),
+                Duration::from_millis(timeout),
+            );
+            assert_eq!(result.unwrap_err().0, "DF626", "{mode}");
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(
+                sidecar.child.try_wait().unwrap().is_some(),
+                "timed-out child must be reaped"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_deadline_kills_and_reaps_an_unresponsive_child() {
+        let peer = compile_peer("shutdown_timeout");
+        let mut sidecar = Sidecar::spawn(&peer.executable).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            sidecar
+                .graceful_shutdown_until(start + Duration::from_millis(50))
+                .unwrap_err()
+                .0,
+            "DF628"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(sidecar.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn headless_session_deadline_and_error_paths_reap_the_child() {
+        for (mode, expected) in [
+            ("startup_timeout", "DF623"),
+            ("request_timeout", "DF626"),
+            ("shutdown_timeout", "DF628"),
+            ("headless_deadline", "DF628"),
+            ("bad_id", "DF627"),
+        ] {
+            let peer = compile_peer(mode);
+            let start = Instant::now();
+            let result = cli_fast::run_headless_sidecar_at(
+                &peer.executable,
+                "health.ping",
+                &serde_json::json!({}),
+                Duration::from_millis(1500),
+            );
+            assert_eq!(result.unwrap_err().0, expected, "{mode}");
+            assert!(start.elapsed() < Duration::from_secs(3));
+            #[cfg(unix)]
+            {
+                match fs::read_to_string(peer.executable.with_extension("pid")) {
+                    Ok(pid) => assert!(
+                        !Command::new("kill")
+                            .args(["-0", pid.trim()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .unwrap()
+                            .success(),
+                        "{mode} child was left alive or unreaped"
+                    ),
+                    // A handshake timeout may kill the process before its main function records its PID.
+                    Err(_) => assert_eq!(mode, "startup_timeout"),
+                }
+            }
+        }
+        let peer = compile_peer("normal");
+        assert_eq!(
+            cli_fast::run_headless_sidecar_at(
+                &peer.executable,
+                "health.ping",
+                &serde_json::json!({}),
+                Duration::from_secs(3)
+            )
+            .unwrap()["state"],
+            "healthy"
+        );
+    }
+
+    #[test]
+    fn workspace_preference_updates_hold_one_lock_through_persistence() {
+        let directory = std::env::temp_dir().join(format!("df-pref-order-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("preferences.json");
+        let pref = Arc::new(Mutex::new(WorkspacePreference::default()));
+        let (entered, saving) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let first_pref = Arc::clone(&pref);
+        let first_path = path.clone();
+        let first = thread::spawn(move || {
+            update_workspace_preference_with(
+                &first_pref,
+                |pref| record_recent_workspace(pref, PathBuf::from("/Users/example/A")),
+                |pref| {
+                    entered.send(()).unwrap();
+                    blocked.recv().unwrap();
+                    save_workspace_preference_at(&first_path, pref)
+                },
+            )
+            .unwrap();
+        });
+        saving.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            pref.try_lock().is_err(),
+            "saving must retain the workspace lock"
+        );
+        let (attempted, waiting) = mpsc::channel();
+        let (mutated, mutation) = mpsc::channel();
+        let second_pref = Arc::clone(&pref);
+        let second_path = path.clone();
+        let second = thread::spawn(move || {
+            attempted.send(()).unwrap();
+            update_workspace_preference_with(
+                &second_pref,
+                |pref| {
+                    record_recent_workspace(pref, PathBuf::from("/Users/example/B"));
+                    mutated.send(()).unwrap();
+                },
+                |pref| save_workspace_preference_at(&second_path, pref),
+            )
+            .unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            mutation.recv_timeout(Duration::from_millis(30)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        release.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        let disk: WorkspacePreference = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let memory = pref.lock().unwrap();
+        assert_eq!(disk.workspace, memory.workspace);
+        assert_eq!(disk.workspace, Some(PathBuf::from("/Users/example/B")));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_preference_persistence_does_not_publish_a_new_selection() {
+        let pref = Mutex::new(WorkspacePreference::default());
+        let error = update_workspace_preference_with(
+            &pref,
+            |pref| record_recent_workspace(pref, PathBuf::from("/Users/example/B")),
+            |_| Err(DesktopDiagnostic::new("DF629")),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "DF629");
+        let pref = pref.lock().unwrap();
+        assert!(pref.workspace.is_none());
+        assert!(pref.recent_workspaces.is_empty());
+        assert_eq!(pref.selections.generation, 0);
+    }
+
+    #[test]
+    fn installer_copy_preserves_collisions_and_rejects_path_components() {
+        let directory = std::env::temp_dir().join(format!("df-installer-copy-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source");
+        fs::write(&source, "verified installer").unwrap();
+        let existing = directory.join("DataForge.msi");
+        fs::write(&existing, "unrelated document").unwrap();
+        let saved = copy_installer_exclusively(&source, &directory, "DataForge.msi").unwrap();
+        assert_ne!(saved, existing);
+        assert_eq!(saved.extension().unwrap(), "msi");
+        assert_eq!(fs::read_to_string(existing).unwrap(), "unrelated document");
+        assert_eq!(fs::read_to_string(saved).unwrap(), "verified installer");
+        assert_eq!(
+            copy_installer_exclusively(&source, &directory, "../DataForge.msi")
+                .unwrap_err()
+                .code,
+            "DF631"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_copy_never_follows_an_existing_destination_symlink() {
+        let directory = std::env::temp_dir().join(format!("df-installer-link-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source");
+        let unrelated = directory.join("unrelated");
+        fs::write(&source, "verified installer").unwrap();
+        fs::write(&unrelated, "keep me").unwrap();
+        let linked = directory.join("DataForge.dmg");
+        std::os::unix::fs::symlink(&unrelated, &linked).unwrap();
+        let saved = copy_installer_exclusively(&source, &directory, "DataForge.dmg").unwrap();
+        assert_ne!(saved, linked);
+        assert!(fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep me");
+        assert_eq!(fs::read_to_string(saved).unwrap(), "verified installer");
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -5798,6 +6673,7 @@ mod tests {
         assert!(keys.contains(&"PATH"));
         assert!(keys.contains(&"HF_HOME"));
         assert!(keys.contains(&"SSL_CERT_FILE"));
+        assert!(keys.contains(&"DATAFORGE_SECRET_BACKEND"));
         #[cfg(not(target_os = "windows"))]
         {
             assert!(keys.contains(&"HOME"));
@@ -5971,6 +6847,7 @@ mod tests {
                 PathBuf::from("/private/tmp/dataforge-v11-e0-e3-stage.fG7LIX"),
                 real_ws.clone(),
             ],
+            ..WorkspacePreference::default()
         });
         assert_eq!(persisted.workspace, Some(real_ws.clone()));
         assert_eq!(persisted.recent_workspaces, vec![real_ws.clone()]);
@@ -5979,6 +6856,7 @@ mod tests {
         let (pruned_none, changed_none) = sanitize_loaded_preference(WorkspacePreference {
             workspace: Some(stage_dir.clone()),
             recent_workspaces: vec![stage_dir.clone()],
+            ..WorkspacePreference::default()
         });
         assert!(changed_none);
         assert_eq!(pruned_none.workspace, None);
@@ -5987,6 +6865,7 @@ mod tests {
         let (promoted, changed_promoted) = sanitize_loaded_preference(WorkspacePreference {
             workspace: Some(stage_dir.clone()),
             recent_workspaces: vec![stage_dir.clone(), valid_ws_in_tmp.clone()],
+            ..WorkspacePreference::default()
         });
         assert!(changed_promoted);
         assert_eq!(promoted.workspace, Some(valid_ws_in_tmp.clone()));
@@ -5997,11 +6876,23 @@ mod tests {
         let (kept, changed_kept) = sanitize_loaded_preference(WorkspacePreference {
             workspace: Some(non_ephemeral_broken.clone()),
             recent_workspaces: vec![non_ephemeral_broken.clone()],
+            ..WorkspacePreference::default()
         });
         assert_eq!(kept.workspace, Some(non_ephemeral_broken));
         assert!(changed_kept); // dropped non-existent recent entry, kept active workspace for explicit recovery UI
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installer_policy_rejects_missing_empty_or_invalid_trusted_key() {
+        for key in [None, Some(""), Some("  "), Some("invalid-key")] {
+            assert_eq!(install_app_update_with_key(key).unwrap_err().code, "DF632");
+        }
+        assert!(required_update_public_key(Some(
+            "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+        ))
+        .is_ok());
     }
 
     #[test]
@@ -6021,10 +6912,12 @@ mod tests {
             verify_minisign_bytes("", b"test", sig).unwrap_err().code,
             "DF632"
         );
-        assert_eq!(
-            verify_minisign_bytes(pubkey, b"test", "corrupt").unwrap_err().code,
-            "DF632"
-        );
+        for invalid_signature in ["", "corrupt"] {
+            assert_eq!(
+                verify_minisign_bytes(pubkey, b"test", invalid_signature).unwrap_err().code,
+                "DF632"
+            );
+        }
 
         let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  DataForge_0.3.0_aarch64.dmg\n\
                     fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./DataForge_0.3.0_x64.msi\n";

@@ -22,7 +22,6 @@ import {
   type WorkspaceResult,
 } from "./desktopIpc";
 import { AppErrorBoundary, PaneErrorBoundary } from "./ErrorBoundary";
-import { clearStudioDrafts } from "./studioDrafts";
 import { ContextHelpDialog, type HelpRoute } from "./ContextHelp";
 
 const DatasetsPage = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: m.DatasetsPage })));
@@ -72,134 +71,86 @@ type StepGroup = "start" | "step1" | "step2" | "step3" | "system";
 type Route = {
   id: RouteId;
   label: string;
-  group: "workspace" | "data" | "system";
   stepGroup: StepGroup;
   stepNumber?: "1" | "2" | "3" | "4";
   secondary?: boolean;
-  description: string;
   icon: string;
-  emptyTitle: string;
-  emptyBody: string;
 };
 
 const routes: Route[] = [
   {
     id: "home",
     label: "Overview",
-    group: "workspace",
     stepGroup: "start",
-    description: "Your local data workspace, at a glance.",
     icon: "home",
-    emptyTitle: "Your workspace is ready",
-    emptyBody: "Open a local workspace to see recent processing and prepared datasets.",
   },
   {
     id: "sources",
     label: "Import",
-    group: "workspace",
     stepGroup: "step1",
     stepNumber: "1",
-    description: "Bring local material into a DataForge run.",
     icon: "source",
-    emptyTitle: "No source activity yet",
-    emptyBody: "Choose a local workspace before adding a source file.",
   },
   {
     id: "jobs",
     label: "Jobs",
-    group: "workspace",
     stepGroup: "step1",
     secondary: true,
-    description: "Follow processing runs from start to finish.",
     icon: "jobs",
-    emptyTitle: "Run history is unavailable",
-    emptyBody: "When connected, DataForge runs will appear here with their real status.",
   },
   {
     id: "datasets",
     label: "Datasets",
-    group: "data",
     stepGroup: "step2",
     stepNumber: "2",
-    description: "Explore prepared data and its lineage.",
     icon: "datasets",
-    emptyTitle: "No dataset index is connected",
-    emptyBody: "Dataset names and counts will appear only after they are read from DataForge.",
   },
   {
     id: "review",
     label: "Review",
-    group: "data",
     stepGroup: "step2",
     secondary: true,
-    description: "Inspect items that need a human decision.",
     icon: "review",
-    emptyTitle: "Review is not connected",
-    emptyBody: "No review items are loaded. The shell does not create sample decisions.",
   },
   {
     id: "search",
     label: "Search",
-    group: "data",
     stepGroup: "step2",
     secondary: true,
-    description: "Find material in your local data workspace.",
     icon: "search",
-    emptyTitle: "Choose a workspace to search",
-    emptyBody: "Search needs a connected local index. Nothing is sent to a remote service.",
   },
   {
     id: "export",
     label: "Export",
-    group: "data",
     stepGroup: "step2",
     secondary: true,
-    description: "Create a verified export from accepted data.",
     icon: "export",
-    emptyTitle: "No verified export is available",
-    emptyBody: "Export controls remain unavailable until DataForge can validate a dataset.",
   },
   {
     id: "studio",
     label: "Model Studio",
-    group: "data",
     stepGroup: "step3",
     stepNumber: "3",
-    description: "Fine-tune with Unsloth on Google Colab and extract Anthropic-style steering vectors.",
     icon: "spark",
-    emptyTitle: "Model Studio needs a workspace",
-    emptyBody: "Open a valid local workspace to configure Google Colab, Unsloth fine-tuning, and Steering.",
   },
   {
     id: "eval",
     label: "Eval Lab",
-    group: "data",
     stepGroup: "step3",
     stepNumber: "4",
-    description: "Compare Base vs Steered vs Fine-tuned outputs side-by-side and bake directions.",
     icon: "diagnostics",
-    emptyTitle: "Eval Lab needs a workspace",
-    emptyBody: "Open a valid local workspace and extract at least one steering vector first.",
   },
   {
     id: "diagnostics",
     label: "Diagnostics",
-    group: "system",
     stepGroup: "system",
-    description: "Understand what is available on this device.",
     icon: "diagnostics",
-    emptyTitle: "Desktop shell is running",
-    emptyBody: "System checks appear here when a local workspace is open.",
   },
   {
     id: "settings",
     label: "Settings",
-    group: "system",
     stepGroup: "system",
-    description: "Adjust this desktop interface.",
     icon: "settings",
-    emptyTitle: "Interface preferences",
-    emptyBody: "These settings affect only the appearance of this desktop shell.",
   },
 ];
 
@@ -424,6 +375,10 @@ function AppShell() {
   const [theme, setTheme] = useState<Theme>(readTheme);
   const [backend, setBackend] = useState<BackendStatus>({ state: "starting", diagnostic: null });
   const [workspace, setWorkspace] = useState<WorkspaceResult>({ state: "not_selected" });
+  const workspaceRef = useRef(workspace);
+  const workspaceGeneration = useRef(0);
+  const workspaceRequest = useRef(0);
+  const workspaceSwitching = useRef(false);
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [onboardingStep, setOnboardingStep] = useState<OnboardingStep>(null);
   const [workspaceIntent, setWorkspaceIntent] = useState<"open" | "create" | null>(null);
@@ -431,6 +386,9 @@ function AppShell() {
   const [selectedFile, setSelectedFile] = useState<SelectedFile | null>(null);
   const [profiles, setProfiles] = useState<ProfileCapability[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<string>("");
+  const localIngestion = useRef<{ file: SelectedFile; result: SourceIngestResult } | null>(null);
+  const selectedFileRef = useRef(selectedFile);
+  selectedFileRef.current = selectedFile;
   const [sourceResult, setSourceResult] = useState<SourceIngestResult | null>(null);
   const [sftImportResult, setSftImportResult] = useState<StudioSftImportResult | null>(null);
   const [sftImportNonce, setSftImportNonce] = useState(0);
@@ -478,26 +436,56 @@ function AppShell() {
   const helpRoute = (route.id === "home" ? "overview" : route.id === "sources" ? "import" : route.id) as HelpRoute;
   const closeHelp = useCallback(() => setHelpOpen(false), []);
 
-  const refreshRecentWorkspaces = useCallback(async () => {
+  const refreshJobs = useCallback(async () => {
+    if (workspaceRef.current.state !== "valid") return;
+    const generation = workspaceGeneration.current;
+    const result = await desktopIpc.listRecentJobs();
+    if (generation !== workspaceGeneration.current) return;
+    setJobs(Array.isArray(result?.jobs) ? result.jobs : []);
+  }, []);
+
+  // Resolve identity before publishing; generations invalidate parent-owned async results.
+  const loadWorkspace = useCallback(async (
+    action: () => Promise<WorkspaceResult>,
+    switching = false,
+    knownId?: string,
+  ) => {
+    if (!switching && workspaceSwitching.current) return null;
+    const request = ++workspaceRequest.current;
+    if (switching) {
+      workspaceSwitching.current = true;
+      workspaceGeneration.current += 1;
+      workspaceRef.current = { state: "not_selected" };
+      setWorkspace(workspaceRef.current);
+      resetWorkspaceSessionState();
+    }
     try {
-      const res = await desktopIpc.workspaceRecent();
-      setRecentWorkspaces(Array.isArray(res.workspaces) ? res.workspaces : []);
-    } catch {
-      // Leave prior list untouched if host shell is in mocked/fallback mode.
+      const result = await action();
+      const recent = await desktopIpc.workspaceRecent().catch(() => ({ workspaces: [] }));
+      if (request !== workspaceRequest.current) return null;
+      const items = Array.isArray(recent?.workspaces) ? recent.workspaces : [];
+      const workspaceId = knownId ?? result.workspaceId ?? items.find((item) => item.active)?.id
+        ?? workspaceRef.current.workspaceId ?? `session-${workspaceGeneration.current}`;
+      if (workspaceId !== workspaceRef.current.workspaceId) {
+        workspaceGeneration.current += 1;
+        resetWorkspaceSessionState();
+      }
+      const identified = { ...result, workspaceId };
+      workspaceRef.current = identified;
+      setRecentWorkspaces(items);
+      setWorkspace(identified);
+      setWorkspaceLoaded(true);
+      return identified;
+    } finally {
+      if (request === workspaceRequest.current) workspaceSwitching.current = false;
     }
   }, []);
 
-  const refreshJobs = useCallback(async () => {
-    if (workspace.state !== "valid") return;
-    const result = await desktopIpc.listRecentJobs();
-    setJobs(Array.isArray(result?.jobs) ? result.jobs : []);
-  }, [workspace.state]);
-
   const refreshWorkspace = useCallback(async () => {
-    const result = await desktopIpc.workspaceCheck();
-    setWorkspace(result);
+    const result = await loadWorkspace(desktopIpc.workspaceCheck);
+    if (result?.state === "valid") await refreshJobs();
     return result;
-  }, []);
+  }, [loadWorkspace, refreshJobs]);
 
   useEffect(() => {
     let active = true;
@@ -508,9 +496,9 @@ function AppShell() {
       try {
         update(await desktopIpc.initializeBackend());
         await desktopIpc.healthPing();
-        const currentWorkspace = await desktopIpc.workspaceCheck();
+        const currentWorkspace = await loadWorkspace(desktopIpc.workspaceCheck);
+        if (!active || !currentWorkspace) return;
         if (active) {
-          setWorkspace(currentWorkspace);
           setWorkspaceLoaded(true);
           setOnboardingStep(currentWorkspace.state === "valid" ? null : currentWorkspace.state === "not_selected" ? "welcome" : "workspace");
           if (currentWorkspace.state === "invalid" || currentWorkspace.state === "version_mismatch") {
@@ -522,10 +510,8 @@ function AppShell() {
           }
         }
         if (currentWorkspace.state === "valid") {
-          const recent = await desktopIpc.listRecentJobs();
-          if (active) setJobs(Array.isArray(recent?.jobs) ? recent.jobs : []);
+          await refreshJobs();
         }
-        if (active) void refreshRecentWorkspaces();
         if (active && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
           void desktopIpc.liveIpcStatus()
             .then((info) => {
@@ -637,7 +623,7 @@ function AppShell() {
     return () => {
       cancelled = true;
     };
-  }, [paletteOpen, workspace.state, backend.state, t]);
+  }, [paletteOpen, workspace.state, workspace.workspaceId, backend.state, t]);
 
   useEffect(() => {
     setOpenTabs((prev) => (prev.includes(active) ? prev : [...prev, active]));
@@ -839,10 +825,9 @@ function AppShell() {
     } else if (event.method === "live.workspace.open" && event.phase === "completed") {
       void refreshWorkspace()
         .then((ws) => {
-          if (ws.state === "valid") setOnboardingStep(null);
+          if (ws?.state === "valid") setOnboardingStep(null);
         })
         .catch(() => undefined);
-      void refreshRecentWorkspaces();
       void refreshJobs().catch(() => undefined);
     }
 
@@ -881,7 +866,7 @@ function AppShell() {
       }
       notifyAgentPageSubscribers(event);
     }
-  }, [refreshJobs, refreshRecentWorkspaces, refreshWorkspace]);
+  }, [refreshJobs, refreshWorkspace]);
 
   useEffect(() => {
     return subscribeAgentCommands(handleAgentSyncEvent);
@@ -920,13 +905,17 @@ function AppShell() {
             appendOutput({ level: "warn", source: "drop", message: msg });
             return;
           }
+          const generation = workspaceGeneration.current;
           try {
             if (payload.kind === "source") {
               const selected = await desktopIpc.acceptDroppedSource();
-              if (!selected) return;
+              if (!selected || generation !== workspaceGeneration.current) return;
               setSelectedFile(selected);
+              selectedFileRef.current = selected;
+              localIngestion.current = null;
               setSourceResult(null);
               const prof = await desktopIpc.listProfiles();
+              if (generation !== workspaceGeneration.current) return;
               setProfiles(prof.profiles);
               setSelectedProfile(prof.profiles.find((item) => item.available)?.id ?? "");
               navigateTo("sources");
@@ -935,7 +924,7 @@ function AppShell() {
               appendOutput({ level: "success", source: "drop", message: msg });
             } else if (payload.kind === "pairs") {
               const imported = await desktopIpc.importDroppedPairs();
-              if (!imported) return;
+              if (!imported || generation !== workspaceGeneration.current) return;
               setSftImportResult(imported);
               setSftImportNonce((n) => n + 1);
               if (activeRouteRef.current !== "studio") {
@@ -949,7 +938,7 @@ function AppShell() {
               appendOutput({ level: "success", source: "drop", message: msg });
             } else if (payload.kind === "weights") {
               const weights = await desktopIpc.acceptDroppedWeights();
-              if (!weights) return;
+              if (!weights || generation !== workspaceGeneration.current) return;
               setDroppedWeights(weights);
               navigateTo("eval");
               const msg = t("drop.weightsReady", { name: weights.displayName });
@@ -957,6 +946,7 @@ function AppShell() {
               appendOutput({ level: "success", source: "drop", message: msg });
             }
           } catch (error) {
+            if (generation !== workspaceGeneration.current) return;
             const detail = error instanceof DesktopIpcError ? error.diagnostic.code : undefined;
             pushToast({ kind: "error", title: t("common.error.action"), detail });
             appendOutput({ level: "error", source: "drop", message: detail ?? t("common.error.action") });
@@ -1035,13 +1025,15 @@ function AppShell() {
     setLanguage(language === "en" ? "vi" : "en");
   }
 
-  async function runAction(action: () => Promise<void>) {
+  async function runAction(action: (isCurrent: () => boolean) => Promise<void>, changesWorkspace = false) {
     if (busy) return;
+    const generation = workspaceGeneration.current;
     setBusy(true);
     setActionError(null);
     try {
-      await action();
+      await action(() => generation === workspaceGeneration.current);
     } catch (error) {
+      if (!changesWorkspace && generation !== workspaceGeneration.current) return;
       setActionError(error instanceof DesktopIpcError
         ? `${t("common.error.action")} (${error.diagnostic.code})`
         : t("common.error.action"));
@@ -1053,101 +1045,100 @@ function AppShell() {
   function resetWorkspaceSessionState() {
     setJobs([]);
     setSelectedFile(null);
+    selectedFileRef.current = null;
+    localIngestion.current = null;
     setProfiles([]);
     setSourceResult(null);
     setSftImportResult(null);
     setUrlInspection(null);
     setUrlProfiles([]);
     setSelectedUrlProfile("");
-    clearStudioDrafts();
+    setUrlDraft("");
+    setSelectedProfile("");
+    setDroppedWeights(null);
+    setPendingGpuAction(null);
+    setPaletteEntities([]);
   }
 
   async function chooseWorkspace(intent?: "open" | "create") {
     setRecentMenuOpen(false);
     setWorkspaceIntent(intent ?? null);
     await runAction(async () => {
-      const result = await desktopIpc.selectWorkspace();
-      setWorkspace(result);
-      resetWorkspaceSessionState();
+      const result = await loadWorkspace(desktopIpc.selectWorkspace, true);
+      if (!result) return;
       if (result.state === "valid") {
         if (onboardingStep) setOnboardingStep("readiness");
-        const recent = await desktopIpc.listRecentJobs();
-        setJobs(Array.isArray(recent?.jobs) ? recent.jobs : []);
+        await refreshJobs();
         const wsName = result.displayName ?? t("status.workspaceReady");
         pushToast({ kind: "success", title: t("toast.workspaceSwitched", { name: wsName }) });
         appendOutput({ level: "success", source: "workspace", message: t("toast.workspaceSwitched", { name: wsName }) });
       } else if (onboardingStep) {
         setOnboardingStep("workspace");
       }
-      await refreshRecentWorkspaces();
-    });
+    }, true);
   }
 
   async function switchRecentWorkspace(id: string) {
     setRecentMenuOpen(false);
     await runAction(async () => {
-      const result = await desktopIpc.workspaceSelectRecent(id);
-      setWorkspace(result);
-      resetWorkspaceSessionState();
+      const result = await loadWorkspace(() => desktopIpc.workspaceSelectRecent(id), true, id);
+      if (!result) return;
       if (result.state === "valid") {
         setOnboardingStep(null);
-        const recent = await desktopIpc.listRecentJobs();
-        setJobs(Array.isArray(recent?.jobs) ? recent.jobs : []);
+        await refreshJobs();
         const wsName = result.displayName ?? t("status.workspaceReady");
         pushToast({ kind: "success", title: t("toast.workspaceSwitched", { name: wsName }) });
         appendOutput({ level: "success", source: "workspace", message: t("toast.workspaceSwitched", { name: wsName }) });
       }
-      await refreshRecentWorkspaces();
-    });
+    }, true);
   }
 
   async function initializeWorkspace() {
     await runAction(async () => {
-      const result = await desktopIpc.initializeWorkspace();
-      setWorkspace(result);
+      const result = await loadWorkspace(desktopIpc.initializeWorkspace, true);
+      if (!result) return;
       if (result.state === "valid") {
         if (onboardingStep) setOnboardingStep("readiness");
-        const recent = await desktopIpc.listRecentJobs();
-        setJobs(Array.isArray(recent?.jobs) ? recent.jobs : []);
+        await refreshJobs();
         const wsName = result.displayName ?? t("status.workspaceReady");
         pushToast({ kind: "success", title: t("toast.workspaceSwitched", { name: wsName }) });
         appendOutput({ level: "success", source: "workspace", message: t("toast.workspaceSwitched", { name: wsName }) });
       }
-      await refreshRecentWorkspaces();
-    });
+    }, true);
   }
 
   async function clearRememberedWorkspace() {
     setRecentMenuOpen(false);
     await runAction(async () => {
-      const result = await desktopIpc.clearWorkspace();
-      setWorkspace(result);
-      resetWorkspaceSessionState();
+      await loadWorkspace(desktopIpc.clearWorkspace, true);
       if (activeRouteRef.current === "home") {
         setOnboardingStep("workspace");
       }
-      await refreshRecentWorkspaces();
       const msg = t("workspace.recoveryCleared");
       pushToast({ kind: "info", title: msg });
       appendOutput({ level: "info", source: "workspace", message: msg });
-    });
+    }, true);
   }
 
   async function chooseSource() {
-    await runAction(async () => {
+    await runAction(async (isCurrent) => {
       const selected = await desktopIpc.selectSourceFile();
-      if (!selected) return;
+      if (!selected || !isCurrent()) return;
       setSelectedFile(selected);
+      selectedFileRef.current = selected;
+      localIngestion.current = null;
       setSourceResult(null);
       const result = await desktopIpc.listProfiles();
+      if (!isCurrent()) return;
       setProfiles(result.profiles);
       setSelectedProfile(result.profiles.find((item) => item.available)?.id ?? "");
     });
   }
 
   async function importSftPairs() {
-    await runAction(async () => {
+    await runAction(async (isCurrent) => {
       const imported = await desktopIpc.studioImportPairsFile();
+      if (!isCurrent()) return;
       if (imported) {
         setSftImportResult(imported);
         setSftImportNonce((n) => n + 1);
@@ -1164,12 +1155,14 @@ function AppShell() {
   async function inspectUrl() {
     const requestedUrl = urlDraft.trim();
     if (!requestedUrl || workspace.state !== "valid") return;
-    await runAction(async () => {
+    await runAction(async (isCurrent) => {
       setUrlInspection(null);
       setUrlProfiles([]);
       setSelectedUrlProfile("");
       const inspected = await desktopIpc.inspectUrl(requestedUrl);
+      if (!isCurrent()) return;
       const availableProfiles = await desktopIpc.listProfilesForSuffix(inspected.logicalSuffix);
+      if (!isCurrent()) return;
       setUrlInspection(inspected);
       setUrlProfiles(availableProfiles.profiles);
       setSelectedUrlProfile(availableProfiles.profiles.find((item) => item.available)?.id ?? "");
@@ -1185,11 +1178,14 @@ function AppShell() {
 
   async function importUrlAndStart() {
     if (!urlInspection || !selectedUrlProfile) return;
-    await runAction(async () => {
+    await runAction(async (isCurrent) => {
       const imported = await desktopIpc.ingestUrl(urlInspection.canonicalUrl);
+      if (!isCurrent()) return;
       setSourceResult(imported);
       await desktopIpc.submitJob(imported.materializationId, selectedUrlProfile);
+      if (!isCurrent()) return;
       await refreshJobs();
+      if (!isCurrent()) return;
       pushToast({ kind: "success", title: t("toast.jobSubmitted") });
       appendOutput({ level: "success", source: "jobs", message: `${t("toast.jobSubmitted")} (${selectedUrlProfile})` });
       window.location.hash = "#/jobs";
@@ -1198,11 +1194,18 @@ function AppShell() {
 
   async function importAndStart() {
     if (!selectedFile || !selectedProfile) return;
-    await runAction(async () => {
-      const imported = sourceResult ?? await desktopIpc.ingestSelectedFile();
+    await runAction(async (isCurrent) => {
+      const file = selectedFile;
+      const imported = localIngestion.current?.file === file
+        ? localIngestion.current.result
+        : await desktopIpc.ingestSelectedFile();
+      if (!isCurrent() || selectedFileRef.current !== file) return;
+      localIngestion.current = { file, result: imported };
       setSourceResult(imported);
       await desktopIpc.submitJob(imported.materializationId, selectedProfile);
+      if (!isCurrent()) return;
       await refreshJobs();
+      if (!isCurrent()) return;
       pushToast({ kind: "success", title: t("toast.jobSubmitted") });
       appendOutput({ level: "success", source: "jobs", message: `${t("toast.jobSubmitted")} (${selectedProfile})` });
       window.location.hash = "#/jobs";
@@ -1210,11 +1213,13 @@ function AppShell() {
   }
 
   async function changeJob(jobId: string, operation: "cancel" | "resume" | "retry") {
-    await runAction(async () => {
+    await runAction(async (isCurrent) => {
       if (operation === "cancel") await desktopIpc.cancelJob(jobId);
       else if (operation === "resume") await desktopIpc.resumeJob(jobId);
       else await desktopIpc.retryJob(jobId);
+      if (!isCurrent()) return;
       await refreshJobs();
+      if (!isCurrent()) return;
       const msg = t("toast.jobUpdated", { state: operation });
       pushToast({ kind: "info", title: msg });
       appendOutput({ level: "info", source: "jobs", message: `${msg} · ${jobId}` });
@@ -1253,7 +1258,7 @@ function AppShell() {
     window.addEventListener("mouseup", onUp);
   }
 
-  const runningJobCount = jobs.filter((job) => job.state === "running" || job.state === "queued").length;
+  const runningJobCount = jobs.filter((job) => job.state === "RUNNING" || job.state === "QUEUED").length;
 
   const paletteCommands = useMemo<CommandPaletteItem[]>(() => {
     const navGroup = t("palette.groupNavigation");
@@ -1444,10 +1449,10 @@ function AppShell() {
       return <HomePage go={link} backend={backend} workspace={workspace} jobs={jobs} onChooseWorkspace={chooseWorkspace} onInitializeWorkspace={initializeWorkspace} />;
     }
     if (targetRouteId === "sources") {
-      return <SourcesPage workspace={workspace} selectedFile={selectedFile} profiles={profiles} selectedProfile={selectedProfile} sourceResult={sourceResult} sftImportResult={sftImportResult} urlDraft={urlDraft} urlInspection={urlInspection} urlProfiles={urlProfiles} selectedUrlProfile={selectedUrlProfile} busy={busy} onUrlChange={changeUrl} onInspectUrl={inspectUrl} onSelectUrlProfile={setSelectedUrlProfile} onImportUrlAndStart={importUrlAndStart} onChooseWorkspace={chooseWorkspace} onInitializeWorkspace={initializeWorkspace} onChooseSource={chooseSource} onImportSftPairs={importSftPairs} onSelectProfile={setSelectedProfile} onImportAndStart={importAndStart} />;
+      return <SourcesPage workspace={workspace} selectedFile={selectedFile} profiles={profiles} selectedProfile={selectedProfile} sourceResult={localIngestion.current?.file === selectedFile ? localIngestion.current.result : null} sftImportResult={sftImportResult} urlDraft={urlDraft} urlInspection={urlInspection} urlProfiles={urlProfiles} selectedUrlProfile={selectedUrlProfile} busy={busy} onUrlChange={changeUrl} onInspectUrl={inspectUrl} onSelectUrlProfile={setSelectedUrlProfile} onImportUrlAndStart={importUrlAndStart} onChooseWorkspace={chooseWorkspace} onInitializeWorkspace={initializeWorkspace} onChooseSource={chooseSource} onImportSftPairs={importSftPairs} onSelectProfile={setSelectedProfile} onImportAndStart={importAndStart} />;
     }
     if (targetRouteId === "jobs") {
-      return <JobsPage jobs={jobs} workspace={workspace} sourceResult={sourceResult} busy={busy} onRefresh={() => runAction(async () => { await refreshWorkspace(); await refreshJobs(); })} onChange={changeJob} />;
+      return <JobsPage jobs={jobs} workspace={workspace} sourceResult={sourceResult} busy={busy} onRefresh={() => runAction(async () => { await refreshWorkspace(); })} onChange={changeJob} />;
     }
     if (targetRouteId === "datasets") {
       return <DatasetsPage ready={workspace.state === "valid" && backend.state === "connected"} />;
@@ -1820,8 +1825,9 @@ function AppShell() {
             )}
 
             <PaneErrorBoundary
+              key={`${workspace.workspaceId}:${workspace.state}`}
               scope="pane"
-              resetKey={`${route.id}:${workspace.state}:${workspace.displayName ?? ""}`}
+              resetKey={`${route.id}:${workspace.state}:${workspace.workspaceId ?? ""}`}
               onReturnHome={() => navigateTo("home")}
             >
               <Suspense fallback={<div className="pane-loading" role="status" aria-live="polite">{t("resilience.loadingView")}</div>}>
@@ -1897,8 +1903,9 @@ function AppShell() {
                   </div>
                 </div>
                 <PaneErrorBoundary
+                  key={`${workspace.workspaceId}:${workspace.state}`}
                   scope="split"
-                  resetKey={`${splitRoute}:${workspace.state}:${workspace.displayName ?? ""}`}
+                  resetKey={`${splitRoute}:${workspace.state}:${workspace.workspaceId ?? ""}`}
                   onReturnHome={() => setSplitRoute(null)}
                 >
                   <Suspense fallback={<div className="pane-loading" role="status" aria-live="polite">{t("resilience.loadingView")}</div>}>
@@ -1911,6 +1918,7 @@ function AppShell() {
         </div>
 
         <BottomPanel
+          key={`${workspace.workspaceId}:${workspace.state}`}
           open={panelOpen}
           activeTab={panelTab}
           onSelectTab={setPanelTab}

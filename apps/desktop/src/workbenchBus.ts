@@ -1,3 +1,5 @@
+import { CLI_REDACTED, hasSensitiveCliText } from "./cliRedaction";
+
 export type ToastKind = "info" | "success" | "warning" | "error";
 
 export type ToastItem = {
@@ -264,18 +266,22 @@ export function appendCliFeed(input: {
   durationMs?: number;
   output: string;
 }): void {
+  // A result/error may echo a secret without its field name; withhold the whole entry.
+  const sensitive = hasSensitiveCliText(input.command)
+    || hasSensitiveCliText(input.method ?? "")
+    || hasSensitiveCliText(input.output);
   const entry: CliTerminalEntry = {
     id: `cli-${nextId++}`,
     timestamp: formatTimestamp(new Date()),
     source: input.source,
     actor: input.actor,
-    command: input.command,
+    command: sensitive ? CLI_REDACTED : input.command,
     method: input.method,
     mode: input.mode,
     ok: input.ok,
     phase: input.phase,
     durationMs: input.durationMs,
-    output: input.output,
+    output: sensitive ? CLI_REDACTED : input.output,
   };
   const combined = [...cliFeedEntries, entry];
   cliFeedEntries =

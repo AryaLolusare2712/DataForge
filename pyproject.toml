@@ -54,3 +54,9 @@ docling = ["docling"]
 unstructured = ["unstructured[docx]"]
 asr = ["faster-whisper==1.2.1", "ctranslate2==4.8.2", "av==18.1.0"]
 nllb = ["torch", "transformers", "sentencepiece", "safetensors"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+markers = [
+  "integration: tests that exercise external or live integrations",
+]

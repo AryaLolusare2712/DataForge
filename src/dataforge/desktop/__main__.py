@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import atexit
 import json
 import multiprocessing
 import sys
@@ -71,7 +70,13 @@ def serve(input_stream: BinaryIO, output_stream: BinaryIO) -> int:
         return 2
 
     adapter = DesktopAdapter()
-    atexit.register(adapter.close)
+    try:
+        return _serve_requests(adapter, input_stream, output_stream)
+    finally:
+        adapter.close()
+
+
+def _serve_requests(adapter: DesktopAdapter, input_stream: BinaryIO, output_stream: BinaryIO) -> int:
     while True:
         request_id: str | None = None
         try:

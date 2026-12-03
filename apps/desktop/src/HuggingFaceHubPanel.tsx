@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DesktopIpcError,
   desktopIpc,
@@ -36,6 +36,11 @@ type SearchPullProps = {
 
 export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: SearchPullProps) {
   const { t } = useI18n();
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [status, setStatus] = useState<StudioHfStatus | null>(null);
   const [tokenInput, setTokenInput] = useState("");
   const [query, setQuery] = useState("");
@@ -51,6 +56,7 @@ export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: Sear
   const refreshStatus = useCallback(async (verify = false) => {
     try {
       const next = await desktopIpc.studioHfStatus(verify);
+      if (!mounted.current) return;
       if (next && typeof next === "object") {
         setStatus(next);
       }
@@ -71,6 +77,7 @@ export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: Sear
     setErrorMsg(null);
     try {
       const next = await desktopIpc.studioHfAuth("set", cleaned);
+      if (!mounted.current) return;
       setTokenInput("");
       setStatus(next);
       pushToast({ kind: "success", title: t("studio.hf.tokenSaved") });
@@ -86,6 +93,7 @@ export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: Sear
     setErrorMsg(null);
     try {
       const next = await desktopIpc.studioHfAuth("verify");
+      if (!mounted.current) return;
       setStatus(next);
       pushToast({
         kind: "success",
@@ -103,6 +111,7 @@ export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: Sear
     setErrorMsg(null);
     try {
       const next = await desktopIpc.studioHfAuth("clear");
+      if (!mounted.current) return;
       setTokenInput("");
       setStatus(next);
       pushToast({ kind: "info", title: t("studio.hf.tokenCleared") });
@@ -125,6 +134,7 @@ export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: Sear
         limit: 10,
         safetensorsOnly: kind === "model" ? safetensorsOnly : false,
       });
+      if (!mounted.current) return;
       setResults(Array.isArray(res?.results) ? res.results : []);
     } catch (err) {
       setErrorMsg(formatError(err, t("common.error.action")));
@@ -148,8 +158,10 @@ export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: Sear
         revision: cleanRev,
         kind: pullKind,
       });
+      if (!mounted.current) return;
       setLastPull(res);
       await refreshStatus(false);
+      if (!mounted.current) return;
       pushToast({ kind: "success", title: t("studio.hf.pullSuccess", { repo: cleanRepo }) });
     } catch (err) {
       setErrorMsg(formatError(err, t("common.error.action")));
@@ -429,26 +441,29 @@ export function HuggingFaceHubPushPanel({ ready, runs, vectors }: PushProps) {
   }, [artifactKind, runs]);
 
   useEffect(() => {
-    if (artifactKind === "steering_vector") {
-      if (!vectorId && vectors[0]?.vector_id) {
-        setVectorId(vectors[0].vector_id);
-      }
-    } else if (!runId && matchingRuns[0]?.run_id) {
-      setRunId(matchingRuns[0].run_id);
+    if (!vectors.some((vector) => vector.vector_id === vectorId)) {
+      setVectorId(vectors[0]?.vector_id ?? "");
     }
-  }, [artifactKind, matchingRuns, runId, vectorId, vectors]);
+    if (!matchingRuns.some((run) => run.run_id === runId)) {
+      setRunId(matchingRuns[0]?.run_id ?? "");
+    }
+  }, [matchingRuns, runId, vectorId, vectors]);
+
+  const hasSource = Boolean(sourcePath.trim()) || (artifactKind === "steering_vector"
+    ? vectors.some((vector) => vector.vector_id === vectorId)
+    : matchingRuns.some((run) => run.run_id === runId));
 
   async function handlePush() {
     const cleanRepo = repoId.trim();
-    if (!cleanRepo || !confirmed) return;
+    if (!ready || busy || !cleanRepo || !confirmed || !hasSource) return;
     setBusy(true);
     setErrorMsg(null);
     try {
       const res = await desktopIpc.studioHfPush({
         repoId: cleanRepo,
         artifactKind,
-        runId: artifactKind === "steering_vector" ? "" : runId,
-        vectorId: artifactKind === "steering_vector" ? vectorId : "",
+        runId: artifactKind !== "steering_vector" && matchingRuns.some((run) => run.run_id === runId) ? runId : "",
+        vectorId: artifactKind === "steering_vector" && vectors.some((vector) => vector.vector_id === vectorId) ? vectorId : "",
         sourcePath: sourcePath.trim(),
         private: isPrivate,
         license: licenseId,
@@ -596,7 +611,7 @@ export function HuggingFaceHubPushPanel({ ready, runs, vectors }: PushProps) {
         <button
           type="button"
           className="d5-btn-primary"
-          disabled={!ready || busy || !repoId.trim() || !confirmed}
+          disabled={!ready || busy || !repoId.trim() || !confirmed || !hasSource}
           onClick={() => void handlePush()}
         >
           {t("studio.hf.pushAction")}

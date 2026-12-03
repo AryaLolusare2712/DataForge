@@ -6,8 +6,10 @@ import base64
 import json
 import re
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -46,6 +48,34 @@ _CURSOR_RE = re.compile(r"^(?:0|[1-9][0-9]{0,8})$")
 _SECRET_QUERY_RE = re.compile(r"(?:token|secret|signature|sig|auth|credential|password|api[_-]?key)\s*=", re.IGNORECASE)
 _TITLE_KEYS = ("source_title", "title", "display_name", "source_name")
 _FILENAME_KEYS = ("original_filename", "filename", "file_name")
+
+
+# Cache only successful verification; every dependency's file identity is checked on reuse.
+_VERIFIED_DATASETS: OrderedDict[tuple, tuple] = OrderedDict()
+_VERIFICATION_LOCK = Lock()
+_MAX_VERIFIED_DATASETS = 128
+
+
+def _dataset_fingerprint(store: LocalArtifactStore, manifest_ref: ArtifactRef, manifest: dict[str, Any]) -> tuple:
+    refs = {manifest_ref.artifact_id: manifest_ref.content_hash}
+
+    def collect(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("artifact_id"), str) and isinstance(value.get("content_hash"), str):
+                refs[value["artifact_id"]] = value["content_hash"]
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    collect(manifest)
+    result = []
+    for artifact_id, content_hash in sorted(refs.items()):
+        stat = store._path_for_id(artifact_id).stat()
+        result.append((artifact_id, content_hash, stat.st_dev, stat.st_ino,
+                       stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(result)
 
 
 class DesktopDataError(RuntimeError):
@@ -279,6 +309,16 @@ class DatasetReviewService:
             if artifact.schema_id == "dataforge.dataset-manifest.json"
             else verify_m11_dataset_manifest
         )
+        cache_key = (str(store.objects_dir.resolve()), ref.artifact_id, ref.content_hash)
+        try:
+            fingerprint = _dataset_fingerprint(store, ref, value)
+        except OSError:
+            fingerprint = None
+        with _VERIFICATION_LOCK:
+            if fingerprint is not None and _VERIFIED_DATASETS.get(cache_key) == fingerprint:
+                _VERIFIED_DATASETS.move_to_end(cache_key)
+                return artifact, ref, value
+            _VERIFIED_DATASETS.pop(cache_key, None)
         try:
             result = verifier(store, value)
         except Exception:  # noqa: BLE001 - malformed artifacts must fail closed.
@@ -286,6 +326,16 @@ class DatasetReviewService:
         if not result.ok:
             code = next((item for item in result.findings if item in {"DF475", "DF476", "DF477", "DF478", "DF479", "DF480", "DF481", "DF809", "DF810", "DF812"}), "DF475")
             raise DesktopDataError(code)
+        try:
+            unchanged = fingerprint is not None and _dataset_fingerprint(store, ref, value) == fingerprint
+        except OSError:
+            unchanged = False
+        if unchanged:
+            with _VERIFICATION_LOCK:
+                _VERIFIED_DATASETS[cache_key] = fingerprint
+                _VERIFIED_DATASETS.move_to_end(cache_key)
+                while len(_VERIFIED_DATASETS) > _MAX_VERIFIED_DATASETS:
+                    _VERIFIED_DATASETS.popitem(last=False)
         return artifact, ref, value
 
     @staticmethod

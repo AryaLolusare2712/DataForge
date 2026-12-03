@@ -157,12 +157,26 @@ class LiveClient:
         }
         line = json.dumps(req, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
         eff_timeout = self.default_timeout if timeout is None else timeout
+        deadline = time.monotonic() + eff_timeout
+
+        def remaining() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Live IPC request deadline expired")
+            return left
+
         try:
-            with socket.create_connection((self.host, self.port), timeout=eff_timeout) as sock:
-                sock.settimeout(eff_timeout)
+            with socket.create_connection((self.host, self.port), timeout=remaining()) as sock:
+                sock.settimeout(remaining())
                 sock.sendall(line)
-                with sock.makefile("r", encoding="utf-8") as reader:
-                    reply_raw = reader.readline()
+                chunks = bytearray()
+                while b"\n" not in chunks:
+                    sock.settimeout(remaining())
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+                reply_raw = bytes(chunks).split(b"\n", 1)[0].decode("utf-8")
         except OSError as exc:
             raise LiveSyncError(
                 f"failed communicating with DataForge Live IPC: {exc}",
@@ -298,7 +312,7 @@ class LiveClient:
         self,
         kind: str,
         target_id: str,
-        fetch_item: Callable[[], dict[str, Any]],
+        fetch_item: Callable[[float], dict[str, Any]],
         classify_status: Callable[[dict[str, Any]], tuple[str, int | None]],
         *,
         interval_s: float = 1.0,
@@ -307,10 +321,30 @@ class LiveClient:
         raise_on_failure: bool = False,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + max(0.0, timeout_s)
-        poll = 0
+        status = "UNKNOWN"
+
+        def wait_timeout() -> LiveSyncError:
+            return LiveSyncError(
+                f"DF_WAIT_TIMEOUT: timed out after {timeout_s:g}s waiting for {kind} '{target_id}' (last status: {status})",
+                code="DF_WAIT_TIMEOUT",
+                category="timeout",
+                hint="Increase timeout_s or inspect status before retrying.",
+                retryable=True,
+                exit_code=5,
+            )
+
         while True:
-            poll += 1
-            item = fetch_item()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise wait_timeout()
+            try:
+                item = fetch_item(remaining)
+            except (LiveSyncError, TimeoutError):
+                if time.monotonic() >= deadline:
+                    raise wait_timeout() from None
+                raise
+            if time.monotonic() >= deadline:
+                raise wait_timeout()
             status, exit_code = classify_status(item)
             if exit_code is not None:
                 if exit_code != 0 and raise_on_failure:
@@ -326,14 +360,7 @@ class LiveClient:
                 on_tick(item)
             now = time.monotonic()
             if now >= deadline:
-                raise LiveSyncError(
-                    f"DF_WAIT_TIMEOUT: timed out after {timeout_s:g}s waiting for {kind} '{target_id}' (last status: {status})",
-                    code="DF_WAIT_TIMEOUT",
-                    category="timeout",
-                    hint="Increase timeout_s or inspect status before retrying.",
-                    retryable=True,
-                    exit_code=5,
-                )
+                raise wait_timeout()
             time.sleep(min(max(0.01, interval_s), deadline - now))
 
     def wait_job(
@@ -363,7 +390,7 @@ class LiveClient:
         return self._poll_until(
             "job",
             job_id,
-            lambda: self.rpc("job.status", payload, follow=False),
+            lambda remaining: self.rpc("job.status", payload, follow=False, timeout=remaining),
             _classify,
             interval_s=interval_s,
             timeout_s=timeout_s,
@@ -385,8 +412,8 @@ class LiveClient:
         if workspace:
             payload["workspace"] = workspace
 
-        def _fetch() -> dict[str, Any]:
-            res = self.rpc("studio.runs.list", payload, follow=False)
+        def _fetch(remaining: float) -> dict[str, Any]:
+            res = self.rpc("studio.runs.list", payload, follow=False, timeout=remaining)
             runs = res.get("runs")
             if isinstance(runs, list):
                 for item in runs:
@@ -444,7 +471,7 @@ class LiveClient:
         return self._poll_until(
             "plugin_install",
             install_id,
-            lambda: self.rpc("plugin.install.status", {"install_id": install_id}, follow=False),
+            lambda remaining: self.rpc("plugin.install.status", {"install_id": install_id}, follow=False, timeout=remaining),
             _classify,
             interval_s=interval_s,
             timeout_s=timeout_s,
@@ -532,5 +559,5 @@ def notify_live_best_effort(
             actor=actor,
         )
         return True
-    except LiveSyncError:
+    except (LiveSyncError, OSError):
         return False

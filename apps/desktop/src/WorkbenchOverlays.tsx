@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { desktopIpc, type CliCommandRunResult, type JobDetail, type ReviewSummary, type StudioRun } from "./desktopIpc";
+import { isActiveStudioStatus } from "./runStatus";
 import { useI18n } from "./i18n";
+import { hasSensitiveCliText } from "./cliRedaction";
 import {
   appendCliFeed,
   clearCliFeed,
@@ -274,9 +276,12 @@ export function BottomPanel({
       if (feedEl) {
         feedEl.scrollTop = feedEl.scrollHeight;
       }
-      cliInputRef.current?.focus();
     }
   }, [open, activeTab, cliEntries.length]);
+
+  useEffect(() => {
+    if (open && activeTab === "terminal") cliInputRef.current?.focus();
+  }, [open, activeTab]);
 
   const executeCliCommand = useCallback(
     async (overrideCommand?: string, overrideMode?: "single" | "batch") => {
@@ -285,10 +290,13 @@ export function BottomPanel({
       if (!commandText || cliRunning) return;
       setCliRunning(true);
       setHistoryCursor(-1);
-      setCliHistory((prev) =>
-        prev[0] === commandText ? prev : [commandText, ...prev].slice(0, 50),
-      );
-      if (!overrideCommand && modeToRun === "single") {
+      const sensitive = hasSensitiveCliText(commandText);
+      if (!sensitive) {
+        setCliHistory((prev) =>
+          prev[0] === commandText ? prev : [commandText, ...prev].slice(0, 50),
+        );
+      }
+      if (!overrideCommand && (modeToRun === "single" || sensitive)) {
         setCliInput("");
       }
       try {
@@ -355,7 +363,7 @@ export function BottomPanel({
 
   if (!open) return null;
 
-  const activeJobCount = jobs.filter((job) => job.state === "running" || job.state === "queued").length;
+  const activeJobCount = jobs.filter((job) => job.state === "RUNNING" || job.state === "QUEUED").length;
 
   return (
     <section className="bottom-panel" aria-label={t("panel.toggle")}>
@@ -531,12 +539,12 @@ export function BottomPanel({
                         <span>{job.state} · {job.counts.SUCCEEDED ?? 0}/{job.expectedTaskCount}</span>
                       </span>
                       <span className="bottom-panel-row-actions">
-                        {(job.state === "running" || job.state === "queued") && (
+                        {job.canCancel && (
                           <button type="button" className="bottom-panel-btn" onClick={() => onChangeJob(job.jobId, "cancel")}>
                             Cancel
                           </button>
                         )}
-                        {job.state === "failed" && (
+                        {job.canRetry && (
                           <button type="button" className="bottom-panel-btn" onClick={() => onChangeJob(job.jobId, "retry")}>
                             Retry
                           </button>
@@ -548,7 +556,7 @@ export function BottomPanel({
                     <>
                       <div className="bottom-panel-subheading">{t("panel.studioRuns")}</div>
                       {studioRuns.slice(0, 4).map((run) => {
-                        const isActive = run.status === "running" || run.status === "queued" || run.status === "launched";
+                        const isActive = isActiveStudioStatus(run.status);
                         return (
                           <div key={run.run_id} className="bottom-panel-row">
                             <span className="bottom-panel-row-main">

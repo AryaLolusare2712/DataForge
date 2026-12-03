@@ -51,6 +51,7 @@ const EVAL_PREFIX = "dataforge.desktop.evalDraft.v1:";
 const memoryFallback = new Map<string, string>();
 
 function readRaw(key: string): string | null {
+  if (memoryFallback.has(key)) return memoryFallback.get(key)!;
   try {
     return window.sessionStorage.getItem(key);
   } catch {

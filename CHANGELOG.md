@@ -19,6 +19,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Hugging Face Hub Integration (`huggingface.py`, `HuggingFaceHubPanel.tsx`):** Search Hub models, manage tokens securely via OS Keychain (`studio.hf.{status,auth}`), pin exact 40-character commit SHAs, scan artifacts before download (`studio.hf.pull`), and upload adapters/models (`studio.hf.push`).
 - **Complete 77-RPC Live IPC & Pure-CLI v2 Parity:** Updated `dforge` CLI (`cli_fast.rs`), Rust `live_ipc.rs`, Python `protocol.py`, and Tauri Desktop UI with strict fail-closed `--yes` / secret redaction guardrails (`--value` argv blocking).
 
+### Fixed
+- **Cross-Language Keyring & Secret Vault Hardening:** Aligned Rust (`secrets.rs`) and Python (`security/secrets.py`) OS keyring slot/service naming across macOS/Windows/Linux, eliminated symlink traversal across all secret/workspace paths, prevented `--dry-run` workspace shortcut mutations, and redacted CLI argv/log previews.
+- **Release & Updater Integrity Enforcement:** Enforced embedded Minisign public key verification at build and runtime (`build.rs`, `lib.rs`), strict release SHA verification in `.github/workflows/desktop-release.yml`, and updated sidecar build requirements (`pip 26.3`, `setuptools 84.2.1`) to clear CVE audits.
+- **Training Split, M7/M11 Verification & Studio Stability:** Fixed LoRA fine-tuning data export to stream complete train/val splits without truncation or held-out leakage, fixed SSH hardware probing syntax, tightened M7/M11 verification & atomic artifact writes, and fixed transactional M8 SQLite migration `0007_m8_task_counts`.
+- **Desktop UI & Sidecar Lifecycle:** Eliminated stale React/IPC race conditions across Dataset Review, Hub uploads, Eval hooks, GPU shutdown error reporting, headless job ownership, and bounded bridge shutdown.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

@@ -57,7 +57,7 @@ class _ReadableHtml(html.parser.HTMLParser):
             self._flush()
 
     def handle_data(self, data: str) -> None:
-        if self._drop_depth or not data.strip():
+        if self._drop_depth:
             return
         if self._active is None:
             self._active = "p"
@@ -68,7 +68,7 @@ class _ReadableHtml(html.parser.HTMLParser):
         self._flush()
 
     def _flush(self) -> None:
-        text = " ".join(" ".join(self._pieces).split())
+        text = " ".join("".join(self._pieces).split())
         tag = self._active
         self._pieces.clear()
         self._active = None

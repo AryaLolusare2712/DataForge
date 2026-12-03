@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -23,7 +24,7 @@ from dataforge.security.sandbox import (
 )
 
 from .models import StudioError, require_text
-from .telemetry import consume_dataforge_event_lines, extract_emitted_artifact_targets
+from .telemetry import append_telemetry_event, consume_dataforge_event_lines, extract_emitted_artifact_targets
 
 _LOCAL_PACKAGES = (
     "torch",
@@ -65,7 +66,7 @@ for name in ("torch", "transformers", "peft", "trl", "datasets", "accelerate", "
             continue
     if ver is None:
         if name == "mlx":
-            ver = name if (importlib.util.find_spec("mlx.core") is not None or importlib.util.find_spec("mlx") is not None) else None
+            ver = name if (importlib.util.find_spec("mlx") is not None and importlib.util.find_spec("mlx.core") is not None) else None
         else:
             ver = name if importlib.util.find_spec(name) is not None else None
     pkgs[name] = ver
@@ -520,26 +521,31 @@ def _copy_file_atomic(src: Path, dst: Path) -> None:
 
 def _move_or_copy_dir_atomic(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.is_symlink() or dst.is_file():
-        dst.unlink()
-    elif dst.is_dir():
-        shutil.rmtree(dst)
+    if not dst.exists() and not dst.is_symlink():
+        try:
+            src.rename(dst)
+            return
+        except OSError:
+            pass
+    staging = Path(tempfile.mkdtemp(prefix=f".{dst.name}.", dir=dst.parent))
+    copied = staging / "new"
+    previous = staging / "previous"
+    installed = False
     try:
-        src.rename(dst)
-        return
-    except OSError:
-        pass
-    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    if tmp.exists():
-        shutil.rmtree(tmp)
-    try:
-        shutil.copytree(src, tmp, symlinks=False)
-        tmp.rename(dst)
-    except Exception:
-        with contextlib.suppress(OSError):
-            if tmp.exists():
-                shutil.rmtree(tmp)
-        raise
+        shutil.copytree(src, copied, symlinks=False)
+        if dst.exists() or dst.is_symlink():
+            dst.rename(previous)
+        try:
+            copied.rename(dst)
+        except BaseException:
+            if previous.exists() or previous.is_symlink():
+                previous.rename(dst)
+            raise
+        installed = True
+    finally:
+        # Retain the backup if restoration itself fails.
+        if installed or not (previous.exists() or previous.is_symlink()):
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 class StudioRunCancelled(Exception):
@@ -649,9 +655,11 @@ def run_local_script(
         on_stage("running_training")
 
     active_policy = sandbox_policy or SandboxPolicy(
-        workspace_dir=(workspace_dir.resolve() if workspace_dir is not None else work_dir_resolved),
+        workspace_dir=(workspace_dir.resolve() if workspace_dir is not None else work_dir_resolved.parent),
         writable_dirs=(work_dir_resolved, *_collect_local_cache_dirs()),
+        readable_dirs=(work_dir_resolved,),
         allow_network=allow_network,
+        read_workspace=(workspace_dir is not None),
     )
     launch = prepare_sandboxed_command(
         [resolved_py, "-u", str(script_path)],
@@ -674,9 +682,6 @@ def run_local_script(
         popen_kwargs["preexec_fn"] = launch.preexec_fn
 
     proc = subprocess.Popen(launch.argv, **popen_kwargs)
-    if on_process_start is not None:
-        on_process_start(proc)
-
     timed_out = threading.Event()
 
     def _kill_proc_tree() -> None:
@@ -685,12 +690,16 @@ def run_local_script(
 
     timer = threading.Timer(float(timeout_s), _kill_proc_tree)
     timer.daemon = True
-    timer.start()
 
     events: list[dict[str, Any]] = []
     tail_buf = ""
     line_buf = ""
     try:
+        if launch.preexec_fn is not None:
+            launch.status["enforced"] = True  # The fail-closed preexec hook completed before exec.
+        if on_process_start is not None:
+            on_process_start(proc)
+        timer.start()
         assert proc.stdout is not None
         for chunk in iter(proc.stdout.readline, ""):
             if cancel_event is not None and cancel_event.is_set():
@@ -699,7 +708,7 @@ def run_local_script(
             tail_buf = (tail_buf + chunk)[-_MAX_STDOUT_TAIL_CHARS:]
             line_buf, parsed = consume_dataforge_event_lines(line_buf, chunk)
             for ev in parsed:
-                events.append(ev)
+                append_telemetry_event(events, ev)
                 if on_event is not None:
                     on_event(ev)
         if cancel_event is not None and cancel_event.is_set():
@@ -707,14 +716,21 @@ def run_local_script(
         else:
             line_buf, final_parsed = consume_dataforge_event_lines(line_buf, "", flush=True)
             for ev in final_parsed:
-                events.append(ev)
+                append_telemetry_event(events, ev)
                 if on_event is not None:
                     on_event(ev)
         proc.stdout.close()
         returncode = proc.wait()
     finally:
         timer.cancel()
-        launch.cleanup()
+        try:
+            terminate_local_process_tree(proc)
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            proc.wait()
+        finally:
+            launch.cleanup()
 
     if cancel_event is not None and cancel_event.is_set():
         raise StudioRunCancelled("Cancelled by user")

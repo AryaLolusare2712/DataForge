@@ -1305,6 +1305,8 @@ export function VectorInspectorSection({
     topLabel: string;
   } | null>(null);
   const lastSavedVectorIdRef = useRef<string | null>(null);
+  const selectedVectorIdRef = useRef(selectedVectorId);
+  selectedVectorIdRef.current = selectedVectorId;
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -1323,11 +1325,19 @@ export function VectorInspectorSection({
       setLastEditDelta(null);
       return;
     }
-    if (lastSavedVectorIdRef.current === selectedVectorId) {
+    if (lastSavedVectorIdRef.current === selectedVectorId && inspection?.vector_id === selectedVectorId) {
       lastSavedVectorIdRef.current = null;
       return;
     }
+    lastSavedVectorIdRef.current = null;
     let cancelled = false;
+    setInspection(null);
+    setMutedNeurons([]);
+    setNewTraitName("");
+    setScale("1.0");
+    setClampAbs("");
+    setKeepTopK("");
+    setNormalize(false);
     setLoading(true);
     setErrorMsg(null);
     setStatusMsg(null);
@@ -1336,7 +1346,7 @@ export function VectorInspectorSection({
       .studioVectorInspect(selectedVectorId)
       .then((res) => {
         if (cancelled) return;
-        if (!res || typeof res.vector_id !== "string" || !Array.isArray(res.top_neurons)) {
+        if (!res || res.vector_id !== selectedVectorId || !Array.isArray(res.top_neurons)) {
           setInspection(null);
           return;
         }
@@ -1368,7 +1378,7 @@ export function VectorInspectorSection({
   }
 
   async function handleSaveVector() {
-    if (!inspection || !inspection.has_dense_vector || saving || loading || busy) return;
+    if (!inspection || inspection.vector_id !== selectedVectorId || !inspection.has_dense_vector || saving || loading || busy) return;
     const parsedScale = Number(scale);
     if (!Number.isFinite(parsedScale) || Math.abs(parsedScale) < 1e-9) {
       setErrorMsg(t("vector.invalidScaleZero"));
@@ -1404,6 +1414,7 @@ export function VectorInspectorSection({
         ...(trimmedTopK ? { keepTopK: trimmedTopK } : {}),
         normalize,
       });
+      if (selectedVectorIdRef.current !== selectedVectorId) return;
       const top = res.inspection.top_neurons?.[0];
       const topLabel = top
         ? `#${top.neuron_index} (${top.weight >= 0 ? "+" : ""}${top.weight.toFixed(4)})`
@@ -1429,6 +1440,7 @@ export function VectorInspectorSection({
         message: `${res.vector.trait} (${res.vector.vector_id})`,
       });
       await onOverviewChanged();
+      if (selectedVectorIdRef.current !== selectedVectorId) return;
       onVectorCreated(res.vector.vector_id);
     } catch (err) {
       setErrorMsg(formatInspectorError(err, t));
@@ -1469,7 +1481,7 @@ export function VectorInspectorSection({
       {!selectedVectorId && <p className="d5-subcopy">{t("vector.selectHint")}</p>}
       {selectedVectorId && loading && <p className="d5-subcopy">{t("vector.loading")}</p>}
 
-      {inspection && (
+      {inspection && inspection.vector_id === selectedVectorId && (
         <div className="studio-stack">
           <div className="wvi-kpi-row">
             <div className="wvi-kpi-card">

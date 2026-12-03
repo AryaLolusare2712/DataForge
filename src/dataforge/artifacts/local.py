@@ -2,6 +2,7 @@ import hashlib
 import os
 import tempfile
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import BinaryIO
 
@@ -22,10 +23,10 @@ class ArtifactCollisionError(RuntimeError):
 
 
 class _LocalTempArtifactWriter:
-    def __init__(self, path: Path, temp_id: str):
+    def __init__(self, path: Path, temp_id: str, fd: int):
         self._path = path
         self._temp_id = temp_id
-        self._file = path.open("w+b")
+        self._file = os.fdopen(fd, "w+b")
         self._closed = False
 
     @property
@@ -47,10 +48,24 @@ class _LocalTempArtifactWriter:
 
     def close(self) -> None:
         if not self._closed:
-            self._file.flush()
-            os.fsync(self._file.fileno())
-            self._file.close()
+            try:
+                self._file.flush()
+                os.fsync(self._file.fileno())
+                self._file.close()
+                self._closed = True
+            except BaseException:
+                with suppress(OSError, ValueError):
+                    self.discard()
+                raise
+
+    def discard(self) -> None:
+        """Close and remove an unpublished temporary artifact; safe to repeat."""
+        try:
+            if not self._closed:
+                self._file.close()
+        finally:
             self._closed = True
+            self._path.unlink(missing_ok=True)
 
     def open_for_read(self) -> BinaryIO:
         if not self._closed:
@@ -75,8 +90,7 @@ class LocalArtifactStore:
     def put_temp(self) -> _LocalTempArtifactWriter:
         temp_id = uuid.uuid4().hex
         fd, raw_path = tempfile.mkstemp(prefix=f"{temp_id}-", suffix=".tmp", dir=self.tmp_dir)
-        os.close(fd)
-        return _LocalTempArtifactWriter(Path(raw_path), temp_id)
+        return _LocalTempArtifactWriter(Path(raw_path), temp_id, fd)
 
     def publish_atomic(
         self,
@@ -89,27 +103,28 @@ class LocalArtifactStore:
         if not temp.closed:
             raise ValueError("temporary Artifact writer must be closed first")
 
-        with temp.open_for_read() as source:
-            content_hash, content_size = _sha256(source)
+        try:
+            with temp.open_for_read() as source:
+                content_hash, content_size = _sha256(source)
 
-        destination = self._path_for_id(artifact_id)
-        from dataforge.state.locks import artifact_lock
+            destination = self._path_for_id(artifact_id)
+            from dataforge.state.locks import artifact_lock
 
-        with artifact_lock(self.locks_dir, artifact_id):
-            if destination.exists():
-                with destination.open("rb") as existing:
-                    existing_hash, existing_size = _sha256(existing)
-                if existing_hash != content_hash or existing_size != content_size:
-                    temp.path.unlink(missing_ok=True)
-                    raise ArtifactCollisionError(
-                        f"published Artifact ID already contains different bytes: {artifact_id}"
-                    )
-                temp.path.unlink(missing_ok=True)
+            with artifact_lock(self.locks_dir, artifact_id):
+                if destination.exists():
+                    with destination.open("rb") as existing:
+                        existing_hash, existing_size = _sha256(existing)
+                    if existing_hash != content_hash or existing_size != content_size:
+                        raise ArtifactCollisionError(
+                            f"published Artifact ID already contains different bytes: {artifact_id}"
+                        )
+                    return ArtifactRef(artifact_id=artifact_id, content_hash=content_hash)
+
+                os.replace(temp.path, destination)
+                _fsync_directory(self.objects_dir)
                 return ArtifactRef(artifact_id=artifact_id, content_hash=content_hash)
-
-            os.replace(temp.path, destination)
-            _fsync_directory(self.objects_dir)
-            return ArtifactRef(artifact_id=artifact_id, content_hash=content_hash)
+        finally:
+            temp.discard()
 
     def open(self, ref: ArtifactRef) -> BinaryIO:
         return self._path_for_id(ref.artifact_id).open("rb")

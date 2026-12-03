@@ -88,7 +88,7 @@ def one(inputs: Iterable[Any], code: str) -> Any:
 
 def close_temp(temp: Any) -> None:
     with suppress(OSError, ValueError):
-        temp.close()
+        temp.discard()
 
 
 def write_json_line(target: Any, value: Any) -> None:

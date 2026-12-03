@@ -1,0 +1,107 @@
+name: Cross-Platform Test Suite (Linux / Windows / macOS)
+
+on:
+  workflow_call:
+  push:
+    branches: [main, "v2/*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  test-suite:
+    name: Test (${{ matrix.os_label }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            os_label: linux-x64
+          - os: windows-latest
+            os_label: windows-x64
+          - os: macos-15
+            os_label: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Install Linux WebKitGTK & desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            ruby
+
+      - name: Verify release gate policy
+        if: runner.os == 'Linux'
+        run: ruby .github/workflows/tests/release_policy.rb
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Setup uv & Python 3.12.14
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          python-version: "3.12.14"
+
+      - name: Run Python tests (desktop, plugins, studio) & native OS security probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv venv .venv
+          uv pip install --python .venv --no-deps -e .
+          uv pip install --python .venv pytest
+          if [ -x ".venv/bin/python" ]; then
+            PY=".venv/bin/python"
+          else
+            PY=".venv/Scripts/python.exe"
+          fi
+          "$PY" -m pytest -q -m "not integration" tests/desktop tests/plugins tests/studio
+          if [ "$(uname -s)" = "Linux" ]; then
+            "$PY" -m pytest -rs -v tests/studio/test_security_week1.py -k "test_live_linux_landlock_enforces_workspace_write_isolation"
+          elif [ "$(uname -s)" = "Darwin" ]; then
+            "$PY" -m pytest -rs -v tests/studio/test_security_week1.py -k "test_live_macos_seatbelt_enforces_workspace_write_secrets_and_network_isolation"
+          else
+            "$PY" -m pytest -rs -v tests/studio/test_security_week1.py -k "test_live_windows_credential_manager_roundtrip"
+          fi
+
+      - name: Run frontend typecheck, Vitest, and Vite build
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - name: Run Rust desktop tests
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --lib -- --test-threads=1

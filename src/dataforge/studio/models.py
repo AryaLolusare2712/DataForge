@@ -238,6 +238,20 @@ class SftExportBundle:
         }
 
 
+def _config_integer(value: Any, default: int, message: str) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        if isinstance(value, bool):
+            raise ValueError(message)
+        parsed = int(value)
+        if not isinstance(value, (str, int)) and value != parsed:
+            raise ValueError(message)
+        return parsed
+    except (TypeError, ValueError, OverflowError):
+        raise StudioError("DF618", message) from None
+
+
 @dataclass(frozen=True)
 class SshHostConfig:
     """Validated SSH remote GPU host profile (contains zero secrets)."""
@@ -296,6 +310,8 @@ class SshHostConfig:
             "\x00" in clean_kh
             or "\r" in clean_kh
             or "\n" in clean_kh
+            or '"' in clean_kh
+            or "'" in clean_kh
             or len(clean_kh) > 4096
             or not Path(clean_kh).is_absolute()
         ):
@@ -340,20 +356,13 @@ class SshHostConfig:
     def from_dict(cls, raw: Mapping[str, Any] | None) -> SshHostConfig:
         if not isinstance(raw, Mapping):
             return cls()
-        raw_port = raw.get("port", 22)
-        if isinstance(raw_port, bool):
-            raise StudioError("DF618", "port must be an integer between 1 and 65535")
-        try:
-            port = 22 if raw_port in (None, "") else int(raw_port)
-        except (TypeError, ValueError):
-            raise StudioError("DF618", "port must be an integer between 1 and 65535") from None
-        raw_timeout = raw.get("connect_timeout_s", 15)
-        if isinstance(raw_timeout, bool):
-            raise StudioError("DF618", "connect_timeout_s must be an integer between 3 and 120")
-        try:
-            connect_timeout_s = 15 if raw_timeout in (None, "") else int(raw_timeout)
-        except (TypeError, ValueError):
-            raise StudioError("DF618", "connect_timeout_s must be an integer between 3 and 120") from None
+        port = _config_integer(
+            raw.get("port"), 22, "port must be an integer between 1 and 65535",
+        )
+        connect_timeout_s = _config_integer(
+            raw.get("connect_timeout_s"), 15,
+            "connect_timeout_s must be an integer between 3 and 120",
+        )
         raw_policy = str(raw.get("host_key_policy") or "strict").strip().lower()
         return cls(
             host_id=str(raw.get("host_id") or "default").strip(),
@@ -423,16 +432,10 @@ class ColabConfig:
     def from_dict(cls, raw: Mapping[str, Any]) -> ColabConfig:
         mode = str(raw.get("execution_mode") or "notebook_fallback")
         local_device = str(raw.get("local_device") or "auto").strip().lower() or "auto"
-        raw_idle = raw.get("idle_timeout_minutes", 30)
-        if isinstance(raw_idle, bool):
-            raise StudioError("DF618", "idle_timeout_minutes must be an integer between 0 and 240")
-        if raw_idle is None or raw_idle == "":
-            idle_timeout = 30
-        else:
-            try:
-                idle_timeout = int(raw_idle)
-            except (TypeError, ValueError):
-                raise StudioError("DF618", "idle_timeout_minutes must be an integer between 0 and 240") from None
+        idle_timeout = _config_integer(
+            raw.get("idle_timeout_minutes"), 30,
+            "idle_timeout_minutes must be an integer between 0 and 240",
+        )
         return cls(
             client_id=str(raw.get("client_id") or "").strip(),
             default_spec=str(raw.get("default_spec") or "gpu_t4").strip(),

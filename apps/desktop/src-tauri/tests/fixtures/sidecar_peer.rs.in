@@ -1,0 +1,158 @@
+use std::io::{Read, Write};
+use std::thread;
+use std::time::Duration;
+
+const MODE: &str = "__MODE__";
+
+fn read_frame(input: &mut impl Read) -> Option<Vec<u8>> {
+    let mut prefix = [0_u8; 4];
+    input.read_exact(&mut prefix).ok()?;
+    let size = u32::from_be_bytes(prefix) as usize;
+    if MODE == "split_deadline" && size > 1024 {
+        thread::sleep(Duration::from_millis(80));
+    }
+    let mut payload = vec![0_u8; size];
+    input.read_exact(&mut payload).ok()?;
+    Some(payload)
+}
+
+fn write_frame(output: &mut impl Write, payload: &[u8]) {
+    output
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .unwrap();
+    output.write_all(payload).unwrap();
+    output.flush().unwrap();
+}
+
+fn response(id: &str, result: &str) -> String {
+    format!(
+        "{{\"protocol\":\"dataforge.desktop.v1\",\"type\":\"response\",\"id\":\"{id}\",\"ok\":true,\"result\":{result},\"diagnostics\":[]}}"
+    )
+}
+
+fn main() {
+    std::fs::write(
+        std::env::current_exe().unwrap().with_extension("pid"),
+        std::process::id().to_string(),
+    )
+    .unwrap();
+    if std::env::args().count() != 1 {
+        std::process::exit(81);
+    }
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    if read_frame(&mut input).is_none() {
+        std::process::exit(82);
+    }
+    if MODE == "startup_timeout" {
+        thread::sleep(Duration::from_secs(2));
+        return;
+    }
+    if MODE == "crash_before_ready" {
+        return;
+    }
+    if MODE == "wrong_ready" {
+        write_frame(
+            &mut output,
+            br#"{"protocol":"other.v1","type":"ready","dataforge_version":"0.1.0"}"#,
+        );
+        return;
+    }
+    write_frame(
+        &mut output,
+        br#"{"protocol":"dataforge.desktop.v1","type":"ready","dataforge_version":"0.1.0"}"#,
+    );
+    if MODE == "never_reads" {
+        thread::sleep(Duration::from_secs(5));
+        return;
+    }
+    loop {
+        let Some(payload) = read_frame(&mut input) else {
+            return;
+        };
+        if MODE == "request_timeout" {
+            thread::sleep(Duration::from_secs(2));
+            return;
+        }
+        if MODE == "oversized" {
+            output
+                .write_all(&((1024_u32 * 1024) + 1).to_be_bytes())
+                .unwrap();
+            output.flush().unwrap();
+            thread::sleep(Duration::from_secs(2));
+            return;
+        }
+        if MODE == "malformed" {
+            write_frame(&mut output, b"{bad-json");
+            return;
+        }
+        if MODE == "split_deadline" {
+            thread::sleep(Duration::from_millis(80));
+        }
+        let text = String::from_utf8(payload).unwrap();
+        let marker = "\"id\":\"";
+        let start = text.find(marker).unwrap() + marker.len();
+        let id = &text[start..start + 36];
+        if MODE == "plugin_diagnostic_then_health" && text.contains("plugin.invoke") {
+            write_frame(&mut output, format!(
+                "{{\"protocol\":\"dataforge.desktop.v1\",\"type\":\"response\",\"id\":\"{id}\",\"ok\":false,\"result\":null,\"diagnostics\":[{{\"code\":\"DF910\",\"severity\":\"ERROR\",\"summary\":\"PLUGIN_OPERATION_FAILED\",\"details\":{{\"response_received\":false,\"response_valid\":false,\"operation_completed\":false,\"operation_phase\":\"RESPONSE_READ\",\"protocol_stage\":\"OPERATION_RESPONSE_READ\",\"child_spawn_attempted\":true,\"child_exit_code\":null,\"teardown_class\":\"FORCED_REAP\",\"failure_class\":\"TIMEOUT\",\"timeout_stage\":\"RESPONSE_READ\"}}}}]}}"
+            ).as_bytes());
+            continue;
+        }
+        if MODE == "diagnostic_then_health" && text.contains("export.run") {
+            write_frame(
+                &mut output,
+                format!(
+                    "{{\"protocol\":\"dataforge.desktop.v1\",\"type\":\"response\",\"id\":\"{id}\",\"ok\":false,\"result\":null,\"diagnostics\":[{{\"code\":\"DF612\",\"severity\":\"ERROR\",\"summary\":\"EXPORT_DESTINATION_CONFLICT\"}}]}}"
+                )
+                .as_bytes(),
+            );
+            continue;
+        }
+        if MODE == "bad_id" {
+            write_frame(
+                &mut output,
+                response(
+                    "00000000-0000-0000-0000-000000000000",
+                    "{\"state\":\"healthy\",\"dataforgeVersion\":\"0.1.0\"}",
+                )
+                .as_bytes(),
+            );
+            continue;
+        }
+        if text.contains("health.ping") {
+            if MODE == "headless_deadline" {
+                thread::sleep(Duration::from_millis(400));
+            }
+            write_frame(
+                &mut output,
+                response(id, "{\"state\":\"healthy\",\"dataforgeVersion\":\"0.1.0\"}").as_bytes(),
+            );
+            if MODE == "crash_after_health" {
+                std::process::exit(0);
+            }
+        } else if text.contains("workspace.check") {
+            write_frame(
+                &mut output,
+                response(id, "{\"state\":\"not_selected\"}").as_bytes(),
+            );
+        } else if text.contains("shutdown") {
+            if MODE == "shutdown_timeout" {
+                thread::sleep(Duration::from_secs(5));
+                return;
+            }
+            if MODE == "headless_deadline" {
+                thread::sleep(Duration::from_millis(1500));
+            }
+            write_frame(
+                &mut output,
+                response(id, "{\"state\":\"stopping\"}").as_bytes(),
+            );
+            return;
+        } else {
+            return;
+        }
+    }
+}

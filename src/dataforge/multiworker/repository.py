@@ -759,42 +759,39 @@ class SQLiteMultiworkerRepository(SQLiteSourceStateRepository):
 
     def _recompute_job(self, job_id: str, now: str) -> None:
         job = self._connection.execute(
-            "SELECT state, state_version FROM worker_jobs WHERE job_id=?", (job_id,)
+            "SELECT state, state_version, expected_task_count FROM worker_jobs WHERE job_id=?", (job_id,)
         ).fetchone()
         if job is None:
             raise AccountingInconsistency("task refers to missing job")
-        states = [
-            row["state"]
+        counts = {
+            row["state"]: row["task_count"]
             for row in self._connection.execute(
-                "SELECT state FROM worker_tasks WHERE job_id=?", (job_id,)
+                "SELECT state, task_count FROM m8_task_counts WHERE job_id=?", (job_id,)
             )
-        ]
-        if not states:
-            raise AccountingInconsistency("job has no task rows")
+        }
+        total = sum(counts.values())
+        if not total or total != job["expected_task_count"]:
+            raise AccountingInconsistency("job task count does not match expected count")
+        active = counts.get(TaskState.RUNNING.value, 0)
+        claimable = counts.get(TaskState.PENDING.value, 0) + counts.get(TaskState.RETRYABLE.value, 0)
         if job["state"] == JobState.CANCELLING.value:
-            if any(state == TaskState.RUNNING.value for state in states):
+            if active:
                 return
-            if any(
-                state in {TaskState.PENDING.value, TaskState.RETRYABLE.value}
-                for state in states
-            ):
+            if claimable:
                 raise AccountingInconsistency("cancelling job retains claimable tasks")
-        elif any(state == TaskState.RUNNING.value for state in states) or any(
-            state in {TaskState.PENDING.value, TaskState.RETRYABLE.value}
-            for state in states
-        ):
+        elif active or claimable:
             return
 
-        succeeded = states.count(TaskState.SUCCEEDED.value)
-        failed = states.count(TaskState.FAILED.value)
-        cancelled = states.count(TaskState.CANCELLED.value)
-        if succeeded == len(states):
+        succeeded = counts.get(TaskState.SUCCEEDED.value, 0)
+        failed = counts.get(TaskState.FAILED.value, 0)
+        cancelled = counts.get(TaskState.CANCELLED.value, 0)
+        if succeeded == total:
             final = JobState.COMPLETE
         elif succeeded and failed + cancelled:
             final = JobState.PARTIAL
         elif failed:
             final = JobState.FAILED
-        elif cancelled == len(states):
+        elif cancelled == total:
             final = JobState.CANCELLED
         else:
             raise AccountingInconsistency("job has no derivable terminal outcome")

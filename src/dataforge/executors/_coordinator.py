@@ -92,11 +92,13 @@ class StageCommitCoordinator:
         cache_enabled: bool,
     ) -> StageExecutionRecord:
         """Commit only after all output files were validated and published."""
+        verified = set()
         by_id = {artifact.artifact_id: artifact for artifact in artifacts}
         for artifact in artifacts:
             self._verify_artifact_file(
                 artifact,
                 ArtifactRef(artifact.artifact_id, artifact.content_hash),
+                verified=verified,
             )
         for output in outputs:
             artifact = by_id.get(output.artifact_id)
@@ -107,7 +109,7 @@ class StageCommitCoordinator:
                     raise StateError(
                         f"published output metadata missing: {output.artifact_id}"
                     ) from exc
-            self._verify_artifact_file(artifact, output)
+            self._verify_artifact_file(artifact, output, verified=verified)
         return self.repository.commit_stage_success(
             stage_execution_id,
             artifacts=artifacts,
@@ -129,10 +131,10 @@ class StageCommitCoordinator:
         This method does not execute or serialize a Stage. The caller owns the
         already-defined durable Artifact boundary.
         """
-        run = self.repository.get_run(run_id)
-        if run.state != RunState.RUNNING or run.pipeline_name != pipeline_name:
-            raise StateError(f"run is not resumable: {run_id}")
         with self.acquire_run(run_id):
+            run = self.repository.get_run(run_id)
+            if run.state != RunState.RUNNING or run.pipeline_name != pipeline_name:
+                raise StateError(f"run is not resumable: {run_id}")
             self.repository.interrupt_running_stages(run_id)
             decisions: dict[int, tuple[str, tuple[ArtifactRef, ...] | None]] = {}
             for plan in plans:
@@ -163,6 +165,8 @@ class StageCommitCoordinator:
             previous.stage_class != plan.stage_class
             or previous.stage_version != plan.stage_version
             or previous.stage_signature != plan.stage_signature
+            or previous.input_dependency_hashes != plan.input_dependency_hashes
+            or previous.signature_schema_version != plan.signature_schema_version
         ):
             raise RunPlanMismatchError(
                 f"stage plan mismatch at index {plan.stage_index}"
@@ -180,8 +184,14 @@ class StageCommitCoordinator:
             artifact = self.repository.get_artifact(output.artifact_id)
             self._verify_artifact_file(artifact, output)
 
-    def _verify_artifact_file(self, artifact: Artifact, ref: ArtifactRef) -> None:
-        if artifact.content_hash != ref.content_hash:
+    def _verify_artifact_file(
+        self, artifact: Artifact, ref: ArtifactRef,
+        *, verified: set[tuple[str, str, int, ArtifactRef]] | None = None,
+    ) -> None:
+        key = (artifact.artifact_id, artifact.content_hash, artifact.size_bytes, ref)
+        if verified is not None and key in verified:
+            return
+        if artifact.artifact_id != ref.artifact_id or artifact.content_hash != ref.content_hash:
             raise StateError(f"Artifact metadata hash mismatch: {ref.artifact_id}")
         if not self.store.exists(ref):
             raise StateError(f"published Artifact is missing: {ref.artifact_id}")
@@ -189,3 +199,5 @@ class StageCommitCoordinator:
             raise StateError(f"published Artifact is corrupt: {ref.artifact_id}")
         if self.store.stat(ref).size_bytes != artifact.size_bytes:
             raise StateError(f"published Artifact size mismatch: {ref.artifact_id}")
+        if verified is not None:
+            verified.add(key)

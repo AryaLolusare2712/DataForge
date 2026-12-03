@@ -121,45 +121,39 @@ class SQLiteStateRepository:
     def _checksum(path: Path) -> str:
         return f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
 
+    def _migration_start(self, files: list[tuple[int, Path]]) -> int | None:
+        has_history = self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone()
+        if not has_history:
+            return None
+        known = dict(files)
+        rows = self._connection.execute(
+            "SELECT version, name, checksum FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        for row in rows:
+            path = known.get(row["version"])
+            if path is None:
+                raise UnsupportedSchemaVersionError(
+                    f"database migration is newer than this code: {row['version']}"
+                )
+            if row["name"] != path.stem or row["checksum"] != self._checksum(path):
+                raise MigrationChecksumError(f"migration checksum mismatch: {row['version']}")
+        applied = {row["version"] for row in rows}
+        if applied and applied != set(range(1, max(applied) + 1)):
+            raise MigrationError("migration history has a version gap")
+        return next((i for i, (version, _) in enumerate(files) if version not in applied), len(files))
+
     def _migrate(self) -> None:
         files = self._migration_files()
-        known = {version: path for version, path in files}
-        has_history = self._connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
-        ).fetchone()
-
         try:
+            # Fully migrated readers need no writer lock, but still verify checksums.
+            if self._migration_start(files) == len(files):
+                return
             self._connection.execute("BEGIN EXCLUSIVE")
-            if not has_history:
-                self._execute_script_statements(files[0][1].read_text(encoding="utf-8"))
-                self._record_migration(files[0][0], files[0][1])
-                start_index = 1
-            else:
-                rows = self._connection.execute(
-                    "SELECT version, name, checksum FROM schema_migrations ORDER BY version"
-                ).fetchall()
-                for row in rows:
-                    path = known.get(row["version"])
-                    if path is None:
-                        raise UnsupportedSchemaVersionError(
-                            f"database migration is newer than this code: {row['version']}"
-                        )
-                    if row["name"] != path.stem or row["checksum"] != self._checksum(path):
-                        raise MigrationChecksumError(
-                            f"migration checksum mismatch: {row['version']}"
-                        )
-                applied = {row["version"] for row in rows}
-                if applied and applied != set(range(1, max(applied) + 1)):
-                    raise MigrationError("migration history has a version gap")
-                start_index = 0
-                for index, (version, path) in enumerate(files):
-                    if version not in applied:
-                        start_index = index
-                        break
-                else:
-                    start_index = len(files)
-
-            for version, path in files[start_index:]:
+            # Another opener may have migrated while this connection waited.
+            start = self._migration_start(files)
+            for version, path in files[start or 0:]:
                 self._execute_script_statements(path.read_text(encoding="utf-8"))
                 self._record_migration(version, path)
             self._connection.commit()
@@ -171,10 +165,14 @@ class SQLiteStateRepository:
             raise
 
     def _execute_script_statements(self, script: str) -> None:
-        for statement in script.split(";"):
-            statement = statement.strip()
-            if statement:
+        statement = ""
+        for char in script:
+            statement += char
+            if char == ";" and sqlite3.complete_statement(statement):
                 self._connection.execute(statement)
+                statement = ""
+        if statement.strip():
+            self._connection.execute(statement)
 
     def _record_migration(self, version: int, path: Path) -> None:
         self._connection.execute(
