@@ -1324,6 +1324,7 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
     fireEvent.change(screen.getByLabelText("Target layer indices (optional, comma-separated)"), {
       target: { value: "10, 11" },
     });
+    fireEvent.click(screen.getByLabelText("I approve writing the modified checkpoint with the source and settings shown above."));
     fireEvent.click(screen.getByRole("button", { name: "Run Streaming Surgery" }));
 
     const resultPanel = await screen.findByTestId("stream-surgery-result");
@@ -1369,6 +1370,7 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
         warnings: ["Synthesized 1 new .bias tensor(s) ignored as unexpected_keys on reload."],
       },
     }));
+    fireEvent.click(screen.getByLabelText("I approve writing the modified checkpoint with the source and settings shown above."));
     fireEvent.click(screen.getByRole("button", { name: "Run Streaming Surgery" }));
     expect(await screen.findByTestId("stream-surgery-warnings")).toHaveTextContent("unexpected_keys");
   });
@@ -1897,6 +1899,7 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
 
     // Disconnect warm runtime
     fireEvent.click(screen.getByRole("button", { name: "Disconnect Runtime" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("studio_colab_disconnect", { suppressErrors: false }),
     );

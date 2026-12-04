@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import {
   DesktopIpcError,
@@ -23,12 +23,13 @@ import {
 } from "./desktopIpc";
 import { AppErrorBoundary, PaneErrorBoundary } from "./ErrorBoundary";
 import { ContextHelpDialog, type HelpRoute } from "./ContextHelp";
+import { redactSensitiveText } from "./cliRedaction";
 
-const DatasetsPage = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: m.DatasetsPage })));
-const ReviewPage = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: m.ReviewPage })));
-const HomeDataSummary = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: m.HomeDataSummary })));
-const SearchPage = lazy(() => import("./D5Pages").then((m) => ({ default: m.SearchPage })));
-const ExportPage = lazy(() => import("./D5Pages").then((m) => ({ default: m.ExportPage })));
+const DatasetsPage = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: memo(m.DatasetsPage) })));
+const ReviewPage = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: memo(m.ReviewPage) })));
+const HomeDataSummary = lazy(() => import("./DatasetReviewPages").then((m) => ({ default: memo(m.HomeDataSummary) })));
+const SearchPage = lazy(() => import("./D5Pages").then((m) => ({ default: memo(m.SearchPage) })));
+const ExportPage = lazy(() => import("./D5Pages").then((m) => ({ default: memo(m.ExportPage) })));
 const DiagnosticsPage = lazy(() => import("./D5Pages").then((m) => ({ default: m.DiagnosticsPage })));
 const ModelStudioPage = lazy(() => import("./StudioPages").then((m) => ({ default: m.ModelStudioPage })));
 const EvalLabPage = lazy(() => import("./StudioPages").then((m) => ({ default: m.EvalLabPage })));
@@ -798,12 +799,12 @@ function AppShell() {
       window.clearTimeout(agentActivityTimerRef.current);
       agentActivityTimerRef.current = null;
     }
-    const actor = event.actor || "agent";
+    const actor = redactSensitiveText(event.actor || "agent");
     setAgentActivity({
       active: event.phase === "started",
       actor,
-      method: event.method,
-      summary: event.summary,
+      method: redactSensitiveText(event.method),
+      summary: redactSensitiveText(event.summary),
     });
     if (event.phase !== "started") {
       agentActivityTimerRef.current = window.setTimeout(() => {
@@ -2855,6 +2856,10 @@ function PluginManagerSection({ installation }: { installation: ReturnType<typeo
   const [removeConfirmed, setRemoveConfirmed] = useState(false);
 
   const refresh = useCallback(async () => {
+    setTrustingPlugin(null);
+    setTrustConfirmed(false);
+    setRemovingPlugin(null);
+    setRemoveConfirmed(false);
     try {
       setManager(await desktopIpc.listPlugins());
       setMessage(null);
@@ -2962,25 +2967,28 @@ function PluginManagerSection({ installation }: { installation: ReturnType<typeo
         {manager === null ? <p>{t("plugins.loading")}</p> : plugins.length === 0 ? <p>{t("plugins.none")}</p> : (
           <div className="plugin-list">
             {plugins.map((plugin) => <PluginCard
-              key={plugin.id}
+              key={pluginIdentity(plugin)}
               plugin={plugin}
               developerMode={manager.developer_mode}
               busy={busy}
-              trusting={trustingPlugin === plugin.id}
+              trusting={trustingPlugin === pluginIdentity(plugin)}
               trustConfirmed={trustConfirmed}
-              removing={removingPlugin === plugin.id}
+              removing={removingPlugin === pluginIdentity(plugin)}
               removeConfirmed={removeConfirmed}
-              onTrust={() => { setTrustingPlugin(plugin.id); setTrustConfirmed(false); }}
+              onTrust={() => { setTrustingPlugin(pluginIdentity(plugin)); setTrustConfirmed(false); }}
               onTrustCancel={() => setTrustingPlugin(null)}
               onTrustConfirm={() => void run(async () => {
-                if (!plugin.repository_url) throw new Error("missing repository identity");
+                if (!trustConfirmed || trustingPlugin !== pluginIdentity(plugin) || !plugin.repository_url) throw new Error("missing confirmed repository identity");
                 return desktopIpc.trustPluginRevision(plugin.id, plugin.repository_url, plugin.revision);
               }, t("plugins.trusted")).then(() => setTrustingPlugin(null))}
               onTrustCheck={setTrustConfirmed}
               onToggle={() => void run(() => desktopIpc.setPluginEnabled(plugin.id, !plugin.enabled), plugin.enabled ? t("plugins.disabled") : t("plugins.enabled"))}
-              onRemove={() => { setRemovingPlugin(plugin.id); setRemoveConfirmed(false); }}
+              onRemove={() => { setRemovingPlugin(pluginIdentity(plugin)); setRemoveConfirmed(false); }}
               onRemoveCancel={() => setRemovingPlugin(null)}
-              onRemoveConfirm={() => void run(() => desktopIpc.removePlugin(plugin.id), t("plugins.removed")).then(() => setRemovingPlugin(null))}
+              onRemoveConfirm={() => {
+                if (!removeConfirmed || removingPlugin !== pluginIdentity(plugin)) return;
+                void run(() => desktopIpc.removePlugin(plugin.id), t("plugins.removed")).then(() => setRemovingPlugin(null));
+              }}
               onRemoveCheck={setRemoveConfirmed}
               t={t}
             />)}
@@ -3084,6 +3092,10 @@ function PluginManagerSection({ installation }: { installation: ReturnType<typeo
       </section>
     </article>
   );
+}
+
+function pluginIdentity(plugin: PluginView): string {
+  return JSON.stringify([plugin.id, plugin.repository_url, plugin.revision]);
 }
 
 function PluginCard({ plugin, developerMode, busy, trusting, trustConfirmed, removing, removeConfirmed, onTrust, onTrustCancel, onTrustConfirm, onTrustCheck, onToggle, onRemove, onRemoveCancel, onRemoveConfirm, onRemoveCheck, t }: {

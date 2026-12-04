@@ -6,10 +6,11 @@ import os
 import re
 import shutil
 import stat
+import sys
 import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.IGNORECASE)
+_DEVICE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.IGNORECASE)
 
 
 def external_relative_path(name: str) -> PurePosixPath:
@@ -18,7 +19,7 @@ def external_relative_path(name: str) -> PurePosixPath:
     path = PurePosixPath(normalized)
     parts = normalized.rstrip("/").split("/")
     if (
-        not normalized or ":" in normalized
+        not normalized or any(char in ':<>"|?*' for char in normalized)
         or any(ord(char) < 32 or ord(char) == 127 for char in normalized)
         or windows.drive or windows.root or path.is_absolute()
         or any(part in {"", ".", ".."} or part.endswith((" ", ".")) or _DEVICE.match(part) for part in parts)
@@ -120,8 +121,9 @@ def snapshot_artifact(source: Path, destination: Path) -> None:
         snapshot_artifact_fd(fd, destination)
 
 
-def _snapshot_windows_artifact(source: Path, destination: Path) -> None:
-    """Pin Windows ancestors without delete/write sharing, then copy from handles."""
+@contextlib.contextmanager
+def _windows_artifact_handles():
+    """Pin Windows paths without delete/write sharing."""
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -159,6 +161,37 @@ def _snapshot_windows_artifact(source: Path, destination: Path) -> None:
         finally:
             close(handle)
 
+    yield pin, read
+
+
+def open_artifact_file(path: Path):
+    """Return a regular-file stream pinned without following any symlink/junction."""
+    path = Path(path)
+    # macOS owns these root aliases; normalize only these, never user links.
+    if sys.platform == "darwin" and path.is_absolute() and len(path.parts) > 1 and path.parts[1] in {"var", "tmp", "etc"}:
+        path = Path("/private").joinpath(*path.parts[1:])
+    if os.name == "nt":
+        with _windows_artifact_handles() as (pin, _read), contextlib.ExitStack() as stack:
+            path = path.absolute()
+            for ancestor in reversed(path.parents):
+                _, directory = stack.enter_context(pin(ancestor))
+                if not directory:
+                    raise ValueError("Artifact ancestor must be a directory")
+            _, directory = stack.enter_context(pin(path))
+            if directory:
+                raise ValueError("Artifact must be a regular file")
+            # The pinned ancestors and file cannot be renamed/replaced during open.
+            return path.open("rb")
+    with open_artifact(path) as fd:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Artifact must be a regular file")
+        return os.fdopen(os.dup(fd), "rb")
+
+
+def _snapshot_windows_artifact(source: Path, destination: Path) -> None:
+    """Pin Windows ancestors without delete/write sharing, then copy from handles."""
+    from ctypes import wintypes
+
     def copy(handle, directory, path, output):
         if directory:
             output.mkdir()
@@ -183,7 +216,7 @@ def _snapshot_windows_artifact(source: Path, destination: Path) -> None:
                     target.write(buffer.raw[:count.value])
 
     source = source.absolute()
-    with contextlib.ExitStack() as stack:
+    with _windows_artifact_handles() as (pin, read), contextlib.ExitStack() as stack:
         for ancestor in reversed(source.parents):
             _, directory = stack.enter_context(pin(ancestor))
             if not directory:

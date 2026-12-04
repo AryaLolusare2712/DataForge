@@ -262,6 +262,8 @@ describe("Auditor D panels", () => {
     const push = screen.getByRole("button", { name: "Push to Hugging Face Hub" });
     expect(push).toBeDisabled();
     fireEvent.change(screen.getByPlaceholderText("/abs/path/to/artifact (optional)"), { target: { value: "/tmp/model.gguf" } });
+    expect(push).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("Confirm push (PUSH_HUGGINGFACE_HUB)"));
     expect(push).toBeEnabled();
   });
 

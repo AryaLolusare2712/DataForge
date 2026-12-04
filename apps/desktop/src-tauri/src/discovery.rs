@@ -22,7 +22,9 @@ pub(crate) fn validate(path: &Path, directory: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0
+            || (!directory && meta.nlink() != 1)
+        {
             return Err(denied());
         }
     }
@@ -57,14 +59,29 @@ pub(crate) fn prepare_directory(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn open_private(path: &Path, create: bool) -> io::Result<fs::File> {
+    open_private_mode(path, create, create)
+}
+
+pub(crate) fn open_private_read_write(path: &Path) -> io::Result<fs::File> {
+    open_private_mode(path, false, true)
+}
+
+fn open_private_mode(path: &Path, create: bool, write: bool) -> io::Result<fs::File> {
     validate(path.parent().ok_or_else(denied)?, true)?;
     let mut opts = fs::OpenOptions::new();
-    opts.read(!create).write(create).create_new(create);
+    opts.read(!create).write(write).create_new(create);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open a reparse point itself; allow concurrent readers on read-only opens, deny sharing on writes.
+        let share = if write { 0 } else { 0x0000_0001 };
+        opts.custom_flags(0x0020_0000).share_mode(share);
     }
     if !create {
         validate(path, false)?;
@@ -78,17 +95,38 @@ pub(crate) fn open_private(path: &Path, create: bool) -> io::Result<fs::File> {
     if create {
         windows_acl(path, true)?;
     }
+    validate_open_file(path, &file)?;
+    Ok(file)
+}
+
+pub(crate) fn validate_open_file(path: &Path, file: &fs::File) -> io::Result<()> {
+    validate(path.parent().ok_or_else(denied)?, true)?;
     validate(path, false)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() { return Err(denied()); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let opened = file.metadata()?;
         let named = fs::symlink_metadata(path)?;
-        if opened.dev() != named.dev() || opened.ino() != named.ino() {
+        if opened.dev() != named.dev() || opened.ino() != named.ino()
+            || opened.uid() != unsafe { libc::geteuid() } || opened.mode() & 0o077 != 0
+            || opened.nlink() != 1
+        {
             return Err(denied());
         }
     }
-    Ok(file)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if opened.file_attributes() & 0x400 != 0
+            || unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.nNumberOfLinks != 1
+        { return Err(denied()); }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -269,6 +307,24 @@ mod tests {
         );
         drop(open_private(&private.join("other.json"), true).unwrap());
         assert!(validate(&private.join("other.json"), false).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_handles_reject_hardlinks_and_block_replacement() {
+        let root = std::env::temp_dir().join(format!("df-handle-{}", uuid::Uuid::new_v4()));
+        prepare_directory(&root).unwrap();
+        let path = root.join("private");
+        drop(open_private(&path, true).unwrap());
+        let alias = root.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(open_private(&path, false).is_err());
+        assert!(open_private_read_write(&alias).is_err());
+        fs::remove_file(&alias).unwrap();
+        let file = open_private_read_write(&path).unwrap();
+        assert!(fs::rename(&path, &alias).is_err());
+        drop(file);
         fs::remove_dir_all(root).unwrap();
     }
 

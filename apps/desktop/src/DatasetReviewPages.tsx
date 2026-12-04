@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, MouseEvent } from "react";
 import { DesktopIpcError, desktopIpc } from "./desktopIpc";
 import type {
@@ -78,6 +78,8 @@ function readHashParam(key: string): string {
 
 export function DatasetsPage({ ready }: { ready: boolean }) {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
   const [listCursor, setListCursor] = useState("");
   const [listHistory, setListHistory] = useState<string[]>([]);
@@ -89,7 +91,7 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
   const splitName = t(splitKeys[split]);
   const [page, setPage] = useState<DatasetPageResult | null>(null);
   const [cursor, setCursor] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ reason: unknown } | null>(null);
   const [loading, setLoading] = useState(false);
   const [nameQuery, setNameQuery] = useState("");
   const [nameMatches, setNameMatches] = useState<DatasetListResult | null>(null);
@@ -105,18 +107,22 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
   useEffect(() => { setRenameManifestId(null); setDraftName(""); }, [selected]);
   const [draftName, setDraftName] = useState("");
   const [savingName, setSavingName] = useState(false);
+  const detailRequest = useRef<{ id: string; promise: Promise<DatasetDetail> } | null>(null);
+  const [detailRevision, setDetailRevision] = useState(0);
 
   const refresh = useCallback(async () => {
     if (!ready) return;
+    detailRequest.current = null;
+    setDetailRevision((revision) => revision + 1);
     setLoading(true);
     try {
       const result = await desktopIpc.listDatasets("20", listCursor);
       setDatasets(result.datasets);
       setListNextCursor(result.nextCursor);
-      setError(null);
-    } catch (reason) { setError(safeError(reason, t)); }
+      setErrorState(null);
+    } catch (reason) { setErrorState({ reason }); }
     finally { setLoading(false); }
-  }, [ready, t, listCursor]);
+  }, [ready, listCursor]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -167,38 +173,47 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
         .then((page) => {
           if (active && requestId === nameSearchSequence.current) {
             setNameMatches(page);
-            setError(null);
+            setErrorState(null);
           }
         })
         .catch((reason: unknown) => {
-          if (active && requestId === nameSearchSequence.current) setError(safeError(reason, t));
+          if (active && requestId === nameSearchSequence.current) setErrorState({ reason });
         })
         .finally(() => {
           if (active && requestId === nameSearchSequence.current) setNameSearching(false);
         });
     }, 220);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [ready, nameQuery, nameCursor, nameSearchRevision, t]);
+  }, [ready, nameQuery, nameCursor, nameSearchRevision]);
+
+  useEffect(() => { detailRequest.current = null; }, [ready, selected]);
 
   useEffect(() => {
     let active = true;
     if (!ready || !selected) { setDetail(null); setPage(null); return; }
     setDetail(null);
     setPage(null);
-    setError(null);
+    setErrorState(null);
     setLoading(true);
+    if (!detailRequest.current || detailRequest.current.id !== selected) {
+      const promise = desktopIpc.getDataset(selected);
+      detailRequest.current = { id: selected, promise };
+      void promise.catch(() => {
+        if (detailRequest.current?.promise === promise) detailRequest.current = null;
+      });
+    }
     void Promise.all([
-      desktopIpc.getDataset(selected),
+      detailRequest.current.promise,
       desktopIpc.datasetPage(selected, split, cursor),
     ]).then(([manifest, rows]) => {
       if (!active) return;
       setDetail(manifest);
       setPage(rows);
-      setError(null);
-    }).catch((reason: unknown) => { if (active) setError(safeError(reason, t)); })
+      setErrorState(null);
+    }).catch((reason: unknown) => { if (active) setErrorState({ reason }); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [ready, selected, split, cursor, t]);
+  }, [ready, selected, split, cursor, detailRevision]);
 
   const visibleDatasets = nameQuery.trim() ? nameMatches?.datasets ?? [] : datasets;
   const selectedName = datasets.find((item) => item.manifestArtifactId === selected)?.displayName
@@ -210,10 +225,11 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
     if (!detail || !renameManifestId || renameManifestId !== selected) return;
     const manifestId = renameManifestId;
     setSavingName(true);
-    setError(null);
+    setErrorState(null);
     try {
       const renamed = await desktopIpc.renameDataset(manifestId, draftName);
       if (selectedRef.current === manifestId) {
+        detailRequest.current = { id: manifestId, promise: Promise.resolve(renamed) };
         setDetail(renamed);
         setRenameManifestId(null);
       }
@@ -222,7 +238,7 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
         : item));
       setNameSearchRevision((revision) => revision + 1);
     } catch (reason) {
-      setError(safeError(reason, t));
+      setErrorState({ reason });
     } finally {
       setSavingName(false);
     }
@@ -236,7 +252,7 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
         <p>{t("datasets.onlyVerified")}</p>
         <button className="secondary-action" onClick={() => void refresh()} disabled={loading}>{t("datasets.refresh")}</button>
       </div>
-      {error && <p className="data-error" role="alert">{error}</p>}
+      {errorState && <p className="data-error" role="alert">{safeError(errorState.reason, t)}</p>}
       <label htmlFor="dataset-name-search">{t("datasets.searchNames")}</label>
       <input id="dataset-name-search" value={nameQuery} maxLength={120} onChange={(event) => setNameQuery(event.target.value)} />
       <div className="data-layout">
@@ -305,6 +321,7 @@ function readReviewItemParamFromHash(): string {
 
 export function ReviewPage({ ready }: { ready: boolean }) {
   const { t, language } = useI18n();
+  const dateFormatter = useMemo(() => new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US"), [language]);
   const tRef = useRef(t);
   tRef.current = t;
   const [items, setItems] = useState<ReviewSummary[]>([]);
@@ -586,7 +603,7 @@ export function ReviewPage({ ready }: { ready: boolean }) {
         <button className="secondary-action" disabled={!nextCursor || loading || submitting} onClick={() => void refresh(nextCursor, [...history, cursor])}>{t("datasets.next")}</button>
       </div>
       <div className="data-layout review-layout">
-        <div className="data-list" aria-label={t("review.items")}>{items.length === 0 ? <Empty message={t("review.noItems")} /> : items.map((item) => <button key={item.reviewId} disabled={submitting} className={`data-list-item${selected === item.reviewId ? " selected" : ""}`} aria-pressed={selected === item.reviewId} onClick={() => { setSelected(item.reviewId); setPending(null); setWatchReplacement(false); }}><strong>{qaStatusLabel(item.qaStatus, t)} · {t(item.mode === "source_only" ? "review.sourceAndOutput" : "review.expectedOutput")}</strong><span>{item.sourcePreview ?? t("common.emptyValue")}</span><small>{new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US").format(new Date(item.updatedAt))}</small></button>)}</div>
+        <div className="data-list" aria-label={t("review.items")}>{items.length === 0 ? <Empty message={t("review.noItems")} /> : items.map((item) => <button key={item.reviewId} disabled={submitting} className={`data-list-item${selected === item.reviewId ? " selected" : ""}`} aria-pressed={selected === item.reviewId} onClick={() => { setSelected(item.reviewId); setPending(null); setWatchReplacement(false); }}><strong>{qaStatusLabel(item.qaStatus, t)} · {t(item.mode === "source_only" ? "review.sourceAndOutput" : "review.expectedOutput")}</strong><span>{item.sourcePreview ?? t("common.emptyValue")}</span><small>{dateFormatter.format(new Date(item.updatedAt))}</small></button>)}</div>
         <div className="data-detail">{!detail ? <Empty message={t("review.chooseToView")} /> : <>
           <div className="data-detail-heading"><div><span className="eyebrow">{qaStatusLabel(detail.qa.status, t)} · {reviewStateLabel(detail.state, t)}</span><h2 ref={detailHeadingRef} tabIndex={-1}>{t("review.item")}</h2></div></div>
           <div className="review-content"><h3>{t("review.data")}</h3><label>{t("review.source")}<pre>{detail.candidate.inputPreview ?? t("common.emptyValue")}</pre></label>{detail.candidate.targetIsNull ? <p className="null-target">{t("review.noExpectedOutput")}</p> : <label>{t("review.expectedOutput")}<pre>{detail.candidate.targetPreview ?? t("common.emptyValue")}</pre></label>}<h3>{t("review.qualityChecks")}</h3><p>{qaStatusExplanation(detail.qa.status, t)}</p><details className="review-findings"><summary>{detail.qa.findings.length ? t("review.findingDetails", { count: detail.qa.findings.length }) : t("review.noFindingDetails")}</summary>{detail.qa.findings.length ? <ul>{detail.qa.findings.map((finding, index) => <li key={`${finding.validatorId}:${finding.detailCode}:${index}`}>{finding.severity} · {finding.validatorId} · {finding.detailCode}</li>)}</ul> : <p>{t("review.noFindings")}</p>}</details></div>

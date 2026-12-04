@@ -73,16 +73,12 @@ def consume_dataforge_event_lines(
 ) -> tuple[str, list[dict[str, Any]]]:
     """Append a stdout chunk to ``buffer`` and return ``(remainder, parsed_events)``."""
     combined = buffer + chunk
-    complete_lines: list[str] = []
-    while "\n" in combined:
-        line, combined = combined.split("\n", 1)
-        complete_lines.append(line)
-    if flush and combined:
-        complete_lines.append(combined)
-        combined = ""
-    if not complete_lines:
+    if flush:
+        return "", parse_dataforge_events(combined)
+    complete, separator, remainder = combined.rpartition("\n")
+    if not separator:
         return combined, []
-    return combined, parse_dataforge_events("\n".join(complete_lines))
+    return remainder, parse_dataforge_events(complete)
 
 
 def to_jupyter_contents_path(remote_path: str, *, in_colab: bool) -> str:

@@ -105,7 +105,7 @@ def canonicalize_url(value: str) -> str:
         address = ipaddress.ip_address(normalized_host.strip("[]"))
     except ValueError:
         address = None
-    if address is not None and not address.is_global:
+    if address is not None and (not address.is_global or getattr(address, "is_site_local", False)):
         raise PluginError("url_unsupported")
     if port is not None and not 1 <= port <= 65535:
         raise PluginError("url_unsupported")

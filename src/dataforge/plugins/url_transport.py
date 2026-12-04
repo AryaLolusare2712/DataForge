@@ -8,6 +8,7 @@ import os
 import socket
 import ssl
 import time
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -21,6 +22,29 @@ _MAX_REDIRECTS = 5
 _MAX_DNS_ADDRESSES = 32
 _CHUNK_BYTES = 64 * 1024
 _MAX_BODY_BYTES = 32 * 1024 * 1024
+
+
+class PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    """Use the public-URL client's DNS pinning for every urllib HTTPS hop."""
+
+    def https_open(self, request):
+        def connection(authority, timeout=30, **_kwargs):
+            parsed = urlsplit("https://" + authority)
+            host, port = parsed.hostname, parsed.port or 443
+            deadline = time.monotonic() + float(timeout)
+            client = PublicHttpClient()
+            addresses = client._addresses(host, port, deadline)
+            for address in addresses:
+                try:
+                    return client._connect(host, port, "https", address, deadline)
+                except (OSError, TimeoutError, ssl.SSLError):
+                    continue
+            raise PluginError("operation_failed")
+
+        # A proxy could resolve the hostname again and bypass the pinned address.
+        if request.has_proxy():
+            raise PluginError("url_unsupported")
+        return self.do_open(connection, request)
 
 
 class PublicHttpClient:
@@ -182,7 +206,7 @@ class PublicHttpClient:
                 address = ipaddress.ip_address(raw)
             except (TypeError, ValueError):
                 raise PluginError("operation_failed") from None
-            if not address.is_global and not (
+            if (not address.is_global or getattr(address, "is_site_local", False)) and not (
                 host in self._private_test_hosts and address.is_loopback
             ):
                 raise PluginError("url_unsupported")

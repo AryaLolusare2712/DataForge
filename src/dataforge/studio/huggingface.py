@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from dataforge.plugins.models import PluginError
+from dataforge.plugins.url_transport import PublicHTTPSHandler
 from dataforge.security.paths import contained_destination, destination_key, external_relative_path, snapshot_artifact
 from dataforge.security.secrets import redact_secret_text
 from dataforge.state import LocalFileLock
@@ -30,6 +32,11 @@ from dataforge.studio.models import StudioError, utc_now_iso
 HF_HUB_BASE_URL = "https://huggingface.co"
 HF_ALLOWED_API_HOSTS = frozenset({"huggingface.co", "www.huggingface.co"})
 HF_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+HF_MAX_JSON_BYTES = 16 * 1024 * 1024
+HF_MAX_METADATA_BYTES = 128 * 1024 * 1024
+HF_MAX_FILE_BYTES = 128 * 1024 ** 3
+HF_MAX_REPOSITORY_BYTES = 512 * 1024 ** 3
+HF_MAX_REPOSITORY_FILES = 10_000
 HF_ARTIFACT_KINDS = frozenset({"lora_adapter", "steering_vector", "gguf", "hf_merged"})
 
 HF_SAFE_MODEL_EXACT_FILES = frozenset(
@@ -426,7 +433,9 @@ class HuggingFaceHubClient:
                 allowed_auth_origins=self._auth_origins,
                 enforce_https=True,
             )
-            url_opener = urllib.request.build_opener(handler)
+            url_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), PublicHTTPSHandler(), handler
+            )
             self._opener = lambda req: url_opener.open(req, timeout=self._timeout_s)
 
     def __repr__(self) -> str:
@@ -456,19 +465,17 @@ class HuggingFaceHubClient:
             return self._opener(req)
         except StudioError:
             raise
+        except PluginError:
+            raise StudioError("DF618", "Blocked unsafe or unreachable Hugging Face network destination") from None
         except urllib.error.HTTPError as exc:
-            body_text = ""
-            try:
-                body_text = exc.read(1024).decode("utf-8", errors="replace")
-            except OSError:
-                body_text = ""
-            safe_detail = redact_secret_text(f"HTTP {exc.code} {exc.reason}: {body_text}".strip())
+            # Error bodies, reasons and signed URLs can echo credentials verbatim.
+            safe_detail = f"HTTP {exc.code}"
+            exc.close()
             if exc.code in {401, 403}:
-                raise StudioError("DF618", f"Hugging Face authentication or access denied ({safe_detail})") from exc
-            raise StudioError("DF099", f"Hugging Face Hub request failed ({safe_detail})") from exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            safe_detail = redact_secret_text(str(exc))
-            raise StudioError("DF099", f"Hugging Face Hub network error: {safe_detail}") from exc
+                raise StudioError("DF618", f"Hugging Face authentication or access denied ({safe_detail})") from None
+            raise StudioError("DF099", f"Hugging Face Hub request failed ({safe_detail})") from None
+        except (urllib.error.URLError, OSError, ValueError):
+            raise StudioError("DF099", "Hugging Face Hub network request failed") from None
 
     def _request_json(
         self,
@@ -502,7 +509,9 @@ class HuggingFaceHubClient:
                 headers=headers,
                 include_auth=include_auth,
             ) as resp:
-                raw = resp.read()
+                raw = resp.read(HF_MAX_JSON_BYTES + 1)
+                if len(raw) > HF_MAX_JSON_BYTES:
+                    raise StudioError("DF618", "Hugging Face response exceeds byte limit")
         except StudioError as exc:
             if allow_conflict and "HTTP 409" in exc.message:
                 return {"already_exists": True}
@@ -654,7 +663,10 @@ class HuggingFaceHubClient:
         rfilename: str,
         dest_path: Path,
         expected_lfs_oid: str | None = None,
+        max_bytes: int = HF_MAX_FILE_BYTES,
     ) -> dict[str, Any]:
+        if expected_lfs_oid is not None and not _SHA256_HEX_RE.fullmatch(expected_lfs_oid):
+            raise StudioError("DF618", "Invalid Hugging Face LFS SHA-256")
         encoded_repo = "/".join(urllib.parse.quote(seg, safe="") for seg in repo_id.split("/"))
         encoded_file = "/".join(urllib.parse.quote(seg, safe="") for seg in rfilename.split("/"))
         prefix = "" if kind == "model" else "/datasets"
@@ -664,15 +676,19 @@ class HuggingFaceHubClient:
         tmp_path = dest_path.with_name(f".{dest_path.name}.part")
         digest = hashlib.sha256()
         total_bytes = 0
+        created = False
         try:
-            with self._open_request(url, method="GET", include_auth=True) as resp, tmp_path.open("wb") as out_fh:
+            with self._open_request(url, method="GET", include_auth=True) as resp, tmp_path.open("xb") as out_fh:
+                created = True
                 while True:
                     chunk = resp.read(HF_DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise StudioError("DF618", "Hugging Face download exceeds byte limit")
                     out_fh.write(chunk)
                     digest.update(chunk)
-                    total_bytes += len(chunk)
             actual_sha256 = digest.hexdigest()
             if (
                 expected_lfs_oid
@@ -685,7 +701,7 @@ class HuggingFaceHubClient:
                 )
             os.replace(tmp_path, dest_path)
         finally:
-            if tmp_path.exists():
+            if created and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
 
         return {"path": rfilename, "size": total_bytes, "sha256": actual_sha256}
@@ -708,6 +724,8 @@ class HuggingFaceHubClient:
 
         selected_set = {str(item).strip() for item in (selected_files or ()) if str(item).strip()}
         tree_entries = self.list_tree(clean_repo, pinned_rev, kind=kind)
+        if len(tree_entries) > HF_MAX_REPOSITORY_FILES:
+            raise StudioError("DF618", "Hugging Face repository exceeds file limit")
 
         chosen: list[tuple[str, str, str | None]] = []
         skipped: list[dict[str, str]] = []
@@ -750,6 +768,7 @@ class HuggingFaceHubClient:
         downloaded_files: list[dict[str, Any]] = []
         security_report: dict[str, Any] = {"passed": True, "blocked": False, "findings": [], "scanned_files": 0}
         try:
+            remaining_bytes = HF_MAX_REPOSITORY_BYTES
             for rf, _, lfs_oid in chosen:
                 rel_posix = _validate_rfilename(rf)
                 dest_file = contained_destination(staging_dir, rel_posix.as_posix())
@@ -760,7 +779,9 @@ class HuggingFaceHubClient:
                     rfilename=rel_posix.as_posix(),
                     dest_path=dest_file,
                     expected_lfs_oid=lfs_oid,
+                    max_bytes=min(remaining_bytes, HF_MAX_FILE_BYTES if kind == "dataset" or rf.lower().endswith(".safetensors") else HF_MAX_METADATA_BYTES),
                 )
+                remaining_bytes -= info["size"]
                 downloaded_files.append(info)
 
             if kind == "model":
@@ -827,7 +848,7 @@ class HuggingFaceHubClient:
                 headers=headers,
                 include_auth=include_auth,
             ) as resp:
-                resp.read()
+                resp.read(HF_MAX_JSON_BYTES + 1)
         else:
             with self._open_request(
                 upload_url,
@@ -836,7 +857,7 @@ class HuggingFaceHubClient:
                 headers=headers,
                 include_auth=include_auth,
             ) as resp:
-                resp.read()
+                resp.read(HF_MAX_JSON_BYTES + 1)
 
     def push(
         self,

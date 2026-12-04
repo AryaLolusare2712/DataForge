@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import unicodedata
@@ -271,14 +272,17 @@ class DatasetReviewService:
             stat = store.stat(ref)
             if stat.size_bytes != artifact.size_bytes or stat.size_bytes > _MAX_MANIFEST_BYTES:
                 raise DesktopDataError("DF475")
-            if store.hash(ref) != artifact.content_hash:
-                raise DesktopDataError("DF477")
             with store.open(ref) as stream:
                 raw = stream.read(_MAX_MANIFEST_BYTES + 1)
             if len(raw) > _MAX_MANIFEST_BYTES or len(raw) != stat.size_bytes:
                 raise DesktopDataError("DF475")
+            if f"sha256:{hashlib.sha256(raw).hexdigest()}" != artifact.content_hash:
+                raise DesktopDataError("DF477")
             value = json.loads(raw.decode("utf-8", errors="strict"))
-            if not isinstance(value, dict) or raw not in (canonical_bytes(value), canonical_bytes(value) + b"\n"):
+            if not isinstance(value, dict):
+                raise DesktopDataError("DF475")
+            canonical = canonical_bytes(value)
+            if raw not in (canonical, canonical + b"\n"):
                 raise DesktopDataError("DF475")
         except DesktopDataError:
             raise

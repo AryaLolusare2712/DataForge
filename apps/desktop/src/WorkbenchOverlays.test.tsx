@@ -6,6 +6,9 @@ import { getCliFeed, resetWorkbenchBus } from "./workbenchBus";
 
 const secret = "terminal-secret-sentinel";
 const cases = [
+  { name: "OAuth fragment", mode: "single", command: `src url-inspect 'https://example.org/callback#access_token=${secret}'` },
+  { name: "private key block", mode: "single", command: String.raw`rpc plugin.invoke '{"text":"-----BEGIN OPENSSH PRIVATE KEY-----\n${secret}\n-----END OPENSSH PRIVATE KEY-----"}'` },
+  { name: "unlabelled HF token", mode: "single", command: `rpc plugin.invoke '{"text":"hf_${"a".repeat(32)}"}'` },
   ...[
     `https://alice:${secret}@example.org/file`,
     `https://example.org/file?access_token=${secret}`,

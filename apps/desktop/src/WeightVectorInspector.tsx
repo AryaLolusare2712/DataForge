@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   DesktopIpcError,
   desktopIpc,
@@ -199,7 +199,7 @@ export function LayerPicker({ all, value, onChange, layerScales, disabled = fals
   );
 }
 
-function WeightTileSvg({ tile, label }: { tile: number[][]; label: string }) {
+const WeightTileSvg = memo(function WeightTileSvg({ tile, label }: { tile: number[][]; label: string }) {
   const rows = tile.length;
   const cols = tile[0]?.length ?? 0;
   if (!rows || !cols) return null;
@@ -242,9 +242,9 @@ function WeightTileSvg({ tile, label }: { tile: number[][]; label: string }) {
       )}
     </svg>
   );
-}
+});
 
-function HistogramSvg({ bins, label }: { bins: WeightHistogramBin[]; label: string }) {
+const HistogramSvg = memo(function HistogramSvg({ bins, label }: { bins: WeightHistogramBin[]; label: string }) {
   if (!bins.length) return null;
   const useCount = bins.some((b) => b.count > 0);
   const maxVal = Math.max(
@@ -282,9 +282,9 @@ function HistogramSvg({ bins, label }: { bins: WeightHistogramBin[]; label: stri
       </div>
     </div>
   );
-}
+});
 
-function MagnitudeWaveformSvg({ profile, label }: { profile: number[]; label: string }) {
+const MagnitudeWaveformSvg = memo(function MagnitudeWaveformSvg({ profile, label }: { profile: number[]; label: string }) {
   if (!profile.length) return null;
   const maxMag = Math.max(1e-9, ...profile.map((v) => Math.abs(v)));
   const viewW = 320;
@@ -317,7 +317,7 @@ function MagnitudeWaveformSvg({ profile, label }: { profile: number[]; label: st
       </svg>
     </div>
   );
-}
+});
 
 function computeTotalEffectiveNorm(res: WeightInspectionResult): number {
   return Math.sqrt(
@@ -459,6 +459,87 @@ export function buildBehaviorPresetScales(
   return { scales, focusLayers: early, activeScale: 0.25 };
 }
 
+const WeightMatrix = memo(function WeightMatrix({
+  inspection, maxEffectiveNorm, globalScale, layerScales, zeroModules, selectedCell, onSelect,
+}: {
+  inspection: WeightInspectionResult;
+  maxEffectiveNorm: number;
+  globalScale: string;
+  layerScales: Record<string, number>;
+  zeroModules: string[];
+  selectedCell: { layerKey: string; submodule: string } | null;
+  onSelect: (cell: { layerKey: string; submodule: string }) => void;
+}) {
+  const { t } = useI18n();
+  const parsedGlobalScale = Number.isFinite(Number(globalScale)) ? Number(globalScale) : 1.0;
+  return (
+    <div className="wvi-heatmap-wrap">
+      <table className="wvi-heatmap-table">
+        <thead>
+          <tr>
+            <th>{t("weights.heatmapLayerCol")}</th>
+            {inspection.submodules.map((sub) => (
+              <th key={sub} className={zeroModules.includes(sub) ? "wvi-heat-muted" : undefined}>
+                {sub}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {inspection.layers.map((layer) => {
+            const layerOverride = layerScales[layer.layer_key];
+            const layerScaled = layerOverride !== undefined && Math.abs(layerOverride - 1) > 1e-6;
+            return (
+              <tr key={layer.layer_key}>
+                <th>
+                  <span className="wvi-layer-tag">{layer.layer_key}</span>
+                  {layerScaled && <span className="wvi-lp-scale">{` ${layerOverride.toFixed(2)}×`}</span>}
+                </th>
+                {inspection.submodules.map((sub) => {
+                  const stats = layer.submodules[sub];
+                  if (!stats) {
+                    return <td key={sub} className="wvi-heat-empty">·</td>;
+                  }
+                  const ratio = Math.min(1, stats.effective_norm / maxEffectiveNorm);
+                  const mixPct = Math.round(8 + 42 * ratio);
+                  const isSelected =
+                    selectedCell?.layerKey === layer.layer_key &&
+                    selectedCell?.submodule === sub;
+                  const isMuted = zeroModules.includes(sub);
+                  const effectiveFactor = isMuted ? 0 : parsedGlobalScale * (layerOverride ?? 1.0);
+                  const isZeroPending = Math.abs(effectiveFactor) < 1e-6;
+                  const isChangedPending = Math.abs(effectiveFactor - 1.0) > 1e-6;
+                  const projectedNorm = stats.effective_norm * Math.abs(effectiveFactor);
+                  return (
+                    <td key={sub}>
+                      <button
+                        type="button"
+                        className={`wvi-heat-cell${isSelected ? " selected" : ""}${isZeroPending ? " wvi-heat-muted" : ""}${!isZeroPending && isChangedPending ? " pending" : ""}`}
+                        style={{
+                          backgroundColor: `color-mix(in srgb, var(--accent) ${mixPct}%, var(--surface-subtle))`,
+                        }}
+                        aria-label={`${layer.layer_key} ${sub} ${stats.effective_norm.toFixed(2)}`}
+                        title={
+                          isChangedPending
+                            ? `${layer.layer_key} · ${sub}: eff=${stats.effective_norm.toFixed(4)} → ${projectedNorm.toFixed(4)} (${effectiveFactor.toFixed(2)}×), L2=${stats.l2_norm.toFixed(4)}`
+                            : `${layer.layer_key} · ${sub}: eff=${stats.effective_norm.toFixed(4)}, L2=${stats.l2_norm.toFixed(4)}, rms=${stats.rms.toFixed(4)}`
+                        }
+                        onClick={() => onSelect({ layerKey: layer.layer_key, submodule: sub })}
+                      >
+                        {stats.effective_norm.toFixed(2)}
+                      </button>
+                    </td>
+                  );
+                })}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+
 type WeightInspectorProps = {
   runs: StudioRun[];
   selectedAdapterRunId: string;
@@ -468,7 +549,7 @@ type WeightInspectorProps = {
   busy?: boolean;
 };
 
-export function WeightInspectorSection({
+export const WeightInspectorSection = memo(function WeightInspectorSection({
   runs,
   selectedAdapterRunId,
   droppedWeightPath = null,
@@ -551,6 +632,7 @@ export function WeightInspectorSection({
   );
   const checkpointInspection =
     inspection && isCheckpointDirectoryInspection(inspection) ? inspection : null;
+  const regionAnalysis = useMemo(() => fileInspection ? analyzeWeightRegions(fileInspection) : null, [fileInspection]);
 
   const allLayerKeys = useMemo(
     () => (fileInspection ? fileInspection.layers.map((l) => l.layer_key) : []),
@@ -911,8 +993,8 @@ export function WeightInspectorSection({
             )}
           </div>
 
-          {fileInspection.layers.length > 0 && (() => {
-            const analysis = analyzeWeightRegions(fileInspection);
+          {fileInspection.layers.length > 0 && regionAnalysis && (() => {
+            const analysis = regionAnalysis;
             const moduleLabel =
               analysis.dominantModule === "attention"
                 ? t("weights.moduleAttention")
@@ -1028,71 +1110,15 @@ export function WeightInspectorSection({
                 </button>
               </div>
               {showFullMatrix && (
-              <div className="wvi-heatmap-wrap">
-                <table className="wvi-heatmap-table">
-                  <thead>
-                    <tr>
-                      <th>{t("weights.heatmapLayerCol")}</th>
-                      {fileInspection.submodules.map((sub) => (
-                        <th key={sub} className={zeroModules.includes(sub) ? "wvi-heat-muted" : undefined}>
-                          {sub}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {fileInspection.layers.map((layer) => {
-                      const layerOverride = layerScales[layer.layer_key];
-                      const parsedGlobalScale = Number.isFinite(Number(globalScale)) ? Number(globalScale) : 1.0;
-                      const layerScaled = layerOverride !== undefined && Math.abs(layerOverride - 1) > 1e-6;
-                      return (
-                        <tr key={layer.layer_key}>
-                          <th>
-                            <span className="wvi-layer-tag">{layer.layer_key}</span>
-                            {layerScaled && <span className="wvi-lp-scale">{` ${layerOverride.toFixed(2)}×`}</span>}
-                          </th>
-                          {fileInspection.submodules.map((sub) => {
-                            const stats = layer.submodules[sub];
-                            if (!stats) {
-                              return <td key={sub} className="wvi-heat-empty">·</td>;
-                            }
-                            const ratio = Math.min(1, stats.effective_norm / maxEffectiveNorm);
-                            const mixPct = Math.round(8 + 42 * ratio);
-                            const isSelected =
-                              selectedCell?.layerKey === layer.layer_key &&
-                              selectedCell?.submodule === sub;
-                            const isMuted = zeroModules.includes(sub);
-                            const effectiveFactor = isMuted ? 0 : parsedGlobalScale * (layerOverride ?? 1.0);
-                            const isZeroPending = Math.abs(effectiveFactor) < 1e-6;
-                            const isChangedPending = Math.abs(effectiveFactor - 1.0) > 1e-6;
-                            const projectedNorm = stats.effective_norm * Math.abs(effectiveFactor);
-                            return (
-                              <td key={sub}>
-                                <button
-                                  type="button"
-                                  className={`wvi-heat-cell${isSelected ? " selected" : ""}${isZeroPending ? " wvi-heat-muted" : ""}${!isZeroPending && isChangedPending ? " pending" : ""}`}
-                                  style={{
-                                    backgroundColor: `color-mix(in srgb, var(--accent) ${mixPct}%, var(--surface-subtle))`,
-                                  }}
-                                  aria-label={`${layer.layer_key} ${sub} ${stats.effective_norm.toFixed(2)}`}
-                                  title={
-                                    isChangedPending
-                                      ? `${layer.layer_key} · ${sub}: eff=${stats.effective_norm.toFixed(4)} → ${projectedNorm.toFixed(4)} (${effectiveFactor.toFixed(2)}×), L2=${stats.l2_norm.toFixed(4)}`
-                                      : `${layer.layer_key} · ${sub}: eff=${stats.effective_norm.toFixed(4)}, L2=${stats.l2_norm.toFixed(4)}, rms=${stats.rms.toFixed(4)}`
-                                  }
-                                  onClick={() => setSelectedCell({ layerKey: layer.layer_key, submodule: sub })}
-                                >
-                                  {stats.effective_norm.toFixed(2)}
-                                </button>
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                <WeightMatrix
+                  inspection={fileInspection}
+                  maxEffectiveNorm={maxEffectiveNorm}
+                  globalScale={globalScale}
+                  layerScales={layerScales}
+                  zeroModules={zeroModules}
+                  selectedCell={selectedCell}
+                  onSelect={setSelectedCell}
+                />
               )}
             </div>
           )}
@@ -1294,7 +1320,7 @@ export function WeightInspectorSection({
       )}
     </section>
   );
-}
+});
 
 type VectorInspectorProps = {
   selectedVectorId: string;
@@ -1303,7 +1329,7 @@ type VectorInspectorProps = {
   busy?: boolean;
 };
 
-export function VectorInspectorSection({
+export const VectorInspectorSection = memo(function VectorInspectorSection({
   selectedVectorId,
   onOverviewChanged,
   onVectorCreated,
@@ -1683,4 +1709,4 @@ export function VectorInspectorSection({
       )}
     </section>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type {
   StudioActiveRuntime,
   StudioColabExecCellResult,
@@ -11,6 +11,7 @@ import type {
 import { useI18n } from "./i18n";
 import { isActiveStudioStatus } from "./runStatus";
 import { pushToast } from "./workbenchBus";
+import { CLI_REDACTED, hasSensitiveCliText, redactSensitiveText } from "./cliRedaction";
 
 export type GpuTargetOption = {
   key: string;
@@ -175,7 +176,7 @@ function formatRunEventLine(ev: Record<string, unknown>): string {
   const parts = keys
     .filter((k) => ev[k] !== undefined && ev[k] !== null)
     .map((k) => `${k}=${String(ev[k])}`);
-  return parts.length > 0 ? `[${stage}] ${parts.join(" · ")}` : `[${stage}]`;
+  return redactSensitiveText(parts.length > 0 ? `[${stage}] ${parts.join(" · ")}` : `[${stage}]`);
 }
 
 export function ResourceMonitorStrip({
@@ -423,7 +424,7 @@ export function ResourceMonitorStrip({
   );
 }
 
-export function LossCurveSvg({
+export const LossCurveSvg = memo(function LossCurveSvg({
   events,
 }: {
   events: Record<string, unknown>[];
@@ -529,15 +530,17 @@ export function LossCurveSvg({
       </svg>
     </div>
   );
-}
+});
 
-export function RunLiveTelemetryPanel({
+const EMPTY_EVENTS: Record<string, unknown>[] = [];
+
+export const RunLiveTelemetryPanel = memo(function RunLiveTelemetryPanel({
   run,
 }: {
   run: StudioRun;
 }) {
   const { t } = useI18n();
-  const events = Array.isArray(run.events) ? run.events : [];
+  const events = Array.isArray(run.events) ? run.events : EMPTY_EVENTS;
   const isActive = isActiveStudioStatus(run.status);
   const consoleRef = useRef<HTMLPreElement | null>(null);
   const [consoleExpanded, setConsoleExpanded] = useState(isActive);
@@ -548,26 +551,34 @@ export function RunLiveTelemetryPanel({
     }
   }, [events.length, isActive]);
 
-  if (events.length === 0 && !isActive) return null;
+  const { step, totalSteps, epoch, loss, lr, sps, eta, hasCurve, consoleLines, batchWithheld } = useMemo(() => {
+    const rawLines = events.map(formatRunEventLine);
+    const hasSplitKey = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/i.test(events.map((e) => JSON.stringify(e)).join("\n"));
+    return {
+      step: numFromEvents(events, "step"),
+      totalSteps: numFromEvents(events, "total_steps"),
+      epoch: numFromEvents(events, "epoch"),
+      loss: numFromEvents(events, "loss"),
+      lr: numFromEvents(events, "learning_rate"),
+      sps: numFromEvents(events, "steps_per_sec"),
+      eta: numFromEvents(events, "eta_s"),
+      hasCurve: events.some(
+        (ev) => typeof ev.loss === "number" || typeof ev.learning_rate === "number" || typeof ev.vram_used_gb === "number",
+      ),
+      consoleLines: hasSplitKey ? rawLines.map(() => CLI_REDACTED) : rawLines,
+      batchWithheld: hasSplitKey,
+    };
+  }, [events]);
 
-  const step = numFromEvents(events, "step");
-  const totalSteps = numFromEvents(events, "total_steps");
-  const epoch = numFromEvents(events, "epoch");
-  const loss = numFromEvents(events, "loss");
-  const lr = numFromEvents(events, "learning_rate");
-  const sps = numFromEvents(events, "steps_per_sec");
-  const eta = numFromEvents(events, "eta_s");
+  if (events.length === 0 && !isActive) return null;
   const pct =
     step !== undefined && totalSteps && totalSteps > 0
       ? Math.min(100, Math.max(2, Math.round((step / totalSteps) * 100)))
       : undefined;
 
-  const hasCurve = events.some(
-    (ev) => typeof ev.loss === "number" || typeof ev.learning_rate === "number" || typeof ev.vram_used_gb === "number",
-  );
-
-  const latestStage = events.length > 0 ? String(events[events.length - 1]?.stage ?? "event") : "event";
-  const consoleLines = events.map(formatRunEventLine);
+  const latestStage = batchWithheld
+    ? CLI_REDACTED
+    : redactSensitiveText(events.length > 0 ? String(events[events.length - 1]?.stage ?? "event") : "event");
 
   async function copyConsole() {
     const text = consoleLines.join("\n");
@@ -641,7 +652,7 @@ export function RunLiveTelemetryPanel({
       )}
     </div>
   );
-}
+});
 
 export function RunComparePanel({ runs }: { runs: StudioRun[] }) {
   const { t } = useI18n();
@@ -764,9 +775,13 @@ export function ColabScratchpadPanel({
     setCellError(null);
     try {
       const res = await onRunCell(code, resetRuntime);
-      setLastResult(res);
+      const splitSecret = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/i.test(`${res.stdout}\n${res.stderr}`)
+        || hasSensitiveCliText(`${res.stdout}\n${res.stderr}`, false);
+      setLastResult(splitSecret
+        ? { ...res, stdout: res.stdout ? CLI_REDACTED : "", stderr: res.stderr ? CLI_REDACTED : "" }
+        : { ...res, stdout: redactSensitiveText(res.stdout), stderr: redactSensitiveText(res.stderr) });
     } catch (err) {
-      setCellError(err instanceof Error ? err.message : String(err));
+      setCellError(redactSensitiveText(err instanceof Error ? err.message : String(err)));
     } finally {
       setRunning(false);
     }

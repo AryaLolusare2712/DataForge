@@ -20,6 +20,7 @@ from .paths import (
     external_relative_path,
     is_link_metadata,
     reject_link_ancestors,
+    open_artifact_file,
 )
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -63,7 +64,7 @@ _SSTI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("jinja_attr_filter", re.compile(r"\|\s*attr\s*\(")),
     (
         "jinja_filter_attr",
-        re.compile(r"\|\s*(?:map|selectattr|rejectattr)\s*\([^)]*['\"](?:attr|__\w+__)"),
+        re.compile(r"\|\s*(?:map|selectattr|rejectattr)\s*\("),
     ),
     (
         "obfuscated_dunder",
@@ -72,6 +73,7 @@ _SSTI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("jinja_globals", re.compile(r"\b(?:cycler|joiner|namespace|lipsum)\b\s*(?:\.|\[|\()")),
     ("code_exec_call", re.compile(r"\b(?:os\.popen|os\.system|subprocess\.\w+|eval\s*\(|exec\s*\(|__import__\s*\()")),
 )
+_JINJA_ATTR_ARG = re.compile(r"['\"](?:attr|__\w+__)")
 _MAX_PICKLE_SCAN_BYTES = 16 * 1024 * 1024
 _MAX_GGUF_STR_BYTES = 256 * 1024
 _MAX_GGUF_KV_ENTRIES = 4096
@@ -162,9 +164,17 @@ def scan_chat_template_ssti(template: str, *, source: str = "chat_template") -> 
     text = str(template or "")
     if not text:
         return []
+    if len(text) > MAX_ARCHIVE_METADATA_BYTES:
+        return [SecurityFinding("CRITICAL", "TEMPLATE_SIZE_LIMIT", source, "Chat template exceeds inspection limit")]
     findings: list[SecurityFinding] = []
     for label, pattern in _SSTI_PATTERNS:
-        if pattern.search(text):
+        if label == "jinja_filter_attr":
+            # The first opening in each ')' span covers all later openings, once.
+            matched = any((opening := pattern.search(span)) and _JINJA_ATTR_ARG.search(span, opening.end())
+                          for span in text.split(")"))
+        else:
+            matched = pattern.search(text)
+        if matched:
             findings.append(
                 SecurityFinding(
                     severity="CRITICAL",
@@ -464,7 +474,7 @@ def _check_safetensors_file(path: Path, max_header_bytes: int) -> list[SecurityF
                         message="Malformed .safetensors header: header is not a JSON object",
                     )
                 )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         findings.append(
             SecurityFinding(
                 severity="CRITICAL",
@@ -497,10 +507,18 @@ def _scan_chat_template_json_obj(data: object, display_name: str) -> list[Securi
 
 def _check_tokenizer_json(path: Path, display_name: str) -> list[SecurityFinding]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return []
+        data = json.loads(_read_model_metadata(path))
+    except (OSError, ValueError, RecursionError):
+        return [SecurityFinding("CRITICAL", "INVALID_MODEL_METADATA", display_name, "Model metadata is unreadable, invalid or exceeds inspection limit")]
     return _scan_chat_template_json_obj(data, display_name)
+
+
+def _read_model_metadata(path: Path) -> str:
+    with open_artifact_file(path) as stream:
+        raw = stream.read(MAX_ARCHIVE_METADATA_BYTES + 1)
+    if len(raw) > MAX_ARCHIVE_METADATA_BYTES:
+        raise ValueError("Model metadata exceeds inspection limit")
+    return raw.decode("utf-8")
 
 
 def _scan_unsafe_weight_bytes(raw: bytes, *, source: str) -> list[SecurityFinding]:
@@ -574,20 +592,21 @@ def _check_zip_archive(path: Path, policy: ModelSecurityPolicy) -> list[Security
                     try:
                         cfg = json.loads(_bounded_zip_read(zf, info, MAX_ARCHIVE_METADATA_BYTES).decode("utf-8"))
                         findings.extend(_scan_chat_template_json_obj(cfg, f"{path.name}:{norm}"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        pass
+                    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+                        raise ValueError("Invalid model metadata") from None
                 elif (
                     policy.scan_chat_template
                     and suffix in {".jinja", ".j2"}
-                    and info.file_size <= _MAX_GGUF_STR_BYTES
                 ):
-                    with contextlib.suppress(UnicodeDecodeError):
+                    try:
                         findings.extend(
                             scan_chat_template_ssti(
                                 _bounded_zip_read(zf, info, _MAX_GGUF_STR_BYTES).decode("utf-8"),
                                 source=f"{path.name}:{norm}",
                             )
                         )
+                    except UnicodeDecodeError:
+                        raise ValueError("Invalid chat template encoding") from None
             if policy.safetensors_only and not has_safetensors:
                 findings.append(
                     SecurityFinding(
@@ -730,11 +749,11 @@ def scan_model_artifact(
                     try:
                         findings.extend(
                             scan_chat_template_ssti(
-                                item.read_text(encoding="utf-8"), source=rel
+                                _read_model_metadata(item), source=rel
                             )
                         )
-                    except (OSError, UnicodeDecodeError):
-                        pass
+                    except (OSError, ValueError):
+                        findings.append(SecurityFinding("CRITICAL", "INVALID_MODEL_METADATA", rel, "Chat template is unreadable, invalid or exceeds inspection limit"))
 
     blocked = any(f.severity == "CRITICAL" for f in findings)
     return {

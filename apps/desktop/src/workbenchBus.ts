@@ -1,4 +1,4 @@
-import { CLI_REDACTED, hasSensitiveCliText } from "./cliRedaction";
+import { CLI_REDACTED, hasSensitiveCliText, redactSensitiveText } from "./cliRedaction";
 
 export type ToastKind = "info" | "success" | "warning" | "error";
 
@@ -125,8 +125,8 @@ export function pushToast(input: {
   const item: ToastItem = {
     id,
     kind: input.kind,
-    title: input.title,
-    detail: input.detail,
+    title: redactSensitiveText(input.title),
+    detail: input.detail === undefined ? undefined : redactSensitiveText(input.detail),
     createdAt: Date.now(),
   };
 
@@ -161,8 +161,8 @@ export function appendOutput(input: {
     id: `out-${nextId++}`,
     timestamp: formatTimestamp(new Date()),
     level: input.level,
-    source: input.source,
-    message: input.message,
+    source: redactSensitiveText(input.source),
+    message: redactSensitiveText(input.message),
   };
   const combined = [...outputEntries, entry];
   outputEntries =
@@ -268,13 +268,14 @@ export function appendCliFeed(input: {
 }): void {
   // A result/error may echo a secret without its field name; withhold the whole entry.
   const sensitive = hasSensitiveCliText(input.command)
+    || hasSensitiveCliText(input.actor)
     || hasSensitiveCliText(input.method ?? "")
     || hasSensitiveCliText(input.output);
   const entry: CliTerminalEntry = {
     id: `cli-${nextId++}`,
     timestamp: formatTimestamp(new Date()),
     source: input.source,
-    actor: input.actor,
+    actor: sensitive ? CLI_REDACTED : input.actor,
     command: sensitive ? CLI_REDACTED : input.command,
     method: sensitive ? CLI_REDACTED : input.method,
     mode: input.mode,

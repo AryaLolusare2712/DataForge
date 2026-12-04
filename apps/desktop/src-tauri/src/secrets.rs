@@ -4,8 +4,8 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 #[cfg(test)]
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -193,45 +193,41 @@ pub fn decode_dfsec1(stored: &str) -> Result<String, SecretError> {
     Ok(stored.to_owned())
 }
 
-pub fn secure_wipe_file(path: &Path) -> Result<bool, SecretError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(SecretError::MigrationFailed(format!(
-                "unable to inspect legacy file: {err}"
-            )))
-        }
-    };
-    if meta.file_type().is_symlink() {
-        fs::remove_file(path)
-            .map_err(|err| SecretError::MigrationFailed(format!("unlink symlink failed: {err}")))?;
-        return Ok(true);
+const MAX_LEGACY_SECRET_BYTES: u64 = 1024 * 1024;
+
+fn unsafe_legacy_file() -> SecretError {
+    SecretError::MigrationFailed("unsafe or changed legacy secret file".to_owned())
+}
+
+fn wipe_open_legacy_file(path: &Path, mut file: fs::File) -> Result<bool, SecretError> {
+    crate::discovery::validate_open_file(path, &file).map_err(|_| unsafe_legacy_file())?;
+    let len = file.metadata().map_err(|_| unsafe_legacy_file())?.len();
+    if len > MAX_LEGACY_SECRET_BYTES { return Err(unsafe_legacy_file()); }
+    file.rewind().map_err(|_| unsafe_legacy_file())?;
+    let chunk = [0u8; 4096];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(chunk.len() as u64) as usize;
+        file.write_all(&chunk[..n]).map_err(|_| unsafe_legacy_file())?;
+        remaining -= n as u64;
     }
-    if !meta.is_file() {
-        return Ok(false);
-    }
-    let len = meta.len();
-    if len > 0 {
-        let mut file = OpenOptions::new().write(true).open(path).map_err(|err| {
-            SecretError::MigrationFailed(format!("unable to open file for overwrite: {err}"))
-        })?;
-        let chunk = [0u8; 4096];
-        let mut remaining = len;
-        while remaining > 0 {
-            let n = usize::try_from(remaining.min(chunk.len() as u64)).unwrap_or(chunk.len());
-            file.write_all(&chunk[..n]).map_err(|err| {
-                SecretError::MigrationFailed(format!("zero overwrite write failed: {err}"))
-            })?;
-            remaining -= n as u64;
-        }
-        file.flush()
-            .and_then(|_| file.sync_all())
-            .map_err(|err| SecretError::MigrationFailed(format!("zero overwrite sync failed: {err}")))?;
-    }
-    fs::remove_file(path)
-        .map_err(|err| SecretError::MigrationFailed(format!("remove file failed: {err}")))?;
+    file.sync_all().map_err(|_| unsafe_legacy_file())?;
+    crate::discovery::validate_open_file(path, &file).map_err(|_| unsafe_legacy_file())?;
+    // Windows denies deletion while our exclusive handle is open. The parent remains private.
+    drop(file);
+    fs::remove_file(path).map_err(|_| unsafe_legacy_file())?;
     Ok(true)
+}
+
+pub fn secure_wipe_file(path: &Path) -> Result<bool, SecretError> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return Ok(false),
+        Err(_) => return Err(unsafe_legacy_file()),
+        Ok(_) => (),
+    }
+    let file = crate::discovery::open_private_read_write(path).map_err(|_| unsafe_legacy_file())?;
+    wipe_open_legacy_file(path, file)
 }
 
 #[derive(Default)]
@@ -531,9 +527,12 @@ impl<B: SecretBackend> WorkspaceSecretManager<B> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Ok(false);
         }
-        let raw_bytes = Zeroizing::new(fs::read(legacy_path).map_err(|err| {
-            SecretError::MigrationFailed(format!("unable to read legacy secret file: {err}"))
-        })?);
+        let mut file = crate::discovery::open_private_read_write(legacy_path)
+            .map_err(|_| unsafe_legacy_file())?;
+        let mut raw_bytes = Zeroizing::new(Vec::new());
+        Read::by_ref(&mut file).take(MAX_LEGACY_SECRET_BYTES + 1)
+            .read_to_end(&mut raw_bytes).map_err(|_| unsafe_legacy_file())?;
+        if raw_bytes.len() as u64 > MAX_LEGACY_SECRET_BYTES { return Err(unsafe_legacy_file()); }
         let text = Zeroizing::new(String::from_utf8(raw_bytes.to_vec()).map_err(|_| {
             SecretError::MigrationFailed("legacy secret file is not valid UTF-8".to_owned())
         })?);
@@ -550,7 +549,7 @@ impl<B: SecretBackend> WorkspaceSecretManager<B> {
                 "secret verification readback mismatch".to_owned(),
             ));
         }
-        secure_wipe_file(legacy_path)?;
+        wipe_open_legacy_file(legacy_path, file)?;
         Ok(true)
     }
 }
@@ -806,9 +805,10 @@ mod tests {
     fn migrates_legacy_secret_file_and_wipes_plaintext_on_success() {
         let dir = unique_temp_dir("migrate");
         let secrets_dir = dir.join(".secrets");
-        fs::create_dir_all(&secrets_dir).unwrap();
+        crate::discovery::prepare_directory(&secrets_dir).unwrap();
         let legacy = secrets_dir.join("colab_token.json");
-        fs::write(&legacy, "{\"access_token\":\"ya29.legacy-secret\"}\n").unwrap();
+        crate::discovery::open_private(&legacy, true).unwrap()
+            .write_all(b"{\"access_token\":\"ya29.legacy-secret\"}\n").unwrap();
 
         let mgr = WorkspaceSecretManager::with_backend(&dir, MemorySecretBackend::default());
         let migrated = mgr
@@ -820,6 +820,53 @@ mod tests {
         let stored = mgr.get_secret(SLOT_COLAB_TOKEN).unwrap().unwrap();
         assert!(stored.expose_secret().contains("ya29.legacy-secret"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_migration_and_wipe_reject_links_and_changed_file_identity() {
+        use std::os::unix::fs::symlink;
+        let root = unique_temp_dir("legacy-links");
+        let private = root.join("private");
+        crate::discovery::prepare_directory(&private).unwrap();
+        let original = private.join("original");
+        crate::discovery::open_private(&original, true).unwrap().write_all(b"original").unwrap();
+        let linked = private.join("linked");
+        fs::hard_link(&original, &linked).unwrap();
+        let mgr = WorkspaceSecretManager::with_backend(&root, MemorySecretBackend::default());
+        assert!(mgr.migrate_legacy_secret_file(SLOT_HF_TOKEN, &linked).is_err());
+        assert!(secure_wipe_file(&linked).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        assert!(mgr.get_secret(SLOT_HF_TOKEN).unwrap().is_none());
+        fs::remove_file(&linked).unwrap();
+        symlink(&original, &linked).unwrap();
+        assert!(!secure_wipe_file(&linked).unwrap());
+        assert!(!mgr.migrate_legacy_secret_file(SLOT_HF_TOKEN, &linked).unwrap());
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        fs::remove_file(&linked).unwrap();
+
+        let opened = crate::discovery::open_private_read_write(&original).unwrap();
+        fs::rename(&original, &linked).unwrap();
+        crate::discovery::open_private(&original, true).unwrap().write_all(b"replacement").unwrap();
+        assert!(wipe_open_legacy_file(&original, opened).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"replacement");
+        assert_eq!(fs::read(&linked).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_secret_read_and_wipe_have_a_size_limit() {
+        let root = unique_temp_dir("legacy-limit");
+        let private = root.join("private");
+        crate::discovery::prepare_directory(&private).unwrap();
+        let path = private.join("large");
+        crate::discovery::open_private(&path, true).unwrap().set_len(MAX_LEGACY_SECRET_BYTES + 1).unwrap();
+        let mgr = WorkspaceSecretManager::with_backend(&root, MemorySecretBackend::default());
+        assert!(mgr.migrate_legacy_secret_file(SLOT_HF_TOKEN, &path).is_err());
+        assert!(secure_wipe_file(&path).is_err());
+        assert!(mgr.get_secret(SLOT_HF_TOKEN).unwrap().is_none());
+        assert_eq!(fs::metadata(path).unwrap().len(), MAX_LEGACY_SECRET_BYTES + 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from dataforge.domain.artifact import ArtifactRef, ArtifactStat
+from dataforge.security.paths import open_artifact_file
 
 
 def _sha256(stream: BinaryIO) -> tuple[str, int]:
@@ -70,7 +71,7 @@ class _LocalTempArtifactWriter:
     def open_for_read(self) -> BinaryIO:
         if not self._closed:
             raise ValueError("temporary Artifact writer must be closed first")
-        return self._path.open("rb")
+        return open_artifact_file(self._path)
 
 
 class LocalArtifactStore:
@@ -111,8 +112,8 @@ class LocalArtifactStore:
             from dataforge.state.locks import artifact_lock
 
             with artifact_lock(self.locks_dir, artifact_id):
-                if destination.exists():
-                    with destination.open("rb") as existing:
+                if destination.exists() or destination.is_symlink():
+                    with open_artifact_file(destination) as existing:
                         existing_hash, existing_size = _sha256(existing)
                     if existing_hash != content_hash or existing_size != content_size:
                         raise ArtifactCollisionError(
@@ -127,10 +128,14 @@ class LocalArtifactStore:
             temp.discard()
 
     def open(self, ref: ArtifactRef) -> BinaryIO:
-        return self._path_for_id(ref.artifact_id).open("rb")
+        return open_artifact_file(self._path_for_id(ref.artifact_id))
 
     def exists(self, ref: ArtifactRef) -> bool:
-        return self._path_for_id(ref.artifact_id).is_file()
+        try:
+            with open_artifact_file(self._path_for_id(ref.artifact_id)):
+                return True
+        except (OSError, ValueError):
+            return False
 
     def hash(self, ref: ArtifactRef) -> str:
         with self.open(ref) as stream:
@@ -138,7 +143,8 @@ class LocalArtifactStore:
         return content_hash
 
     def stat(self, ref: ArtifactRef) -> ArtifactStat:
-        return ArtifactStat(size_bytes=self._path_for_id(ref.artifact_id).stat().st_size)
+        with open_artifact_file(self._path_for_id(ref.artifact_id)) as source:
+            return ArtifactStat(size_bytes=os.fstat(source.fileno()).st_size)
 
     def _path_for_id(self, artifact_id: str) -> Path:
         identity_key = hashlib.sha256(artifact_id.encode("utf-8")).hexdigest()

@@ -2,6 +2,7 @@ import { Component, Fragment } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { languageKey, translationCatalogs, useI18n } from "./i18n";
 import { appendOutput } from "./workbenchBus";
+import { redactSensitiveText } from "./cliRedaction";
 
 export type ErrorBoundaryScope = "app" | "pane" | "split";
 
@@ -31,7 +32,7 @@ const MAX_ERROR_DETAILS_CHARS = 1200;
 
 /** Redact OS user home directories and truncate long traces before rendering in UI/clipboard. */
 export function sanitizeErrorText(input: string): string {
-  const redacted = input
+  const redacted = redactSensitiveText(input)
     .replace(/\/Users\/[^/\s:)"']+/g, "/<local>")
     .replace(/\/home\/[^/\s:)"']+/g, "/<local>")
     .replace(/[A-Za-z]:\\Users\\[^\\\s:)"']+/g, "<local>");

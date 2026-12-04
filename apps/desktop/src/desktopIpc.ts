@@ -1376,7 +1376,7 @@ type CommandPayloads = {
     license?: string;
     commitMessage?: string;
     branch?: string;
-    confirmation?: string;
+    confirmation: "PUSH_HUGGINGFACE_HUB";
   };
   studio_ssh_configure: {
     hostId?: string;
@@ -1629,11 +1629,12 @@ export const desktopIpc = {
     call<"studio_hf_search", StudioHfSearchResult>("studio_hf_search", payload),
   studioHfPull: (payload: CommandPayloads["studio_hf_pull"]) =>
     call<"studio_hf_pull", StudioHfPullResult>("studio_hf_pull", payload),
-  studioHfPush: (payload: CommandPayloads["studio_hf_push"]) =>
-    call<"studio_hf_push", StudioHfPushResult>("studio_hf_push", {
-      ...payload,
-      confirmation: payload.confirmation ?? "PUSH_HUGGINGFACE_HUB",
-    }),
+  studioHfPush: (payload: CommandPayloads["studio_hf_push"]) => {
+    if (payload.confirmation !== "PUSH_HUGGINGFACE_HUB") {
+      return Promise.reject(new DesktopIpcError({ code: "DF601", severity: "ERROR", summary: summaries.DF601 }));
+    }
+    return call<"studio_hf_push", StudioHfPushResult>("studio_hf_push", payload);
+  },
   studioSshConfigure: (payload: CommandPayloads["studio_ssh_configure"]) =>
     call<"studio_ssh_configure", StudioColabStatus>("studio_ssh_configure", payload),
   studioSshProbe: (hostId?: string) =>

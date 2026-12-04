@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import codecs
+import stat
 import zipfile
 from pathlib import Path
 from urllib.parse import unquote
 
 from .errors import stage_error
+from dataforge.security.paths import destination_key
 
 _MAX_ZIP_ENTRIES = 100_000
+_MAX_ZIP_EXPANDED_BYTES = 512 * 1024 * 1024
+_MAX_ZIP_MEMBER_BYTES = 128 * 1024 * 1024
 _IO_CHUNK = 1024 * 1024
 
 
@@ -37,6 +41,8 @@ def _zip_kind(workfile: Path) -> str | None:
             if len(infos) > _MAX_ZIP_ENTRIES:
                 raise ValueError("zip entry limit")
             names: set[str] = set()
+            destinations: set[str] = set()
+            total = 0
             for info in infos:
                 name = info.filename.replace("\\", "/")
                 if (
@@ -45,6 +51,14 @@ def _zip_kind(workfile: Path) -> str | None:
                     or any(part == ".." for part in name.split("/"))
                 ):
                     raise ValueError("unsafe zip entry")
+                key = destination_key(name)
+                mode = info.external_attr >> 16
+                if key in destinations or (stat.S_IFMT(mode) and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))):
+                    raise ValueError("ambiguous or special zip entry")
+                destinations.add(key)
+                total += info.file_size
+                if not 0 <= info.file_size <= _MAX_ZIP_MEMBER_BYTES or total > _MAX_ZIP_EXPANDED_BYTES:
+                    raise ValueError("zip expanded byte limit")
                 names.add(name)
             has_docx = "[Content_Types].xml" in names and "word/document.xml" in names
             has_pptx = (

@@ -25,9 +25,49 @@ def rejected(label)
   raise "accepted unsafe release case: #{label}"
 end
 
-ReleaseArtifacts.define_singleton_method(:gh) { |endpoint| @responses.fetch(endpoint) }
+ReleaseArtifacts.define_singleton_method(:gh) do |endpoint, destination: nil|
+  bytes = @responses.fetch(endpoint)
+  destination ? File.binwrite(destination, bytes) : bytes
+end
 checks = 0
+output = StringIO.new("".b)
+ReleaseArtifacts.copy_bounded(StringIO.new("1234"), output, 4)
+raise "bounded transport changed the body" unless output.string == "1234"
+rejected("artifact transport byte limit") { ReleaseArtifacts.copy_bounded(StringIO.new("12345"), StringIO.new("".b), 4) }
+checks += 2
 Dir.mktmpdir("df-artifact-policy-") do |tmp|
+  # Small ordinary files exercise boundary checks without allocating large archives.
+  [
+    [[{"name" => "a", "data" => "1234"}], 4, 4, true],
+    [[{"name" => "a", "data" => "12345"}], 4, 8, false],
+    [[{"name" => "a", "data" => "1234"}, {"name" => "b", "data" => "1234"}], 4, 7, false],
+    [(1..4).map { |i| {"name" => i.to_s, "data" => ""} }, 4, 8, false],
+    [[{"name" => "INSTALLERS.json", "data" => " " * (ReleaseArtifacts::MAX_MANIFEST_BYTES + 1)}], ReleaseArtifacts::MAX_INSTALLER_BYTES, ReleaseArtifacts::MAX_ARTIFACT_BYTES, false]
+  ].each_with_index do |(files, file_limit, total_limit, accepted), i|
+    zip = File.join(tmp, "bounded-#{i}.zip")
+    destination = File.join(tmp, "bounded-#{i}")
+    File.binwrite(zip, archive(files))
+    Dir.mkdir(destination)
+    extract = -> { ReleaseArtifacts.extract(zip, destination, max_file_bytes: file_limit, max_total_bytes: total_limit) }
+    accepted ? extract.call : rejected("archive byte/count limits", &extract)
+    raise "bounds must be checked before extraction" if !accepted && !Dir.empty?(destination)
+    checks += 1
+  end
+  previous_optimize = ENV["PYTHONOPTIMIZE"]
+  begin
+    ENV["PYTHONOPTIMIZE"] = "1"
+    zip = File.join(tmp, "optimized.zip")
+    destination = File.join(tmp, "optimized")
+    File.binwrite(zip, archive([{"name" => "ordinary.txt", "data" => "12345"}]))
+    Dir.mkdir(destination)
+    rejected("bounds remain enforced under optimized Python") do
+      ReleaseArtifacts.extract(zip, destination, max_file_bytes: 4, max_total_bytes: 8)
+    end
+    raise "optimized Python bypassed pre-extraction validation" unless Dir.empty?(destination)
+    checks += 1
+  ensure
+    previous_optimize.nil? ? ENV.delete("PYTHONOPTIMIZE") : ENV["PYTHONOPTIMIZE"] = previous_optimize
+  end
   Dir.chdir(tmp) do
     FileUtils.mkdir_p("apps/desktop/src-tauri")
     File.write("apps/desktop/src-tauri/Cargo.toml", "version = \"0.3.0\"\n")

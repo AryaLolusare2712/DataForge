@@ -1,6 +1,8 @@
 pub mod cli_fast;
 mod live_ipc;
 mod discovery;
+mod update_download;
+mod bounded_json;
 #[cfg(unix)]
 mod process_tree;
 pub mod secrets;
@@ -371,21 +373,21 @@ fn classify_dropped_file_path(path: &Path) -> Result<DroppedFilePayload, Desktop
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
                 let entry_path = entry.path();
+                if !entry_path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+                {
+                    continue;
+                }
                 let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
                     continue;
                 };
                 if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
                     continue;
                 }
-                if entry_path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(|ext| ext.eq_ignore_ascii_case("safetensors"))
-                    .unwrap_or(false)
-                {
-                    has_safetensors = true;
-                    break;
-                }
+                has_safetensors = true;
+                break;
             }
         }
         return Ok(DroppedFilePayload {
@@ -829,32 +831,11 @@ pub struct ReviewDetail {
     pub replacement_job_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum StrictJson {
-    Null,
-    Bool(bool),
-    Number(Number),
-    String(String),
-    Array(Vec<StrictJson>),
-    Object(BTreeMap<String, StrictJson>),
-}
+struct StrictJson(Value);
 
 impl StrictJson {
     fn into_value(self) -> Value {
-        match self {
-            Self::Null => Value::Null,
-            Self::Bool(value) => Value::Bool(value),
-            Self::Number(value) => Value::Number(value),
-            Self::String(value) => Value::String(value),
-            Self::Array(values) => Value::Array(values.into_iter().map(Self::into_value).collect()),
-            Self::Object(values) => {
-                let mut result = Map::new();
-                for (key, value) in values {
-                    result.insert(key, value.into_value());
-                }
-                Value::Object(result)
-            }
-        }
+        self.0
     }
 }
 
@@ -876,35 +857,35 @@ impl<'de> Deserialize<'de> for StrictJson {
             where
                 E: serde::de::Error,
             {
-                Ok(StrictJson::Null)
+                Ok(StrictJson(Value::Null))
             }
 
             fn visit_none<E>(self) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                Ok(StrictJson::Null)
+                Ok(StrictJson(Value::Null))
             }
 
             fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                Ok(StrictJson::Bool(value))
+                Ok(StrictJson(Value::Bool(value)))
             }
 
             fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                Ok(StrictJson::Number(Number::from(value)))
+                Ok(StrictJson(Value::Number(Number::from(value))))
             }
 
             fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                Ok(StrictJson::Number(Number::from(value)))
+                Ok(StrictJson(Value::Number(Number::from(value))))
             }
 
             fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
@@ -912,7 +893,7 @@ impl<'de> Deserialize<'de> for StrictJson {
                 E: serde::de::Error,
             {
                 Number::from_f64(value)
-                    .map(StrictJson::Number)
+                    .map(|number| StrictJson(Value::Number(number)))
                     .ok_or_else(|| E::custom("non-finite JSON number"))
             }
 
@@ -920,14 +901,14 @@ impl<'de> Deserialize<'de> for StrictJson {
             where
                 E: serde::de::Error,
             {
-                Ok(StrictJson::String(value.to_owned()))
+                Ok(StrictJson(Value::String(value.to_owned())))
             }
 
             fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                Ok(StrictJson::String(value))
+                Ok(StrictJson(Value::String(value)))
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
@@ -936,23 +917,23 @@ impl<'de> Deserialize<'de> for StrictJson {
             {
                 let mut values = Vec::new();
                 while let Some(value) = seq.next_element::<StrictJson>()? {
-                    values.push(value);
+                    values.push(value.into_value());
                 }
-                Ok(StrictJson::Array(values))
+                Ok(StrictJson(Value::Array(values)))
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
             where
                 A: serde::de::MapAccess<'de>,
             {
-                let mut values = BTreeMap::new();
+                let mut values = Map::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if values.contains_key(&key) {
                         return Err(serde::de::Error::custom("duplicate object key"));
                     }
-                    values.insert(key, map.next_value::<StrictJson>()?);
+                    values.insert(key, map.next_value::<StrictJson>()?.into_value());
                 }
-                Ok(StrictJson::Object(values))
+                Ok(StrictJson(Value::Object(values)))
             }
         }
 
@@ -1164,6 +1145,16 @@ struct Sidecar {
     frames: Receiver<FrameMessage>,
 }
 
+#[derive(Serialize)]
+struct SidecarRequest<'a> {
+    id: &'a str,
+    method: &'a str,
+    payload: &'a Value,
+    protocol: &'static str,
+    #[serde(rename = "type")]
+    message_type: &'static str,
+}
+
 fn sidecar_forwarded_env_keys() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
@@ -1362,14 +1353,13 @@ impl Sidecar {
         Ok(sidecar)
     }
 
-    fn write_json_until(
+    fn write_json_until<T: Serialize + ?Sized>(
         &mut self,
-        value: &Value,
+        value: &T,
         deadline: Instant,
         timeout_code: &'static str,
     ) -> Result<(), BridgeFault> {
-        let payload = serde_json::to_vec(value).map_err(|_| BridgeFault("DF629"))?;
-        let frame = encode_frame(&payload).map_err(BridgeFault)?;
+        let frame = encode_json_frame(value)?;
         let (done, result) = mpsc::sync_channel(1);
         let sent = if Instant::now() >= deadline {
             Err(BridgeFault(timeout_code))
@@ -1441,13 +1431,13 @@ impl Sidecar {
         }
         let request_id = Uuid::new_v4().to_string();
         self.write_json_until(
-            &serde_json::json!({
-                "protocol": PROTOCOL,
-                "type": "request",
-                "id": request_id,
-                "method": method,
-                "payload": payload,
-            }),
+            &SidecarRequest {
+                protocol: PROTOCOL,
+                message_type: "request",
+                id: &request_id,
+                method,
+                payload,
+            },
             deadline,
             "DF626",
         )?;
@@ -1493,13 +1483,13 @@ impl Sidecar {
     fn shutdown_until(&mut self, deadline: Instant) -> Result<(), BridgeFault> {
         let request_id = Uuid::new_v4().to_string();
         self.write_json_until(
-            &serde_json::json!({
-                "protocol": PROTOCOL,
-                "type": "request",
-                "id": request_id,
-                "method": "shutdown",
-                "payload": {},
-            }),
+            &SidecarRequest {
+                protocol: PROTOCOL,
+                message_type: "request",
+                id: &request_id,
+                method: "shutdown",
+                payload: &serde_json::json!({}),
+            },
             deadline,
             "DF628",
         )?;
@@ -1617,6 +1607,7 @@ fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, &'static str> 
     Ok(Some(payload))
 }
 
+#[cfg(test)]
 fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, &'static str> {
     if payload.is_empty() {
         return Err("DF615");
@@ -1628,6 +1619,24 @@ fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&size.to_be_bytes());
     frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+fn encode_json_frame<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, BridgeFault> {
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0; 4]);
+    let mut bounded = bounded_json::BoundedWriter::new(&mut frame, MAX_FRAME);
+    if serde_json::to_writer(&mut bounded, value).is_err() {
+        return Err(BridgeFault(if bounded.exceeded { "DF616" } else { "DF629" }));
+    }
+    let size = frame.len() - 4;
+    if size == 0 {
+        return Err(BridgeFault("DF615"));
+    }
+    if size > MAX_FRAME {
+        return Err(BridgeFault("DF616"));
+    }
+    frame[..4].copy_from_slice(&(size as u32).to_be_bytes());
     Ok(frame)
 }
 
@@ -1663,7 +1672,7 @@ fn validate_ready(payload: &[u8]) -> Result<(), BridgeFault> {
 }
 
 fn parse_response(payload: &[u8], expected_id: &str) -> Result<SidecarResponse, BridgeFault> {
-    let value = parse_strict_json(payload)?;
+    let mut value = parse_strict_json(payload)?;
     if !object_has_exact_keys(
         &value,
         &["protocol", "type", "id", "ok", "result", "diagnostics"],
@@ -1685,7 +1694,7 @@ fn parse_response(payload: &[u8], expected_id: &str) -> Result<SidecarResponse, 
         if !diagnostics.is_empty() || !value.get("result").is_some_and(Value::is_object) {
             return Err(BridgeFault("DF627"));
         }
-        return Ok(SidecarResponse::Success(value["result"].clone()));
+        return Ok(SidecarResponse::Success(value["result"].take()));
     }
     if !value.get("result").is_some_and(Value::is_null) || diagnostics.len() != 1 {
         return Err(BridgeFault("DF627"));
@@ -5090,6 +5099,11 @@ fn extract_sha256_hex(asset: &Value) -> Option<String> {
     }
 }
 
+fn safe_release_filename(name: &str) -> bool {
+    !name.is_empty() && !name.contains("..")
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
 fn select_release_asset(
     assets: &[Value],
     os: &str,
@@ -5100,7 +5114,7 @@ fn select_release_asset(
         let Some(name) = asset.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        if !safe_release_filename(name) {
             continue;
         }
         let Some(url) = asset.get("browser_download_url").and_then(Value::as_str) else {
@@ -5145,28 +5159,9 @@ fn select_release_asset(
 }
 
 fn fetch_latest_github_release() -> Result<Value, DesktopDiagnostic> {
-    let user_agent = format!("DataForge-Desktop/{}", env!("CARGO_PKG_VERSION"));
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "15",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "X-GitHub-Api-Version: 2022-11-28",
-            "-H",
-            &format!("User-Agent: {user_agent}"),
-            GITHUB_RELEASE_API_URL,
-        ])
-        .output()
+    let bytes = update_download::metadata(GITHUB_RELEASE_API_URL, update_download::MAX_METADATA_BYTES)
         .map_err(|_| DesktopDiagnostic::new("DF630"))?;
-
-    if !output.status.success() {
-        return Err(DesktopDiagnostic::new("DF630"));
-    }
-
-    serde_json::from_slice::<Value>(&output.stdout).map_err(|_| DesktopDiagnostic::new("DF630"))
+    parse_strict_json(&bytes).map_err(|_| DesktopDiagnostic::new("DF630"))
 }
 
 fn find_release_asset_url(assets: &[Value], exact_name: &str) -> Option<String> {
@@ -5290,9 +5285,7 @@ fn release_metadata_digest(
     let mut names = std::collections::HashSet::new();
     let mut digest = None;
     for asset in release.assets {
-        if asset.filename.is_empty()
-            || asset.filename.contains(['/', '\\'])
-            || asset.filename.contains("..")
+        if !safe_release_filename(&asset.filename)
             || !names.insert(asset.filename.to_ascii_lowercase())
             || asset.sha256.len() != 64
             || !asset.sha256.bytes().all(|c| c.is_ascii_hexdigit())
@@ -5312,7 +5305,7 @@ fn copy_installer_exclusively(
     asset_name: &str,
 ) -> Result<PathBuf, DesktopDiagnostic> {
     let name = Path::new(asset_name);
-    if asset_name.is_empty() || name.file_name().and_then(|part| part.to_str()) != Some(asset_name)
+    if !safe_release_filename(asset_name) || name.file_name().and_then(|part| part.to_str()) != Some(asset_name)
     {
         return Err(DesktopDiagnostic::new("DF631"));
     }
@@ -5367,10 +5360,16 @@ fn save_installer_to_downloads(src: &Path, asset_name: &str) -> Result<(), Deskt
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(&dest)
-            .status();
+        use std::os::windows::ffi::OsStrExt;
+        let path: Vec<u16> = dest.as_os_str().encode_wide().chain(Some(0)).collect();
+        let open: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+        // ShellExecute receives a filename, so profile path characters never become cmd syntax.
+        unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(), open.as_ptr(), path.as_ptr(),
+                std::ptr::null(), std::ptr::null(), 1,
+            );
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -5433,16 +5432,7 @@ impl<'a> UpdateInstallGuard<'a> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(_) => return Err(DesktopDiagnostic::new("DF631")),
         }
-        discovery::validate(&record_path, false).map_err(|_| DesktopDiagnostic::new("DF631"))?;
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let record = options
-            .open(&record_path)
+        let record = discovery::open_private_read_write(&record_path)
             .map_err(|_| DesktopDiagnostic::new("DF631"))?;
         record
             .try_lock()
@@ -5603,6 +5593,14 @@ fn install_macos_dmg_atomic(dmg_path: &Path, asset_name: &str, latest: &str, gua
 
 struct TempUpdateDir(PathBuf);
 
+impl TempUpdateDir {
+    fn new() -> Result<Self, DesktopDiagnostic> {
+        let directory = std::env::temp_dir().join(format!("dataforge-update-{}", Uuid::new_v4()));
+        discovery::prepare_directory(&directory).map_err(|_| DesktopDiagnostic::new("DF631"))?;
+        Ok(Self(directory))
+    }
+}
+
 impl Drop for TempUpdateDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -5689,45 +5687,19 @@ fn install_app_update_with_key(
         select_release_asset(assets, std::env::consts::OS, std::env::consts::ARCH)
             .ok_or_else(|| DesktopDiagnostic::new("DF631"))?;
 
-    let temp_dir = TempUpdateDir(
-        std::env::temp_dir().join(format!("dataforge-update-{}", Uuid::new_v4())),
-    );
-    fs::create_dir_all(&temp_dir.0).map_err(|_| DesktopDiagnostic::new("DF631"))?;
+    let temp_dir = TempUpdateDir::new()?;
     let downloaded_file = temp_dir.0.join(&asset_name);
-
-    let dl_status = Command::new("curl")
-        .args(["-fL", "--max-time", "180", "-o"])
-        .arg(&downloaded_file)
-        .arg(&download_url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|_| DesktopDiagnostic::new("DF631"))?;
-    if !dl_status.success() || !downloaded_file.is_file() {
-        return Err(DesktopDiagnostic::new("DF631"));
-    }
+    update_download::download(
+        &download_url, &downloaded_file, update_download::MAX_INSTALLER_BYTES, Duration::from_secs(180),
+    )?;
 
     let sums_url = find_release_asset_url(assets, "RELEASE.json")
         .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
     let sig_url = find_release_asset_url(assets, "RELEASE.json.minisig")
         .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
-    let sums_path = temp_dir.0.join("RELEASE.json");
-    let sig_path = temp_dir.0.join("RELEASE.json.minisig");
-    for (url, out_path) in [(&sums_url, &sums_path), (&sig_url, &sig_path)] {
-        let st = Command::new("curl")
-            .args(["-fL", "--max-time", "30", "-o"])
-            .arg(out_path)
-            .arg(url)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| DesktopDiagnostic::new("DF632"))?;
-        if !st.success() || !out_path.is_file() {
-            return Err(DesktopDiagnostic::new("DF632"));
-        }
-    }
-    let sums_bytes = fs::read(&sums_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
-    let sig_text = fs::read_to_string(&sig_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    let sums_bytes = update_download::metadata(&sums_url, update_download::MAX_METADATA_BYTES)?;
+    let sig_bytes = update_download::metadata(&sig_url, update_download::MAX_SIGNATURE_BYTES)?;
+    let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| DesktopDiagnostic::new("DF632"))?;
     verify_minisign_bytes(pubkey, &sums_bytes, &sig_text)?;
     let signed_hex = release_metadata_digest(
         &sums_bytes, &latest, &current, std::env::consts::OS, std::env::consts::ARCH, &asset_name,
@@ -6241,6 +6213,38 @@ mod tests {
     }
 
     #[test]
+    fn json_frames_preserve_borrowed_requests_and_exact_size_limits() {
+        let payload = serde_json::json!({"text": "Tiếng Việt\n\"", "items": [null, true, 12]});
+        let request = SidecarRequest {
+            protocol: PROTOCOL,
+            message_type: "request",
+            id: "id-1",
+            method: "plugin.invoke",
+            payload: &payload,
+        };
+        let frame = encode_json_frame(&request).unwrap();
+        let expected = serde_json::json!({
+            "protocol": PROTOCOL, "type": "request", "id": "id-1",
+            "method": "plugin.invoke", "payload": payload,
+        });
+        assert_eq!(frame, encode_frame(&serde_json::to_vec(&expected).unwrap()).unwrap());
+        let body = read_frame(&mut Cursor::new(frame)).unwrap().unwrap();
+        assert_eq!(parse_strict_json(&body).unwrap(), expected);
+
+        let at_limit = "x".repeat(MAX_FRAME - 2);
+        assert_eq!(encode_json_frame(&at_limit).unwrap().len(), MAX_FRAME + 4);
+        assert_eq!(encode_json_frame(&(at_limit + "x")).unwrap_err().0, "DF616");
+
+        struct Invalid;
+        impl Serialize for Invalid {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("cannot serialize"))
+            }
+        }
+        assert_eq!(encode_json_frame(&Invalid).unwrap_err().0, "DF629");
+    }
+
+    #[test]
     fn rejects_partial_zero_and_oversized_frames() {
         assert_eq!(read_frame(&mut Cursor::new([0, 0])).unwrap_err(), "DF615");
         assert_eq!(
@@ -6260,6 +6264,15 @@ mod tests {
             "DF627"
         );
         assert_eq!(parse_strict_json(b"{}{} ").unwrap_err().0, "DF627");
+        for invalid in [
+            r#"{"nested":[{"x":1,"\u0078":2}]}"#,
+            r#"[{"a":{"b":null,"b":false}}]"#,
+            "[1e999]",
+        ] {
+            assert_eq!(parse_strict_json(invalid.as_bytes()).unwrap_err().0, "DF627");
+        }
+        let mixed = r#"{"a":[null,true,false,-3,18446744073709551615,1.25,"Tiếng Việt",{"x":[]}],"b":{"x":2}}"#;
+        assert_eq!(parse_strict_json(mixed.as_bytes()).unwrap(), serde_json::from_str::<Value>(mixed).unwrap());
     }
 
     #[test]
@@ -6999,6 +7012,21 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn installer_names_use_the_same_portable_alphabet_as_signed_ci_inventory() {
+        for name in ["DataForge_0.4.0_x64-setup.exe", "DataForge_0.4.0_x64_en-US.msi", "DataForge_0.4.0_aarch64.dmg"] {
+            assert!(safe_release_filename(name));
+        }
+        for name in ["", "../file.msi", "file:stream.msi", "file name.msi", "file\n.msi", "file%.exe", "file&.exe"] {
+            assert!(!safe_release_filename(name));
+        }
+        // The installer opener must use a native filename API, never a command interpreter.
+        let source = include_str!("lib.rs");
+        let opener = source.split("fn save_installer_to_downloads").nth(1).unwrap().split("struct DmgMountGuard").next().unwrap();
+        assert!(opener.contains("ShellExecuteW("));
+        assert!(!opener.contains("Command::new(\"cmd\")"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn installer_copy_never_follows_an_existing_destination_symlink() {
@@ -7213,6 +7241,15 @@ mod tests {
 
         let p_wdir = classify_dropped_file_path(&weights_dir).unwrap();
         assert_eq!(p_wdir.kind, "weights");
+
+        fs::remove_file(&nested_weights).unwrap();
+        fs::write(weights_dir.join("config.json"), b"{}").unwrap();
+        fs::create_dir(weights_dir.join("nested.safetensors")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&weights_file, weights_dir.join("linked.safetensors")).unwrap();
+        assert_eq!(classify_dropped_file_path(&weights_dir).unwrap().kind, "unsupported");
+        fs::write(weights_dir.join("MODEL.SAFETENSORS"), b"w3").unwrap();
+        assert_eq!(classify_dropped_file_path(&weights_dir).unwrap().kind, "weights");
 
         let p_bad = classify_dropped_file_path(&exe_file).unwrap();
         assert_eq!(p_bad.kind, "unsupported");

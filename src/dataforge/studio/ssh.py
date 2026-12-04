@@ -202,6 +202,7 @@ def build_scp_base_args(
         str(key_path),
         "-P",
         str(host.port),
+        "-s",  # Require SFTP even on clients whose default uses a remote shell.
         "-o",
         "BatchMode=yes",
         "-o",
@@ -755,6 +756,7 @@ def run_ssh_script(
                         resolved_remote_job_dir=resolved_remote_job_dir,
                     )
                     safe_name = Path(resolved_remote).name
+                    _safe_remote_rel_path(safe_name)
                     if not safe_name or safe_name in {".", ".."}:
                         raise StudioError("DF618", f"Invalid emitted artifact filename: {raw_remote}")
                     local_path = download_dir / safe_name

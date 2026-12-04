@@ -24,6 +24,7 @@ import {
   type WorkspaceResult,
 } from "./desktopIpc";
 import { InfoPopover } from "./ContextHelp";
+import { ConfirmActionButton } from "./ConfirmActionButton";
 import { useI18n, type TranslationKey } from "./i18n";
 import {
   loadEvalDraft,
@@ -1491,14 +1492,14 @@ function ModelStudioContent({
                   : t("studio.runtimeIdle")}
               </span>
               {overview?.colab.active_runtime?.active && (
-                <button
-                  type="button"
+                <ConfirmActionButton
+                  identity={JSON.stringify([overview.colab.active_runtime.runtime_name, overview.colab.active_runtime.started_at, overview.colab.active_runtime.spec_id])}
                   className="bottom-panel-btn"
                   disabled={busy || disconnectingRuntime}
-                  onClick={() => void handleDisconnectRuntime()}
-                >
-                  {disconnectingRuntime ? t("studio.disconnecting") : t("studio.disconnectRuntime")}
-                </button>
+                  label={disconnectingRuntime ? t("studio.disconnecting") : t("studio.disconnectRuntime")}
+                  description={t("studio.confirmDisconnect", { target: overview.colab.active_runtime.spec_id || defaultSpec })}
+                  onConfirm={() => void handleDisconnectRuntime()}
+                />
               )}
             </div>
 
@@ -1645,6 +1646,9 @@ function ModelStudioContent({
                 rows={3}
                 value={sshPrivateKey}
                 placeholder={t("studio.sshKeyPlaceholder")}
+                autoComplete="off"
+                spellCheck={false}
+                autoCapitalize="off"
                 onChange={(e) => setSshPrivateKey(e.currentTarget.value)}
                 disabled={busy}
               />
@@ -1666,19 +1670,19 @@ function ModelStudioContent({
                 {t("studio.sshKeySave")}
               </button>
               {overview?.colab.ssh?.has_key && (
-                <button
-                  type="button"
+                <ConfirmActionButton
+                  identity={sshHostId.trim() || "default"}
+                  label={t("studio.sshKeyDelete")}
+                  description={t("studio.confirmKeyDelete", { target: sshHostId.trim() || "default" })}
                   className="secondary-action"
                   disabled={busy}
-                  onClick={() => void runBusy(async () => {
+                  onConfirm={() => void runBusy(async () => {
                     const slot = `ssh_key:${sshHostId.trim() || "default"}`;
                     await desktopIpc.secretsDelete(slot);
                     setSshKeyWarning(null);
                     setNotice(t("studio.sshKeyDeleted"));
                   })}
-                >
-                  {t("studio.sshKeyDelete")}
-                </button>
+                />
               )}
             </div>
             {sshKeyWarning && <div className="action-error" role="status">{sshKeyWarning}</div>}
@@ -2018,16 +2022,16 @@ function ModelStudioContent({
                     <span>− {pair.negative_response}</span>
                   </div>
                 </div>
-                <button
-                  type="button"
+                <ConfirmActionButton
+                  identity={JSON.stringify(pair)}
+                  label={t("studio.delete")}
+                  description={t("studio.confirmPairDelete", { target: pair.pair_id })}
                   className="text-action danger-action"
                   disabled={busy}
-                  onClick={() => void runBusy(async () => {
+                  onConfirm={() => void runBusy(async () => {
                     await desktopIpc.studioPairsDelete(pair.pair_id);
                   }, true)}
-                >
-                  {t("studio.delete")}
-                </button>
+                />
               </li>
             ))}
           </ul>
@@ -2174,6 +2178,8 @@ function EvalLabContent({
   onInitializeWorkspace,
 }: StudioPageProps) {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const draftWsKey = workspace?.workspaceId || "__default__";
   const mounted = useRef(false);
   useEffect(() => {
@@ -2213,6 +2219,10 @@ function EvalLabContent({
   const [streamOutputName, setStreamOutputName] = useState(() => initialDraftRef.current.streamOutputName ?? "");
   const [streamResult, setStreamResult] = useState<StudioStreamBakeResult | null>(null);
   const [streamingBusy, setStreamingBusy] = useState(false);
+  const [confirmedStreamTarget, setConfirmedStreamTarget] = useState<string | null>(null);
+  const streamTarget = JSON.stringify([streamSourcePath.trim(), streamMode, streamVectorId, streamAlpha, streamLayerScale, streamLayersText, streamSubmodules, streamOutputName.trim()]);
+  const streamConfirmed = confirmedStreamTarget === streamTarget;
+  useEffect(() => { setConfirmedStreamTarget(null); }, [streamTarget, ready]);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeCell, setActiveCell] = useState<EvalCellTab>(() => {
@@ -2303,9 +2313,9 @@ function EvalLabContent({
         return preferredRunId;
       });
     } catch {
-      if (mounted.current && !preserveError) setErrorMsg(t("common.error.action"));
+      if (mounted.current && !preserveError) setErrorMsg(tRef.current("common.error.action"));
     }
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     if (!ready) return;
@@ -2445,7 +2455,7 @@ function EvalLabContent({
   }
 
   async function runStreamSurgery() {
-    if (!streamSourcePath.trim() || streamSubmodules.length === 0 || busy || streamingBusy) return;
+    if (!ready || !streamConfirmed || !streamSourcePath.trim() || streamSubmodules.length === 0 || busy || streamingBusy) return;
     if (streamMode !== "layer_scale" && !streamVectorId) return;
     const rawTokens = streamLayersText
       .split(",")
@@ -2460,6 +2470,7 @@ function EvalLabContent({
       }
       parsedLayers.push(n);
     }
+    setConfirmedStreamTarget(null);
     setStreamingBusy(true);
     setErrorMsg(null);
     try {
@@ -2482,10 +2493,10 @@ function EvalLabContent({
     }
   }
 
-  const downloadedAdapters = finetuneRuns.filter(
+  const downloadedAdapters = useMemo(() => finetuneRuns.filter(
     (run) => Boolean(run.artifacts.adapter_zip_path) || run.status === "completed",
-  );
-  const selectableAdapters = finetuneRuns.filter((run) => Boolean(run.artifacts.adapter_zip_path));
+  ), [finetuneRuns]);
+  const selectableAdapters = useMemo(() => finetuneRuns.filter((run) => Boolean(run.artifacts.adapter_zip_path)), [finetuneRuns]);
   const selectedExportAdapter = selectableAdapters.find((run) => run.run_id === exportRunId);
   const exportIsSeq2Seq = selectedExportAdapter
     ? isSeq2SeqModelName(selectedExportAdapter.base_model)
@@ -2799,7 +2810,7 @@ function EvalLabContent({
         selectedAdapterRunId={selectedRunId}
         droppedWeightPath={droppedWeightPath}
         onOverviewChanged={refreshOverview}
-        onAdapterEdited={(id) => setSelectedRunId(id)}
+        onAdapterEdited={setSelectedRunId}
         busy={busy}
       />
       </>
@@ -2814,6 +2825,7 @@ function EvalLabContent({
         runDisabled={
           busy ||
           streamingBusy ||
+          !streamConfirmed ||
           !streamSourcePath.trim() ||
           streamSubmodules.length === 0 ||
           (streamMode !== "layer_scale" && !streamVectorId)
@@ -2937,6 +2949,11 @@ function EvalLabContent({
             ))}
           </div>
         </div>
+        <label className="studio-checkbox">
+          <input type="checkbox" checked={streamConfirmed} disabled={busy || streamingBusy}
+            onChange={(event) => setConfirmedStreamTarget(event.target.checked ? streamTarget : null)} />
+          {t("eval.confirmStreamSurgery")}
+        </label>
         {streamMode === "bias_shift" && (
           <div className="wvi-notice" data-testid="stream-bias-shift-notice">
             {t("eval.streamBiasShiftNotice")}
@@ -2949,6 +2966,7 @@ function EvalLabContent({
             disabled={
               busy ||
               streamingBusy ||
+              !streamConfirmed ||
               !streamSourcePath.trim() ||
               streamSubmodules.length === 0 ||
               (streamMode !== "layer_scale" && !streamVectorId)
@@ -3076,7 +3094,7 @@ function EvalLabContent({
       <VectorInspectorSection
         selectedVectorId={selectedVectorId}
         onOverviewChanged={refreshOverview}
-        onVectorCreated={(id) => setSelectedVectorId(id)}
+        onVectorCreated={setSelectedVectorId}
         busy={busy}
       />
 

@@ -219,24 +219,73 @@ def load_seq2seq_tokenizer(base_model_or_dir: str, src_lang: str, tgt_lang: str)
 
 def _render_extract_adapter_helper() -> str:
     return '''def extract_adapter_safe(zip_name: str, dest_dir: Path) -> Path:
+    import re
+    import stat
+    import unicodedata
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    unsafe_weights = {".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle", ".joblib", ".dill"}
+    with zipfile.ZipFile(zip_name, "r") as zf:
+        members = zf.infolist()
+        if len(members) > 10000:
+            raise RuntimeError("Adapter archive member limit exceeded")
+        names = set()
+        files = set()
+        total = 0
+        for member in members:
+            name = member.filename.replace(chr(92), "/")
+            parts = name.rstrip("/").split("/")
+            win = PureWindowsPath(name)
+            mode = member.external_attr >> 16
+            key = unicodedata.normalize("NFC", name.rstrip("/")).casefold()
+            if (win.drive or win.root or any(c in ':<>"|?*' for c in name)
+                or any(ord(c) < 32 or ord(c) == 127 for c in name)
+                or any(p in {"", ".", ".."} or p.endswith((" ", "."))
+                       or re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:[.]|$)", p, re.I) for p in parts)
+                or key in names or member.flag_bits & 1
+                or (stat.S_IFMT(mode) and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)))
+                or PurePosixPath(name).suffix.lower() in unsafe_weights):
+                raise RuntimeError("Unsafe adapter archive member")
+            names.add(key)
+            total += member.file_size
+            limit = 128 * 1024 ** 3 if name.lower().endswith(".safetensors") else 128 * 1024 ** 2
+            if not 0 <= member.file_size <= limit or total > 128 * 1024 ** 3:
+                raise RuntimeError("Adapter archive expanded byte limit exceeded")
+            if not member.is_dir():
+                files.add(name)
+        adapter_roots = [PurePosixPath(n).parent for n in files
+                         if PurePosixPath(n).name == "adapter_config.json"
+                         and any((PurePosixPath(n).parent / cand).as_posix() in files
+                                 for cand in ("adapter_model.safetensors", "adapters.safetensors"))]
+        if len(adapter_roots) != 1:
+            raise RuntimeError("Adapter requires one local safetensors checkpoint and config")
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_root = dest_dir.resolve()
     with zipfile.ZipFile(zip_name, "r") as zf:
-        for member in zf.infolist():
+        expanded = 0
+        for member in members:
             if member.is_dir():
                 continue
-            target = (dest_root / member.filename).resolve()
+            target = (dest_root / member.filename.replace(chr(92), "/")).resolve()
             if not target.is_relative_to(dest_root):
                 raise RuntimeError(f"Unsafe zip member path: {member.filename}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(member, "r") as src_f, target.open("wb") as dst_f:
-                shutil.copyfileobj(src_f, dst_f)
-    if (dest_dir / "adapter_config.json").is_file():
-        return dest_dir
-    nested = list(dest_dir.rglob("adapter_config.json"))
-    return nested[0].parent if nested else dest_dir'''
+            copied = 0
+            with zf.open(member, "r") as src_f, target.open("xb") as dst_f:
+                while True:
+                    chunk = src_f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    expanded += len(chunk)
+                    if copied > member.file_size or expanded > 128 * 1024 ** 3:
+                        raise RuntimeError("Adapter archive actual expanded byte limit exceeded")
+                    dst_f.write(chunk)
+            if copied != member.file_size:
+                raise RuntimeError("Adapter archive size mismatch")
+    return dest_dir.joinpath(*adapter_roots[0].parts)'''
 
 
 def _render_train_telemetry_callback() -> str:

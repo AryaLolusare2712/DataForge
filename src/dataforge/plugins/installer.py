@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import signal
 import shutil
 import subprocess
 import sys
@@ -11,16 +13,19 @@ import tarfile
 import tempfile
 import threading
 import time
+from functools import lru_cache
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from dataforge.security.paths import contained_destination, destination_key
 
 from .manifest import load_manifest
 from .models import PluginError, PluginManifest
 from .registry import PluginRegistry, _canonical_https_repository, _tree_sha256
+from .url_transport import PublicHttpClient
 
 if TYPE_CHECKING:
     from dataforge.desktop.capabilities import CapabilityRegistry
@@ -477,30 +482,98 @@ def _subprocess_env() -> dict[str, str]:
     }
 
 
+@lru_cache(maxsize=8)
+def _require_git_dns_pinning(git: str) -> None:
+    try:
+        result = subprocess.run([git, "help", "--config"], stdin=subprocess.DEVNULL,
+            capture_output=True, env=_subprocess_env(), timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PluginError("operation_failed") from None
+    if result.returncode or b"http.curloptResolve" not in result.stdout.splitlines():
+        raise PluginError("unavailable")
+
+
 def _git_capture(git: str, arguments: list[str], *, limit: int) -> bytes:
+    repository = Path(arguments[arguments.index("-C") + 1]) if "fetch" in arguments and "-C" in arguments else None
+    network_options = []
+    for argument in arguments:
+        if not argument.startswith("https://"):
+            continue
+        if not _canonical_https_repository(argument):
+            raise PluginError("manifest_invalid")
+        _require_git_dns_pinning(git)
+        parsed = urlsplit(argument)
+        address = PublicHttpClient()._addresses(parsed.hostname, 443, time.monotonic() + _GIT_TIMEOUT)[0]
+        address = f"[{address}]" if ":" in address else address
+        network_options.extend(["-c", f"http.curloptResolve={parsed.hostname}:443:{address}"])
     command = [
         git,
         "-c", "core.hooksPath=/dev/null",
         "-c", "credential.helper=",
         "-c", "protocol.allow=never",
         "-c", "protocol.https.allow=always",
+        "-c", "http.followRedirects=false",
+        "-c", "http.proxy=",
+        "-c", "http.sslVerify=true",
+        *network_options,
         *arguments,
     ]
+    process = None
     try:
-        result = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=_subprocess_env(),
-            timeout=_GIT_TIMEOUT,
-            check=False,
-        )
+        with tempfile.TemporaryFile() as output:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                stderr=subprocess.DEVNULL, env=_subprocess_env(), start_new_session=(os.name != "nt"))
+            deadline = time.monotonic() + _GIT_TIMEOUT
+            while process.poll() is None:
+                _check_git_repository_budget(repository)
+                if os.fstat(output.fileno()).st_size > limit or time.monotonic() >= deadline:
+                    raise PluginError("operation_failed")
+                time.sleep(0.025)
+            output.seek(0)
+            _check_git_repository_budget(repository)
+            raw = output.read(limit + 1)
+            if process.returncode != 0 or len(raw) > limit:
+                raise PluginError("operation_failed")
+            return raw
     except (OSError, subprocess.TimeoutExpired):
         raise PluginError("operation_failed") from None
-    if result.returncode != 0 or len(result.stdout) > limit:
-        raise PluginError("operation_failed")
-    return result.stdout
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                if os.name != "nt":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        process.kill()
+                else:
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        subprocess.run(
+                            ["taskkill.exe", "/F", "/T", "/PID", str(process.pid)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            check=False,
+                        )
+                    process.kill()
+            process.wait()
+
+
+def _check_git_repository_budget(repository: Path | None) -> None:
+    if repository is None:
+        return
+    count = total = 0
+    for directory, dirs, files in os.walk(repository, followlinks=False):
+        count += len(dirs) + len(files)
+        if count > _MAX_REPOSITORY_FILES:
+            raise PluginError("operation_failed")
+        for name in files:
+            try:
+                total += (Path(directory) / name).lstat().st_size
+            except FileNotFoundError:
+                continue
+            if total > _MAX_REPOSITORY_BYTES:
+                raise PluginError("operation_failed")
 
 
 def _git_archive(git: str, repository: Path, revision: str) -> Path:
@@ -536,6 +609,9 @@ def _extract_archive(archive: Path, destination: Path) -> None:
     try:
         with tarfile.open(archive, mode="r|") as stream:
             for member in stream:
+                count += 1
+                if count > _MAX_REPOSITORY_FILES:
+                    raise PluginError("manifest_invalid")
                 try:
                     key = destination_key(member.name)
                     if key in destinations:
@@ -549,7 +625,6 @@ def _extract_archive(archive: Path, destination: Path) -> None:
                     continue
                 if not member.isfile():
                     raise PluginError("manifest_invalid")
-                count += 1
                 total += member.size
                 if count > _MAX_REPOSITORY_FILES or total > _MAX_REPOSITORY_BYTES:
                     raise PluginError("manifest_invalid")

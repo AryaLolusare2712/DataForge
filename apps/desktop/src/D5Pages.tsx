@@ -165,7 +165,7 @@ export function SearchPage({ ready }: { ready: boolean }) {
   useEffect(() => {
     const requestId = ++nameSearchSequence.current;
     let active = true;
-    if (!nameQuery) {
+    if (!ready || !nameQuery) {
       lastNameQuery.current = "";
       setNameMatches(null);
       setNameCursor("");
@@ -190,7 +190,7 @@ export function SearchPage({ ready }: { ready: boolean }) {
         .finally(() => { if (active && requestId === nameSearchSequence.current) setNameSearching(false); });
     }, 220);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [nameQuery, nameCursor]);
+  }, [ready, nameQuery, nameCursor]);
 
   useEffect(() => {
     if (!listing.datasets.some((item) => item.manifestArtifactId === selected)
@@ -603,6 +603,7 @@ export function DiagnosticsPage({ backend, workspace }: { backend: BackendStatus
 
   const refreshAll = useCallback(async () => {
     if (!ready) return;
+    setConfirmFix(false); setFixAcknowledged(false);
     setLoading(true);
     try {
       const [statusResult, doctorResult, pluginResult] = await Promise.all([
@@ -658,7 +659,7 @@ export function DiagnosticsPage({ backend, workspace }: { backend: BackendStatus
   }
 
   async function applySafeFix() {
-    if (!doctor?.safeFixAvailable || !confirmFix || !fixAcknowledged) return;
+    if (!ready || loading || !doctor?.safeFixAvailable || !confirmFix || !fixAcknowledged) return;
     setLoading(true); setError(null); setConfirmFix(false); setFixAcknowledged(false);
     try {
       const result = await desktopIpc.diagnosticFixSafe(doctor.safeFixCandidateCount);

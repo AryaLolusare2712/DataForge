@@ -524,6 +524,7 @@ def _canonical_https_repository(value: str) -> bool:
         return (
             parsed.scheme == "https"
             and parsed.hostname is not None
+            and parsed.hostname.isascii()
             and parsed.hostname == parsed.hostname.lower()
             and parsed.username is None
             and parsed.password is None

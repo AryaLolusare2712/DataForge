@@ -846,7 +846,7 @@ struct LiveInner {
     split_route: Option<String>,
     auto_follow: bool,
     recent_events: VecDeque<AgentSyncEvent>,
-    subscribers: Vec<SyncSender<String>>,
+    subscribers: Vec<SyncSender<Arc<str>>>,
 }
 
 impl Default for LiveInner {
@@ -938,7 +938,7 @@ impl LiveState {
         guard.enabled && !expected.is_empty() && constant_time_eq(expected.as_bytes(), candidate.as_bytes())
     }
 
-    fn subscribe(&self) -> mpsc::Receiver<String> {
+    fn subscribe(&self) -> mpsc::Receiver<Arc<str>> {
         let (tx, rx) = mpsc::sync_channel(128);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.subscribers.push(tx);
@@ -946,14 +946,16 @@ impl LiveState {
     }
 
     fn record_and_broadcast(&self, emitter: Option<&tauri::AppHandle>, event: AgentSyncEvent) {
-        let serialized = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned());
+        let serialized: Arc<str> = serde_json::to_string(&event)
+            .unwrap_or_else(|_| "{}".to_owned())
+            .into();
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.recent_events.len() >= MAX_RECENT_EVENTS {
                 guard.recent_events.pop_front();
             }
             guard.recent_events.push_back(event.clone());
-            guard.subscribers.retain(|tx| match tx.try_send(serialized.clone()) {
+            guard.subscribers.retain(|tx| match tx.try_send(Arc::clone(&serialized)) {
                 Ok(()) | Err(TrySendError::Full(_)) => true,
                 Err(TrySendError::Disconnected(_)) => false,
             });
@@ -1402,7 +1404,7 @@ fn serve_client_stream(
 }
 
 fn forward_subscription_events(
-    rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<Arc<str>>,
     writer: &mut impl Write,
     mut disconnected: impl FnMut() -> bool,
 ) {
@@ -1500,12 +1502,10 @@ pub fn handle_live_request(request: &Value, live: &LiveState, target: &RpcTarget
     let Some(op) = request.get("op").and_then(Value::as_str) else {
         return err_reply(id, "missing op");
     };
-    let payload = request
-        .get("payload")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
+    let empty_payload = Value::Object(Map::new());
+    let payload = request.get("payload").unwrap_or(&empty_payload);
 
-    dispatch_live_op_internal(id, op, &payload, live, target)
+    dispatch_live_op_internal(id, op, payload, live, target)
 }
 
 /// Dispatch an already-authorized in-process live operation (used by the embedded UI terminal
@@ -2005,10 +2005,8 @@ fn handle_live_rpc_with_ws(
     let Some(spec) = find_method_spec(method) else {
         return err_reply(id, format!("DF619: unsupported method {method}"));
     };
-    let raw_params = payload
-        .get("payload")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
+    let empty_params = Value::Object(Map::new());
+    let raw_params = payload.get("payload").unwrap_or(&empty_params);
     let follow = payload
         .get("follow")
         .and_then(Value::as_bool)
@@ -2030,7 +2028,7 @@ fn handle_live_rpc_with_ws(
         .map(Path::to_path_buf)
         .or(top_ws)
         .or_else(|| target.active_workspace());
-    let normalized = match normalize_rpc_payload(spec, &raw_params, fallback_ws.as_deref()) {
+    let normalized = match normalize_rpc_payload(spec, raw_params, fallback_ws.as_deref()) {
         Ok(val) => val,
         Err(msg) => return err_reply(id, msg),
     };
@@ -2049,7 +2047,7 @@ fn handle_live_rpc_with_ws(
                 "route": spec.route,
                 "refreshScopes": spec.refresh_scopes,
                 "normalizedPayload": normalize_rpc_payload(
-                    spec, &redact_rpc_payload_for_preview(spec.canonical, &raw_params), fallback_ws.as_deref()
+                    spec, &redact_rpc_payload_for_preview(spec.canonical, raw_params), fallback_ws.as_deref()
                 ).expect("validated payload remains valid after redaction"),
             }),
         );
@@ -2178,31 +2176,31 @@ fn parse_step_ref_expr(expr: &str) -> Result<(usize, Vec<RefSeg<'_>>), ErrorDeta
         .unwrap_or(expr);
     let after_steps = body
         .strip_prefix("steps[")
-        .ok_or_else(|| batch_ref_err(format!("invalid reference syntax '{expr}'")))?;
+        .ok_or_else(|| batch_ref_err("invalid reference syntax"))?;
     let close = after_steps
         .find(']')
-        .ok_or_else(|| batch_ref_err(format!("missing closing ']' in '{expr}'")))?;
+        .ok_or_else(|| batch_ref_err("missing closing ']' in batch reference"))?;
     let idx_str = &after_steps[..close];
     let step_idx: usize = idx_str
         .parse()
-        .map_err(|_| batch_ref_err(format!("invalid step index '{idx_str}' in '{expr}'")))?;
+        .map_err(|_| batch_ref_err("invalid step index in batch reference"))?;
     let mut rest = &after_steps[close + 1..];
     let mut segs = Vec::new();
     while !rest.is_empty() {
         if let Some(after_dot) = rest.strip_prefix('.') {
             rest = after_dot;
             if rest.is_empty() {
-                return Err(batch_ref_err(format!("trailing '.' in '{expr}'")));
+                return Err(batch_ref_err("trailing '.' in batch reference"));
             }
             let end = rest.find(['.', '[']).unwrap_or(rest.len());
             let tok = &rest[..end];
             if tok.is_empty() {
-                return Err(batch_ref_err(format!("empty path segment in '{expr}'")));
+                return Err(batch_ref_err("empty path segment in batch reference"));
             }
             if !rest[end..].starts_with('[') && tok.chars().all(|c| c.is_ascii_digit()) {
                 let arr_idx: usize = tok
                     .parse()
-                    .map_err(|_| batch_ref_err(format!("invalid array index '{tok}' in '{expr}'")))?;
+                    .map_err(|_| batch_ref_err("invalid array index in batch reference"))?;
                 segs.push(RefSeg::Index(arr_idx));
             } else {
                 segs.push(RefSeg::Key(tok));
@@ -2211,21 +2209,21 @@ fn parse_step_ref_expr(expr: &str) -> Result<(usize, Vec<RefSeg<'_>>), ErrorDeta
         } else if let Some(after_br) = rest.strip_prefix('[') {
             let end = after_br
                 .find(']')
-                .ok_or_else(|| batch_ref_err(format!("unclosed '[' in '{expr}'")))?;
+                .ok_or_else(|| batch_ref_err("unclosed '[' in batch reference"))?;
             let idx_tok = &after_br[..end];
             let arr_idx: usize = idx_tok
                 .parse()
-                .map_err(|_| batch_ref_err(format!("invalid array index '{idx_tok}' in '{expr}'")))?;
+                .map_err(|_| batch_ref_err("invalid array index in batch reference"))?;
             segs.push(RefSeg::Index(arr_idx));
             rest = &after_br[end + 1..];
         } else {
-            return Err(batch_ref_err(format!("unexpected token near '{rest}' in '{expr}'")));
+            return Err(batch_ref_err("unexpected token in batch reference"));
         }
     }
     Ok((step_idx, segs))
 }
 
-fn lookup_step_ref(expr: &str, prior_results: &[Value]) -> Result<Value, ErrorDetail> {
+fn lookup_step_ref<'a>(expr: &str, prior_results: &'a [Value]) -> Result<&'a Value, ErrorDetail> {
     let (step_idx, segs) = parse_step_ref_expr(expr)?;
     let step_reply = prior_results
         .get(step_idx)
@@ -2246,24 +2244,22 @@ fn lookup_step_ref(expr: &str, prior_results: &[Value]) -> Result<Value, ErrorDe
         cur = match seg {
             RefSeg::Key(k) => cur
                 .get(k)
-                .ok_or_else(|| batch_ref_err(format!("missing field '{k}' in step {step_idx} via '{expr}'")))?,
+                .ok_or_else(|| batch_ref_err(format!("missing field in step {step_idx}")))?,
             RefSeg::Index(i) => cur
                 .as_array()
                 .and_then(|a| a.get(i))
-                .ok_or_else(|| batch_ref_err(format!("missing index [{i}] in step {step_idx} via '{expr}'")))?,
+                .ok_or_else(|| batch_ref_err(format!("missing array index in step {step_idx}")))?,
         };
     }
-    Ok(cur.clone())
+    Ok(cur)
 }
 
-fn value_to_scalar_str(val: &Value, expr: &str) -> Result<String, ErrorDetail> {
+fn value_to_scalar_str(val: &Value) -> Result<std::borrow::Cow<'_, str>, ErrorDetail> {
     match val {
-        Value::String(s) => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
-        Value::Bool(b) => Ok(if *b { "true" } else { "false" }.to_owned()),
-        _ => Err(batch_ref_err(format!(
-            "cannot interpolate non-scalar value from '{expr}' into string template"
-        ))),
+        Value::String(s) => Ok(std::borrow::Cow::Borrowed(s)),
+        Value::Number(n) => Ok(std::borrow::Cow::Owned(n.to_string())),
+        Value::Bool(b) => Ok(std::borrow::Cow::Borrowed(if *b { "true" } else { "false" })),
+        _ => Err(batch_ref_err("cannot interpolate non-scalar value into string template")),
     }
 }
 
@@ -2319,10 +2315,33 @@ fn scan_bare_step_ref_end(s: &str, start_after_dollar: usize) -> usize {
     pos
 }
 
+fn batch_size_error() -> ErrorDetail {
+    batch_ref_err("resolved batch payload exceeds 1 MiB")
+}
+
+fn charge_batch_bytes(count: usize, remaining: &mut usize) -> Result<(), ErrorDetail> {
+    *remaining = remaining.checked_sub(count).ok_or_else(batch_size_error)?;
+    Ok(())
+}
+
+fn charge_batch_value(value: &Value, remaining: &mut usize) -> Result<(), ErrorDetail> {
+    let mut writer = crate::bounded_json::BoundedWriter::new(std::io::sink(), *remaining);
+    serde_json::to_writer(&mut writer, value).map_err(|_| batch_size_error())?;
+    *remaining = writer.remaining();
+    Ok(())
+}
+
+fn append_batch_text(out: &mut String, text: &str, remaining: usize) -> Result<(), ErrorDetail> {
+    if out.len().saturating_add(text.len()) > remaining { return Err(batch_size_error()); }
+    out.push_str(text);
+    Ok(())
+}
+
 fn resolve_batch_refs_inner(
     value: &Value,
     prior_results: &[Value],
     depth: usize,
+    remaining: &mut usize,
 ) -> Result<Value, ErrorDetail> {
     if depth > 32 {
         return Err(batch_ref_err("batch reference nesting exceeded maximum depth (32)"));
@@ -2331,9 +2350,12 @@ fn resolve_batch_refs_inner(
         Value::String(s) => {
             let trimmed = s.trim();
             if is_standalone_step_ref(trimmed) {
-                return lookup_step_ref(trimmed, prior_results);
+                let referenced = lookup_step_ref(trimmed, prior_results)?;
+                charge_batch_value(referenced, remaining)?;
+                return Ok(referenced.clone());
             }
             if !s.contains("${steps[") && !s.contains("$steps[") {
+                charge_batch_value(value, remaining)?;
                 return Ok(Value::String(s.clone()));
             }
             let mut out = String::with_capacity(s.len());
@@ -2346,50 +2368,59 @@ fn resolve_batch_refs_inner(
                         .ok_or_else(|| batch_ref_err("unclosed '${steps[...}' template"))?;
                     let expr = &tail[..=close];
                     let resolved = lookup_step_ref(expr, prior_results)?;
-                    out.push_str(&value_to_scalar_str(&resolved, expr)?);
+                    append_batch_text(&mut out, &value_to_scalar_str(resolved)?, *remaining)?;
                     i += close + 1;
                 } else if tail.starts_with("$steps[") {
                     let end = scan_bare_step_ref_end(s, i + 1);
                     if end > i + 1 {
                         let expr = &s[i..end];
                         let resolved = lookup_step_ref(expr, prior_results)?;
-                        out.push_str(&value_to_scalar_str(&resolved, expr)?);
+                        append_batch_text(&mut out, &value_to_scalar_str(resolved)?, *remaining)?;
                         i = end;
                     } else {
-                        return Err(batch_ref_err(format!(
-                            "malformed batch reference near '{}'",
-                            tail.chars().take(32).collect::<String>()
-                        )));
+                        return Err(batch_ref_err("malformed batch reference"));
                     }
                 } else if let Some(ch) = tail.chars().next() {
+                    if out.len().saturating_add(ch.len_utf8()) > *remaining {
+                        return Err(batch_size_error());
+                    }
                     out.push(ch);
                     i += ch.len_utf8();
                 } else {
                     break;
                 }
             }
-            Ok(Value::String(out))
+            let result = Value::String(out);
+            charge_batch_value(&result, remaining)?;
+            Ok(result)
         }
         Value::Array(arr) => {
+            charge_batch_bytes(arr.len().saturating_add(2), remaining)?;
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                out.push(resolve_batch_refs_inner(item, prior_results, depth + 1)?);
+                out.push(resolve_batch_refs_inner(item, prior_results, depth + 1, remaining)?);
             }
             Ok(Value::Array(out))
         }
         Value::Object(map) => {
+            charge_batch_bytes(map.len().saturating_mul(2).saturating_add(2), remaining)?;
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), resolve_batch_refs_inner(v, prior_results, depth + 1)?);
+                charge_batch_value(&Value::String(k.clone()), remaining)?;
+                out.insert(k.clone(), resolve_batch_refs_inner(v, prior_results, depth + 1, remaining)?);
             }
             Ok(Value::Object(out))
         }
-        _ => Ok(value.clone()),
+        _ => {
+            charge_batch_value(value, remaining)?;
+            Ok(value.clone())
+        }
     }
 }
 
 pub fn resolve_batch_refs(value: &Value, prior_results: &[Value]) -> Result<Value, ErrorDetail> {
-    resolve_batch_refs_inner(value, prior_results, 0)
+    let mut remaining = MAX_LIVE_LINE_BYTES;
+    resolve_batch_refs_inner(value, prior_results, 0, &mut remaining)
 }
 
 fn handle_live_batch(id: Value, payload: &Value, live: &LiveState, target: &RpcTarget<'_>) -> Value {
@@ -2717,23 +2748,21 @@ pub fn normalize_rpc_payload(
     // Coerce scalar JSON numbers/booleans (or arrays for structured sidecar fields) into strings
     // expected by `dataforge.desktop.v1`, keeping `plugin.invoke.payload` as a JSON object and
     // `workspace.check.workspace == null` as null.
-    let keys: Vec<String> = map.keys().cloned().collect();
-    for key in keys {
+    for (key, val) in &mut map {
         if spec.canonical == "plugin.invoke" && key == "payload" {
             continue;
         }
-        if spec.canonical == "workspace.check" && key == "workspace" && map[&key].is_null() {
+        if spec.canonical == "workspace.check" && key == "workspace" && val.is_null() {
             continue;
         }
-        let val = map.get(&key).cloned().unwrap_or(Value::Null);
-        let coerced = match val {
-            Value::String(s) => Value::String(s),
-            Value::Bool(b) => Value::String(if b { "true".to_owned() } else { "false".to_owned() }),
-            Value::Number(n) => Value::String(n.to_string()),
-            Value::Null => Value::String(String::new()),
-            Value::Array(_) | Value::Object(_) => Value::String(val.to_string()),
+        let text = match val {
+            Value::String(_) => continue,
+            Value::Bool(b) => if *b { "true".to_owned() } else { "false".to_owned() },
+            Value::Number(n) => n.to_string(),
+            Value::Null => String::new(),
+            Value::Array(_) | Value::Object(_) => val.to_string(),
         };
-        map.insert(key, coerced);
+        *val = Value::String(text);
     }
 
     Ok(Value::Object(map))
@@ -3168,6 +3197,83 @@ mod tests {
     }
 
     #[test]
+    fn batch_expansion_shares_a_byte_budget_before_cloning_or_appending() {
+        let prior = vec![serde_json::json!({"ok": true, "result": {"text": "a".repeat(512 * 1024)}})];
+        assert!(resolve_batch_refs(&serde_json::json!("$steps[0].text"), &prior).is_ok());
+        for template in [
+            serde_json::json!("${steps[0].text}${steps[0].text}"),
+            serde_json::json!(["$steps[0].text", "$steps[0].text"]),
+            serde_json::json!({"a": "$steps[0].text", "b": "$steps[0].text"}),
+        ] {
+            let error = resolve_batch_refs(&template, &prior).unwrap_err();
+            assert_eq!(error.code, "DF_BATCH_REF");
+            assert!(error.message.contains("exceeds 1 MiB"));
+        }
+        let escaped = vec![serde_json::json!({"ok": true, "result": "\n".repeat(600_000)})];
+        assert!(resolve_batch_refs(&serde_json::json!("$steps[0]"), &escaped).is_err());
+    }
+
+    #[test]
+    fn failed_batch_references_never_echo_credential_bearing_input() {
+        let prior = vec![serde_json::json!({"ok": true, "result": {"items": []}})];
+        for template in [
+            "prefix $steps[SYNTHETIC_CREDENTIAL",
+            "${steps[SYNTHETIC_CREDENTIAL]}",
+            "${steps[0].SYNTHETIC_CREDENTIAL}",
+            "${steps[0].items[SYNTHETIC_CREDENTIAL]}",
+            "${steps[0].items[999].SYNTHETIC_CREDENTIAL}",
+        ] {
+            let error = resolve_batch_refs(&serde_json::json!(template), &prior).unwrap_err();
+            assert_eq!(error.code, "DF_BATCH_REF");
+            assert!(!serde_json::to_string(&error).unwrap().contains("SYNTHETIC_CREDENTIAL"));
+        }
+    }
+
+    #[test]
+    fn broadcasts_share_bytes_and_keep_full_queues_and_history_bounded() {
+        let live = LiveState::default();
+        let first = live.subscribe();
+        let second = live.subscribe();
+        let event: AgentSyncEvent = serde_json::from_value(serde_json::json!({
+            "opId": "test", "phase": "completed", "actor": "agent",
+            "method": "live.ui.navigate", "summary": "Tiếng Việt", "timestamp": "now",
+        })).unwrap();
+        live.record_and_broadcast(None, event.clone());
+        let first_bytes = first.try_recv().unwrap();
+        let second_bytes = second.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&first_bytes, &second_bytes));
+        assert_eq!(serde_json::from_str::<AgentSyncEvent>(&first_bytes).unwrap(), event);
+
+        drop(second);
+        for _ in 0..130 {
+            live.record_and_broadcast(None, event.clone());
+        }
+        let inner = live.inner.lock().unwrap();
+        assert_eq!(inner.subscribers.len(), 1);
+        assert_eq!(inner.recent_events.len(), MAX_RECENT_EVENTS);
+        assert_eq!(first.try_iter().count(), 128);
+    }
+
+    #[test]
+    fn normalization_preserves_input_and_structured_plugin_payloads() {
+        let raw = serde_json::json!({
+            "text": "unchanged", "flag": false, "number": 12, "nothing": null,
+            "items": [{"name": "Tiếng Việt"}], "object": {"a": true},
+        });
+        let normalized = normalize_rpc_payload(find_method_spec("profile.list").unwrap(), &raw, None).unwrap();
+        assert_eq!(normalized, serde_json::json!({
+            "text": "unchanged", "flag": "false", "number": "12", "nothing": "",
+            "items": "[{\"name\":\"Tiếng Việt\"}]", "object": "{\"a\":true}", "suffix": ".txt",
+        }));
+        assert_eq!(raw["flag"], false);
+        assert!(raw["items"].is_array());
+        let plugin = serde_json::json!({"plugin_id": "test", "payload": raw});
+        let normalized = normalize_rpc_payload(find_method_spec("plugin.invoke").unwrap(), &plugin, Some(Path::new("/tmp/ws"))).unwrap();
+        assert_eq!(normalized["payload"], plugin["payload"]);
+        assert!(normalized.get("workspace").is_none());
+    }
+
+    #[test]
     fn idle_disconnected_subscription_releases_client_capacity_without_events() {
         let live = LiveState::default();
         let guard = ClientGuard::acquire(&live.active_clients, MAX_LIVE_CLIENTS).unwrap();
@@ -3182,7 +3288,7 @@ mod tests {
         // Keep the broadcaster alive and silent, as in the leaking watcher case.
         finished.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(live.active_clients.load(Ordering::SeqCst), 0);
-        assert!(sender.send("event".to_owned()).is_err());
+        assert!(sender.send(Arc::from("event")).is_err());
     }
 
     #[test]

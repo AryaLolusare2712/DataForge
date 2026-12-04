@@ -135,11 +135,14 @@ def _decode_float_slice(raw: bytes | bytearray | memoryview, dtype: str) -> list
         return list(struct.unpack(f"<{count}e", raw[: count * 2]))
     if dtype == "BF16":
         count = len(raw) // 2
-        arr_u16 = array.array("H")
-        arr_u16.frombytes(raw[: count * 2])
+        # BF16 is the upper half of an IEEE float32; expand bytes in bulk.
+        expanded = array.array("f", [0.0]) * count
+        view = memoryview(expanded).cast("B")
+        view[2::4] = raw[: count * 2 : 2]
+        view[3::4] = raw[1 : count * 2 : 2]
         if sys.byteorder != "little":
-            arr_u16.byteswap()
-        return [_bf16_u16_to_float(u) for u in arr_u16]
+            expanded.byteswap()
+        return list(expanded)
     if dtype == "F64":
         arr_d = array.array("d")
         arr_d.frombytes(raw)

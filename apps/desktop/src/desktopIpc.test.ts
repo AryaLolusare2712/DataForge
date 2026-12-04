@@ -434,7 +434,7 @@ describe("typed desktop IPC client", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("studio_run_cancel", { runId: "ft-1" });
   });
 
-  it("maps Hugging Face Hub IPC commands and injects PUSH_HUGGINGFACE_HUB confirmation", async () => {
+  it("maps Hugging Face Hub IPC commands with explicit PUSH_HUGGINGFACE_HUB confirmation", async () => {
     invokeMock
       .mockResolvedValueOnce({ authenticated: true, username: "alice", pulled_models: [], pulled_datasets: [], push_history: [] })
       .mockResolvedValueOnce({ authenticated: true, token_masked: "hf_****...1234" })
@@ -465,6 +465,7 @@ describe("typed desktop IPC client", () => {
     });
 
     await desktopIpc.studioHfPush({
+      confirmation: "PUSH_HUGGINGFACE_HUB",
       repoId: "alice/lora",
       artifactKind: "lora_adapter",
       runId: "ft-1",

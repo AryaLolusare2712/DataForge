@@ -292,8 +292,14 @@ export function BottomPanel({
     });
   }, [entries, outputChannel, outputLevel, outputQuery]);
 
-  useEffect(() => subscribeOutput(setEntries), []);
-  useEffect(() => subscribeCliFeed(setCliEntries), []);
+  useEffect(() => {
+    if (!open) return;
+    const unsubscribeOutput = subscribeOutput(setEntries);
+    const unsubscribeCliFeed = subscribeCliFeed(setCliEntries);
+    setEntries(getOutputEntries());
+    setCliEntries(getCliFeed());
+    return () => { unsubscribeOutput(); unsubscribeCliFeed(); };
+  }, [open]);
 
   useEffect(() => {
     if (open && activeTab === "terminal") {
@@ -358,40 +364,52 @@ export function BottomPanel({
   );
 
   const subtabSequence = useRef(0);
-  const refreshActiveSubtab = useCallback(async () => {
+  const subtabFlight = useRef<Promise<void> | null>(null);
+  const refreshActiveSubtab = useCallback(async function refreshActiveSubtab(): Promise<void> {
     const requestId = ++subtabSequence.current;
-    if (!open || !workspaceReady) return;
-    if (activeTab === "jobs") {
-      setLoadingSubtab(true);
-      try {
-        const res = await desktopIpc.studioRunsList();
-        if (requestId === subtabSequence.current) setStudioRuns(Array.isArray(res.runs) ? res.runs : []);
-      } catch {
-        if (requestId === subtabSequence.current) setStudioRuns([]);
-      } finally {
-        if (requestId === subtabSequence.current) setLoadingSubtab(false);
-      }
-    } else if (activeTab === "qa") {
-      setLoadingSubtab(true);
-      try {
-        const res = await desktopIpc.listReviews("OPEN", "10", "");
-        if (requestId === subtabSequence.current) setQaItems(Array.isArray(res.items) ? res.items : []);
-      } catch {
-        if (requestId === subtabSequence.current) setQaItems([]);
-      } finally {
-        if (requestId === subtabSequence.current) setLoadingSubtab(false);
-      }
+    if (!open || !workspaceReady || (activeTab !== "jobs" && activeTab !== "qa")) return;
+    if (subtabFlight.current) {
+      await subtabFlight.current;
+      // Keep one trailing refresh so events during a request cannot be lost.
+      if (requestId === subtabSequence.current) await refreshActiveSubtab();
+      return;
     }
+    const promise = (async () => {
+      if (activeTab === "jobs") {
+        setLoadingSubtab(true);
+        try {
+          const res = await desktopIpc.studioRunsList();
+          if (requestId === subtabSequence.current) setStudioRuns(Array.isArray(res.runs) ? res.runs : []);
+        } catch {
+          if (requestId === subtabSequence.current) setStudioRuns([]);
+        } finally {
+          if (requestId === subtabSequence.current) setLoadingSubtab(false);
+        }
+      } else if (activeTab === "qa") {
+        setLoadingSubtab(true);
+        try {
+          const res = await desktopIpc.listReviews("OPEN", "10", "");
+          if (requestId === subtabSequence.current) setQaItems(Array.isArray(res.items) ? res.items : []);
+        } catch {
+          if (requestId === subtabSequence.current) setQaItems([]);
+        } finally {
+          if (requestId === subtabSequence.current) setLoadingSubtab(false);
+        }
+      }
+    })();
+    subtabFlight.current = promise;
+    try { await promise; }
+    finally { if (subtabFlight.current === promise) subtabFlight.current = null; }
   }, [open, activeTab, workspaceReady]);
 
   useEffect(() => {
     setLoadingSubtab(false);
     void refreshActiveSubtab();
-    return () => { subtabSequence.current += 1; };
+    return () => { subtabSequence.current += 1; subtabFlight.current = null; };
   }, [refreshActiveSubtab]);
 
   useEffect(() => {
-    if (!open || !workspaceReady) return;
+    if (!open || !workspaceReady || (activeTab !== "jobs" && activeTab !== "qa")) return;
     return subscribeRefreshScopes(activeTab === "qa" ? ["review", "workspace"] : ["jobs", "studio", "workspace"], () => { void refreshActiveSubtab(); });
   }, [open, workspaceReady, activeTab, refreshActiveSubtab]);
 

@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -2358,6 +2359,15 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
+#[derive(Serialize)]
+struct LiveRequest<'a> {
+    id: String,
+    op: &'a str,
+    payload: &'a Value,
+    protocol: &'static str,
+    token: &'a str,
+}
+
 impl LiveConn {
     fn connect(opts: &CliGlobalOpts, allow_launch: bool) -> Result<Self, ErrorDetail> {
         Self::connect_until(opts, allow_launch, Instant::now() + Duration::from_secs(opts.timeout_s.unwrap_or(910)))
@@ -2420,13 +2430,13 @@ impl LiveConn {
     }
 
     fn request(&mut self, op: &str, payload: Value) -> Result<Value, ErrorDetail> {
-        let req = serde_json::json!({
-            "protocol": LIVE_PROTOCOL,
-            "id": Uuid::new_v4().to_string(),
-            "token": self.token,
-            "op": op,
-            "payload": payload,
-        });
+        let req = LiveRequest {
+            id: Uuid::new_v4().to_string(),
+            op,
+            payload: &payload,
+            protocol: LIVE_PROTOCOL,
+            token: &self.token,
+        };
         let encoded = serde_json::to_vec(&req).map_err(|e| classify_error(&format!("encode error: {e}")))?;
         let mut framed = encoded;
         framed.push(b'\n');
@@ -2449,16 +2459,16 @@ impl LiveConn {
         if line.trim().is_empty() {
             return Err(classify_error("empty response from DataForge Live IPC"));
         }
-        let resp: Value =
+        let mut resp: Value =
             serde_json::from_str(line.trim()).map_err(|e| classify_error(&format!("invalid JSON response: {e}")))?;
         deadline_remaining(self.deadline)?;
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-            let result = resp.get("result").cloned().unwrap_or(Value::Null);
+            let result = resp.get_mut("result").map(Value::take).unwrap_or(Value::Null);
             deadline_remaining(self.deadline)?;
             Ok(result)
         } else {
-            if let Some(detail_val) = resp.get("errorDetail") {
-                if let Ok(detail) = serde_json::from_value::<ErrorDetail>(detail_val.clone()) {
+            if let Some(detail_val) = resp.get_mut("errorDetail") {
+                if let Ok(detail) = serde_json::from_value::<ErrorDetail>(detail_val.take()) {
                     return Err(detail);
                 }
             }
@@ -3198,8 +3208,8 @@ fn utf8_prefix_str(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn bound_value_to_max_bytes(val: Value, max_b: usize) -> Value {
-    let rendered = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_owned());
+fn bound_value_to_max_bytes(val: Cow<'_, Value>, max_b: usize) -> Cow<'_, Value> {
+    let rendered = serde_json::to_string(val.as_ref()).unwrap_or_else(|_| "null".to_owned());
     let orig_len = rendered.len();
     if orig_len <= max_b {
         return val;
@@ -3218,11 +3228,11 @@ fn bound_value_to_max_bytes(val: Value, max_b: usize) -> Value {
 
     let empty_env = make_envelope(0);
     if serde_json::to_string(&empty_env).map(|s| s.len()).unwrap_or(usize::MAX) > max_b {
-        return serde_json::json!({
+        return Cow::Owned(serde_json::json!({
             "_truncated": true,
             "_originalBytes": orig_len,
             "_maxBytes": max_b,
-        });
+        }));
     }
 
     let mut lo = 0_usize;
@@ -3241,22 +3251,22 @@ fn bound_value_to_max_bytes(val: Value, max_b: usize) -> Value {
             hi = mid - 1;
         }
     }
-    best
+    Cow::Owned(best)
 }
 
-fn apply_output_filters(val: &Value, opts: &CliGlobalOpts) -> Value {
+fn apply_output_filters<'a>(val: &'a Value, opts: &CliGlobalOpts) -> Cow<'a, Value> {
     let mut cur = if opts.summary {
-        summarize_value(val)
+        Cow::Owned(summarize_value(val))
     } else {
-        val.clone()
+        Cow::Borrowed(val)
     };
 
     if let Some(lim) = opts.limit {
-        cur = apply_limit_to_value(&cur, lim);
+        cur = Cow::Owned(apply_limit_to_value(&cur, lim));
     }
 
     if !opts.fields.is_empty() {
-        cur = apply_fields_projection(&cur, &opts.fields);
+        cur = Cow::Owned(apply_fields_projection(&cur, &opts.fields));
     }
 
     if let Some(max_b) = opts.max_bytes {
@@ -3546,7 +3556,7 @@ fn execute_wait_embedded(
                     method: poll_method.to_owned(),
                     duration_ms: start.elapsed().as_millis() as u64,
                     output,
-                    data: filtered,
+                    data: filtered.into_owned(),
                 };
             }
             Ok((WaitOutcome::Pending(status), _)) => {
@@ -3645,7 +3655,7 @@ fn maybe_complete_embedded_rpc_wait(
                     method: method.to_owned(),
                     duration_ms: start.elapsed().as_millis() as u64,
                     output: format_embedded_json(&filtered, opts.compact),
-                    data: filtered,
+                    data: filtered.into_owned(),
                 });
             }
         }
@@ -3788,7 +3798,7 @@ fn run_embedded_single(
                 } else {
                     format!("dataforge {} ({})", env!("CARGO_PKG_VERSION"), LIVE_PROTOCOL)
                 },
-                data: filtered,
+                data: filtered.into_owned(),
             };
         }
         "agent-brief" => {
@@ -3817,7 +3827,7 @@ fn run_embedded_single(
                     method: "agent-brief".to_owned(),
                     duration_ms: start.elapsed().as_millis() as u64,
                     output: format_embedded_json(&filtered, opts.compact),
-                    data: filtered,
+                    data: filtered.into_owned(),
                 };
             }
             return CliCommandRunResult {
@@ -4086,7 +4096,7 @@ fn run_embedded_single(
     let (data, output, exit_code) = if ok {
         let filtered = apply_output_filters(&raw_data, &opts);
         let out = format_embedded_json(&filtered, opts.compact);
-        (filtered, out, 0)
+        (filtered.into_owned(), out, 0)
     } else if batch_failed {
         let code = first_batch_failure_exit_code(&raw_data);
         let out = format_embedded_json(&raw_data, opts.compact);
@@ -4425,6 +4435,20 @@ mod tests {
             "unrelated executable"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_requests_serialize_borrowed_payloads_without_wire_changes() {
+        let payload = serde_json::json!({"nested": [true, null, "Tiếng Việt\n\""], "blob": "x".repeat(100_000)});
+        let request = LiveRequest {
+            id: "id-1".to_owned(), op: "live.rpc", payload: &payload,
+            protocol: LIVE_PROTOCOL, token: "test-token",
+        };
+        let expected = serde_json::json!({
+            "id": "id-1", "op": "live.rpc", "payload": payload,
+            "protocol": LIVE_PROTOCOL, "token": "test-token",
+        });
+        assert_eq!(serde_json::to_vec(&request).unwrap(), serde_json::to_vec(&expected).unwrap());
     }
 
     #[test]
@@ -4787,6 +4811,34 @@ mod tests {
             }
             _ => panic!("expected Rpc"),
         }
+    }
+
+    #[test]
+    fn output_filters_borrow_unmodified_results_and_preserve_filter_order() {
+        let sample = serde_json::json!({
+            "rows": [{"id": 1, "blob": "x".repeat(100_000)}, {"id": 2}],
+            "_truncated": "existing metadata",
+        });
+        let mut opts = CliGlobalOpts::default();
+        assert!(matches!(apply_output_filters(&sample, &opts), Cow::Borrowed(v) if std::ptr::eq(v, &sample)));
+        opts.max_bytes = Some(200_000);
+        assert!(matches!(apply_output_filters(&sample, &opts), Cow::Borrowed(_)));
+
+        opts.max_bytes = None;
+        opts.limit = Some(1);
+        opts.fields = vec!["rows.id".to_owned(), "_truncated.rows.total".to_owned()];
+        let projected = apply_output_filters(&sample, &opts);
+        assert_eq!(projected.as_ref(), &serde_json::json!({
+            "rows": [{"id": 1}], "_truncated": {"rows": {"total": 2}},
+        }));
+        assert_eq!(sample["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(sample["_truncated"], "existing metadata");
+
+        opts.summary = true;
+        opts.fields = vec!["rowsCount".to_owned(), "rowsPreview.id".to_owned()];
+        assert_eq!(apply_output_filters(&sample, &opts).as_ref(), &serde_json::json!({
+            "rowsCount": 2, "rowsPreview": [{"id": 1}],
+        }));
     }
 
     #[test]

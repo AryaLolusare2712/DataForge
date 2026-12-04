@@ -3,8 +3,12 @@ require "digest"
 require "fileutils"
 require "open3"
 require "tmpdir"
+require "stringio"
 
 module ReleaseArtifacts
+  MAX_INSTALLER_BYTES = 1024 * 1024 * 1024
+  MAX_ARTIFACT_BYTES = 2 * MAX_INSTALLER_BYTES
+  MAX_MANIFEST_BYTES = 64 * 1024
   INVENTORY = {
     "macos" => ["aarch64", %w[.dmg], %w[aarch64 arm64]],
     "windows" => ["x86_64", %w[.exe .msi], %w[x64 x86_64]],
@@ -46,30 +50,71 @@ module ReleaseArtifacts
   end
 
   # Inspect the complete ZIP directory before extracting anything; do not merge artifacts.
-  def self.extract(archive, destination)
+  def self.extract(archive, destination, max_file_bytes: MAX_INSTALLER_BYTES, max_total_bytes: MAX_ARTIFACT_BYTES)
     script = <<~'PY'
       import pathlib, stat, sys, zipfile
+      max_file, max_total = int(sys.argv[3]), int(sys.argv[4])
+      def require(condition, message):
+          if not condition:
+              raise ValueError(message)
       with zipfile.ZipFile(sys.argv[1]) as z:
           entries = z.infolist()
           names = [e.filename for e in entries]
-          assert len(names) == len(set(n.casefold() for n in names)), 'duplicate ZIP paths/basenames'
+          require(1 <= len(entries) <= 3, 'wrong ZIP entry count')
+          require(len(names) == len(set(n.casefold() for n in names)), 'duplicate ZIP paths/basenames')
+          require(sum(e.file_size for e in entries) <= max_total, 'ZIP total exceeds size limit')
           for e in entries:
-              assert e.filename and '/' not in e.filename and '\\' not in e.filename and '..' not in e.filename, 'unsafe ZIP path'
-              assert not e.is_dir() and stat.S_IFMT(e.external_attr >> 16) in (0, stat.S_IFREG), 'non-file ZIP entry'
+              require(e.filename and '/' not in e.filename and '\\' not in e.filename and '..' not in e.filename, 'unsafe ZIP path')
+              require(not e.is_dir() and stat.S_IFMT(e.external_attr >> 16) in (0, stat.S_IFREG), 'non-file ZIP entry')
+              limit = min(max_file, 64 * 1024) if e.filename == 'INSTALLERS.json' else max_file
+              require(e.file_size <= limit, 'ZIP member exceeds size limit')
+              require(e.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), 'unexpected ZIP compression')
+              require(not e.flag_bits & 1, 'encrypted ZIP member')
           for e in entries:
               with open(pathlib.Path(sys.argv[2]) / e.filename, 'xb') as f:
                   with z.open(e) as source:
-                      import shutil
-                      shutil.copyfileobj(source, f)
+                      remaining = e.file_size
+                      while True:
+                          chunk = source.read(min(64 * 1024, remaining + 1))
+                          if not chunk:
+                              break
+                          remaining -= len(chunk)
+                          require(remaining >= 0, 'ZIP member exceeded declared size')
+                          f.write(chunk)
+                      require(remaining == 0, 'truncated ZIP member')
     PY
-    _, err, status = Open3.capture3("python3", "-c", script, archive, destination)
+    _, err, status = Open3.capture3("python3", "-c", script, archive, destination, max_file_bytes.to_s, max_total_bytes.to_s)
     raise "invalid artifact ZIP: #{err}" unless status.success?
   end
 
-  def self.gh(*args)
-    output, error, status = Open3.capture3("gh", "api", *args)
-    raise "artifact API request failed: #{error}" unless status.success?
-    output
+  def self.copy_bounded(source, destination, max_bytes)
+    total = 0
+    while (chunk = source.read(64 * 1024))
+      total += chunk.bytesize
+      raise "artifact response exceeds size limit" if total > max_bytes
+      destination.write(chunk)
+    end
+  end
+
+  def self.gh(*args, destination: nil)
+    output = destination ? File.open(destination, "wb") : StringIO.new("".b)
+    Open3.popen2("gh", "api", *args, err: File::NULL) do |input, response, process|
+      input.close
+      begin
+        copy_bounded(response, output, destination ? MAX_ARTIFACT_BYTES + MAX_MANIFEST_BYTES : 1024 * 1024)
+      rescue StandardError
+        begin
+          Process.kill("KILL", process.pid)
+        rescue Errno::ESRCH
+          # The child already exited; preserve the original validation failure.
+        end
+        raise
+      end
+      raise "artifact API request failed" unless process.value.success?
+    end
+    output.string unless destination
+  ensure
+    output&.close
   end
 
   def self.collect
@@ -93,7 +138,7 @@ module ReleaseArtifacts
         artifact.fetch("digest") == "sha256:#{digest}"
       Dir.mktmpdir("df-release-") do |tmp|
         zip = File.join(tmp, "artifact.zip")
-        File.binwrite(zip, gh("#{endpoint}/zip"))
+        gh("#{endpoint}/zip", destination: zip)
         raise "artifact archive digest mismatch" unless Digest::SHA256.file(zip).hexdigest == digest
         contents = File.join(tmp, "contents")
         Dir.mkdir(contents)

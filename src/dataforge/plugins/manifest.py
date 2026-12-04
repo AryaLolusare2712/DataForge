@@ -4,6 +4,7 @@ import re
 import tomllib
 from pathlib import Path
 
+from dataforge.security.paths import open_artifact_file
 from .models import (
     CAPABILITIES,
     FORBIDDEN_PERMISSIONS,
@@ -32,9 +33,12 @@ _CONSTRAINT = re.compile(r"^(>=|>|<=|<|==)(\d+\.\d+\.\d+)$")
 
 def load_manifest(path: str | Path, *, dataforge_version: str = "0.3.0") -> PluginManifest:
     try:
-        with Path(path).open("rb") as stream:
-            document = tomllib.load(stream)
-    except (OSError, tomllib.TOMLDecodeError):
+        with open_artifact_file(Path(path)) as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise PluginError("manifest_invalid")
+        document = tomllib.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
         raise PluginError("manifest_invalid") from None
     if set(document) != {"plugin"} or not isinstance(document["plugin"], dict):
         raise PluginError("manifest_invalid")

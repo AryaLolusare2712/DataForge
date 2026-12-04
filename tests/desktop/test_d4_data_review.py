@@ -814,3 +814,38 @@ def test_dataset_pages_reuse_bounded_byte_offset_cache_across_service_instances(
     assert {row["record_id"] for row in first["rows"]}.isdisjoint(row["record_id"] for row in second["rows"])
     fresh.dataset_page(manifest_artifact_id=manifest, split="train", limit="10", cursor=second["next_cursor"])
     assert len(module._PAGE_OFFSETS) <= 2
+
+
+def test_manifest_hash_and_parse_share_one_read_without_skipping_integrity_check(tmp_path, monkeypatch):
+    import dataforge.desktop.data_pages as pages
+
+    workspace, store = _workspace(tmp_path)
+    *_, exported = _dataset_fixture(workspace, store, ["A dataset sentence with enough words for validation."])
+    manifest_id = exported[-1].artifact.artifact_id
+    service = _service(workspace)
+    service.dataset_get(manifest_artifact_id=manifest_id)
+    opens = []
+    encodes = []
+    original = LocalArtifactStore.open
+    original_canonical = pages.canonical_bytes
+
+    def counted(self, ref):
+        if ref.artifact_id == manifest_id:
+            opens.append(ref.artifact_id)
+        return original(self, ref)
+
+    def encoded(value):
+        encodes.append(True)
+        return original_canonical(value)
+
+    monkeypatch.setattr(LocalArtifactStore, "open", counted)
+    monkeypatch.setattr(pages, "canonical_bytes", encoded)
+    service.dataset_get(manifest_artifact_id=manifest_id)
+    assert opens == [manifest_id]
+    assert len(encodes) == 1
+    path = store._path_for_id(manifest_id)
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"dataset", b"datasEt", 1))
+    with pytest.raises(DesktopDataError) as exc:
+        service.dataset_get(manifest_artifact_id=manifest_id)
+    assert exc.value.code == "DF477"

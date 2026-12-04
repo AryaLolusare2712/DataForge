@@ -12,12 +12,13 @@ import {
 } from "./desktopIpc";
 import { useI18n } from "./i18n";
 import { pushToast } from "./workbenchBus";
+import { redactSensitiveText } from "./cliRedaction";
 
 function formatError(err: unknown, fallback: string): string {
   if (err instanceof DesktopIpcError) {
-    return `${err.diagnostic.code}: ${err.diagnostic.summary}`;
+    return redactSensitiveText(`${err.diagnostic.code}: ${err.diagnostic.summary}`);
   }
-  if (err instanceof Error && err.message.trim()) return err.message;
+  if (err instanceof Error && err.message.trim()) return redactSensitiveText(err.message);
   return fallback;
 }
 
@@ -66,13 +67,14 @@ export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: Sear
   }, []);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready) { setTokenInput(""); return; }
     void refreshStatus(false);
   }, [ready, refreshStatus]);
 
   async function handleSaveToken() {
     const cleaned = tokenInput.trim();
     if (!cleaned) return;
+    setTokenInput("");
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -206,6 +208,8 @@ export function HuggingFaceHubSearchPullPanel({ ready, onSelectBaseModel }: Sear
             value={tokenInput}
             placeholder={status?.token_masked ? `${status.token_masked} (${status.token_backend})` : "hf_..."}
             autoComplete="off"
+            spellCheck={false}
+            disabled={busy || !ready}
             onChange={(e) => setTokenInput(e.target.value)}
           />
         </label>
@@ -425,7 +429,7 @@ export function HuggingFaceHubPushPanel({ ready, runs, vectors }: PushProps) {
   const [isPrivate, setIsPrivate] = useState(true);
   const [licenseId, setLicenseId] = useState("apache-2.0");
   const [commitMessage, setCommitMessage] = useState("");
-  const [confirmed, setConfirmed] = useState(false);
+  const [confirmedTarget, setConfirmedTarget] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pushResult, setPushResult] = useState<StudioHfPushResult | null>(null);
@@ -453,9 +457,15 @@ export function HuggingFaceHubPushPanel({ ready, runs, vectors }: PushProps) {
     ? vectors.some((vector) => vector.vector_id === vectorId)
     : matchingRuns.some((run) => run.run_id === runId));
 
+  const pushTarget = JSON.stringify([artifactKind, runId, vectorId, sourcePath.trim(), repoId.trim(), isPrivate, licenseId, commitMessage.trim()]);
+  const confirmed = confirmedTarget === pushTarget;
+  // A changed target must require new consent, even if the user later restores it.
+  useEffect(() => { setConfirmedTarget(null); }, [pushTarget, ready]);
+
   async function handlePush() {
     const cleanRepo = repoId.trim();
     if (!ready || busy || !cleanRepo || !confirmed || !hasSource) return;
+    setConfirmedTarget(null);
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -603,7 +613,7 @@ export function HuggingFaceHubPushPanel({ ready, runs, vectors }: PushProps) {
             <input
               type="checkbox"
               checked={confirmed}
-              onChange={(e) => setConfirmed(e.target.checked)}
+              onChange={(e) => setConfirmedTarget(e.target.checked ? pushTarget : null)}
             />
             <span>{t("studio.hf.confirmPushLabel")}</span>
           </label>

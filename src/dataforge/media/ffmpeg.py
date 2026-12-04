@@ -22,6 +22,8 @@ _COPY_CHUNK = 1024 * 1024
 _MAX_STDOUT = 1024 * 1024
 _MAX_STDERR = 64 * 1024
 _HOMEBREW_BIN_DIRS = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"))
+# Exclude playlists and reference demuxers that can open attacker-chosen URLs/files.
+_INPUT_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,wav,mp3,flac,ogg,aac,asf,avi,mpeg,mpegts,aiff,ape,amr,au,ac3,eac3,dsf"
 
 
 def _resolve_executable(value: str) -> str:
@@ -143,7 +145,12 @@ def probe_audio(path: Path, config: FFmpegConfig) -> tuple[dict[str, Any], int]:
         "stream=index,codec_type,codec_name,sample_rate,channels:format=duration",
         "-of",
         "json",
-        str(path),
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        _INPUT_FORMATS,
+        "-i",
+        str(path.resolve()),
     ]
     code, stdout, _stderr = _run(argv)
     if code != 0:
@@ -185,8 +192,12 @@ def normalize_audio(source: Path, target: Path, stream_index: int, config: FFmpe
         "-loglevel",
         "error",
         "-y",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        _INPUT_FORMATS,
         "-i",
-        str(source),
+        str(source.resolve()),
         "-map",
         f"0:{stream_index}",
         "-vn",

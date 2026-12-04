@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from collections import OrderedDict
 from uuid import uuid4
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -157,6 +158,52 @@ LocalRunner = Callable[..., dict[str, Any]]
 _ACTIVE_RUN_LOCK = threading.Lock()
 _ACTIVE_RUN_HANDLES: dict[tuple[str, str], ComputeRunHandle] = {}
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_RUN_SUMMARY_LOCK = threading.Lock()
+_RUN_SUMMARIES: OrderedDict[str, tuple[tuple[int, ...], str]] = OrderedDict()
+# ASCII payloads cap retained summary data at 8 MiB, excluding small entry overhead.
+_MAX_RUN_SUMMARIES = 128
+_MAX_RUN_SUMMARY_CHARS = 64 * 1024
+
+
+def _run_list_summary(path: Path) -> dict[str, Any]:
+    """Reuse compact poll responses across short-lived Desktop service instances."""
+    # Windows st_ctime_ns tracks creation time, so in-place rewrites with preserved size/mtime are undetectable.
+    cacheable = sys.platform != "win32"
+    key = os.path.abspath(path)
+    before = path.stat()
+    identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    payload: str | None = None
+    if cacheable:
+        with _RUN_SUMMARY_LOCK:
+            cached = _RUN_SUMMARIES.get(key)
+            if cached is not None and cached[0] == identity:
+                _RUN_SUMMARIES.move_to_end(key)
+                payload = cached[1]
+            else:
+                _RUN_SUMMARIES.pop(key, None)
+    if payload is not None:
+        # Decode a fresh result so callers cannot mutate shared cache contents.
+        return json.loads(payload)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    run = StudioRunRecord.from_dict(raw).to_dict()
+    events = run["events"]
+    run["event_count"] = len(events)
+    run["events"] = [event for event in events if event.get("stage") != "train_step"]
+    if cacheable:
+        after = path.stat()
+        # Missing timestamps are generated on read and must not be frozen by caching.
+        if (
+            identity == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            and raw.get("created_at") and raw.get("updated_at")
+        ):
+            payload = json.dumps(run, ensure_ascii=True, separators=(",", ":"))
+            if len(payload) <= _MAX_RUN_SUMMARY_CHARS:
+                with _RUN_SUMMARY_LOCK:
+                    _RUN_SUMMARIES[key] = (identity, payload)
+                    _RUN_SUMMARIES.move_to_end(key)
+                    while len(_RUN_SUMMARIES) > _MAX_RUN_SUMMARIES:
+                        _RUN_SUMMARIES.popitem(last=False)
+    return run
 
 
 def wait_for_active_runs(*, workspace: Path | None = None, timeout_s: float | None = None) -> bool:
@@ -1119,8 +1166,10 @@ class StudioService:
         )
 
     def pairs_list(self, *, trait: str | None = None) -> dict[str, Any]:
-        pairs = self.pair_store.list_pairs(trait=trait)
-        traits = sorted({item.trait for item in self.pair_store.list_pairs()})
+        all_pairs = self.pair_store.list_pairs()
+        target_trait = trait.strip() if isinstance(trait, str) and trait.strip() else None
+        pairs = [item for item in all_pairs if item.trait == target_trait] if target_trait else all_pairs
+        traits = sorted({item.trait for item in all_pairs})
         return {
             "pairs": [item.to_dict() for item in pairs],
             "traits": traits,
@@ -1176,15 +1225,14 @@ class StudioService:
     def runs_list(self) -> dict[str, Any]:
         if not self.runs_dir.is_dir():
             return {"runs": []}
-        runs = [
-            StudioRunRecord.from_dict(json.loads(path.read_text(encoding="utf-8"))).to_dict()
-            for path in sorted(self.runs_dir.glob("*.json"))
-        ]
-        for run in runs:
-            # Progress history belongs to the persisted run, not every list response.
-            events = run["events"]
-            run["event_count"] = len(events)
-            run["events"] = [event for event in events if event.get("stage") != "train_step"]
+        paths = sorted(self.runs_dir.glob("*.json"))
+        # Read already-cached entries before misses so scans > _MAX_RUN_SUMMARIES do not thrash LRU.
+        with _RUN_SUMMARY_LOCK:
+            cached_keys = set(_RUN_SUMMARIES)
+        cached_paths = [p for p in paths if os.path.abspath(p) in cached_keys]
+        uncached_paths = [p for p in paths if os.path.abspath(p) not in cached_keys]
+        runs = [_run_list_summary(path) for path in cached_paths]
+        runs.extend(_run_list_summary(path) for path in uncached_paths)
         runs.sort(key=lambda item: item["updated_at"], reverse=True)
         return {"runs": runs}
 
