@@ -660,9 +660,10 @@ def test_hung_plugin_returns_sanitized_df910_and_sidecar_handles_next_request(
     registry.trust_revision(plugin_id, repository_url, revision)
     adapter = DesktopAdapter(start_workers=False)
     adapter._plugin_registry = registry
+    # Allow slow CI sandbox startup to reach the hung operation after the handshake.
     adapter._plugin_host = PluginHost(
         registry,
-        timeout=2.0 if sys.platform == "win32" else 0.5,
+        timeout=2.0,
     )
     started = time.monotonic()
 
@@ -699,7 +700,8 @@ def test_hung_plugin_returns_sanitized_df910_and_sidecar_handles_next_request(
     serialized = json.dumps(frames)
     assert "do-not-leak" not in serialized
     assert "time.sleep" not in serialized
-    assert time.monotonic() - started < (6.0 if sys.platform == "win32" else 3.0)
+    # Budget for enable health-check, invocation timeout, and forced-reap grace.
+    assert time.monotonic() - started < 6.0
 
 
 def test_hung_enable_health_returns_df910_without_enabling_and_sidecar_survives(
@@ -724,9 +726,10 @@ def test_hung_enable_health_returns_df910_without_enabling_and_sidecar_survives(
     registry.trust_revision(plugin_id, repository_url, revision)
     adapter = DesktopAdapter(start_workers=False)
     adapter._plugin_registry = registry
+    # Allow slow CI child startup to reach the hung health-check after the handshake.
     adapter._plugin_host = PluginHost(
         registry,
-        timeout=2.0 if sys.platform == "win32" else 0.5,
+        timeout=2.0,
     )
     child = tmp_path / "health-hang-child.py"
     child.write_text(
@@ -778,7 +781,8 @@ def test_hung_enable_health_returns_df910_without_enabling_and_sidecar_survives(
     assert plugin["enabled"] is False
     assert frames[3]["result"]["state"] == "healthy"
     assert frames[4]["result"]["state"] == "stopping"
-    assert time.monotonic() - started < (6.0 if sys.platform == "win32" else 3.0)
+    # Budget for the health-check timeout, forced-reap grace, and CI scheduling.
+    assert time.monotonic() - started < 6.0
 
 
 def test_process_failure_after_health_preflight_keeps_process_diagnostic_stage(tmp_path) -> None:

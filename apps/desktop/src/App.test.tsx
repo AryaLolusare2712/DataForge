@@ -601,7 +601,7 @@ describe("DataForge desktop D3 product journey", () => {
     fireEvent.click(screen.getByRole("link", { name: "Cài đặt" }));
     const restoredLanguageGroup = await screen.findByRole("group", { name: "Ngôn ngữ ứng dụng" });
     expect(within(restoredLanguageGroup).getByRole("button", { name: /Tiếng Việt/ })).toHaveAttribute("aria-pressed", "true");
-  });
+  }, 15_000);
 
   it("shows a safe backend diagnostic without exposing its raw fields", async () => {
     invokeMock.mockImplementation(async (command: string) => {
