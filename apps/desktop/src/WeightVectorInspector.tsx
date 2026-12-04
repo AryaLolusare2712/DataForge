@@ -696,6 +696,7 @@ export function WeightInspectorSection({
         ...(Object.keys(layerScales).length > 0 ? { layerScales: JSON.stringify(layerScales) } : {}),
         ...(zeroModules.length > 0 ? { zeroModules: JSON.stringify(zeroModules) } : {}),
       });
+      await onOverviewChanged();
       if (sourceKeyRef.current !== sourceKey) return;
       const afterNorm = computeTotalEffectiveNorm(res.inspection);
       setInspection(res.inspection);
@@ -726,15 +727,12 @@ export function WeightInspectorSection({
       });
       if (res.run.artifacts.adapter_zip_path) {
         setCustomPath("");
-        lastPropRunIdRef.current = res.run.run_id;
         setInspectRunId(res.run.run_id);
         setInspectedSourceKey(JSON.stringify([res.run.run_id, ""]));
-        await onOverviewChanged();
         onAdapterEdited?.(res.run.run_id);
       } else {
         setCustomPath(res.edit_summary.output_path);
         setInspectedSourceKey(JSON.stringify([inspectRunId, res.edit_summary.output_path]));
-        await onOverviewChanged();
       }
     } catch (err) {
       setErrorMsg(formatInspectorError(err, t));

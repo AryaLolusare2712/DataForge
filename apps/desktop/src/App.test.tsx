@@ -983,7 +983,7 @@ describe("DataForge desktop D3 product journey", () => {
     expect(screen.queryByText("Apple M3 Max ready")).not.toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    const paletteInput = await screen.findByRole("textbox", { name: "Command Palette" });
+    const paletteInput = await screen.findByRole("combobox", { name: "Command Palette" });
     fireEvent.change(paletteInput, { target: { value: "Diagnostics" } });
     fireEvent.keyDown(paletteInput, { key: "Enter" });
     expect(await screen.findByRole("heading", { name: "Diagnostics", level: 1 })).toBeInTheDocument();

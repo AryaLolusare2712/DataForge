@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from dataforge.desktop.data_pages import DatasetReviewService, DesktopDataError
-from dataforge.security.paths import contained_destination
+from dataforge.security.paths import (
+    artifact_tree_entries,
+    contained_destination,
+    is_link_metadata,
+    reject_link_ancestors,
+    snapshot_artifact,
+)
 from dataforge.security.secrets import (
     SECRET_GOOGLE_OAUTH_CLIENT,
     SECRET_HF_TOKEN,
@@ -35,6 +41,8 @@ from dataforge.security.secrets import (
 )
 from dataforge.security.supply_chain import (
     UNSAFE_WEIGHT_EXTENSIONS,
+    safe_zip_members,
+    MAX_ARCHIVE_EXPANDED_BYTES,
     assert_model_artifact_safe,
     scan_chat_template_ssti,
     validate_hf_revision,
@@ -271,15 +279,16 @@ class StudioService:
         self.exports_dir = self.studio_dir / "exports"
         self.hf_dir = self.studio_dir / "hf"
         self.config_path = self.studio_dir / "config.json"
+        self.secret_vault = WorkspaceSecretVault(self.workspace)
         self._runtime_store = FileFallbackSecretBackend(self.workspace)
         self.active_runtime_path = self._runtime_store.slot_path("active_colab_runtime")
         legacy_runtime = self.studio_dir / "active_colab_runtime.json"
         if legacy_runtime.is_file() and not legacy_runtime.is_symlink():
-            if not self.active_runtime_path.exists():
-                self._runtime_store.set("dataforge", "active_colab_runtime", legacy_runtime.read_text(encoding="utf-8"))
+            if not self.secret_vault.has_secret("active_colab_runtime"):
+                self.secret_vault.set_text("active_colab_runtime", legacy_runtime.read_text(encoding="utf-8"))
             secure_wipe_file(legacy_runtime)
         self.scratchpad_dir = self.studio_dir / "scratchpad"
-        self.secret_vault = WorkspaceSecretVault(self.workspace)
+        self.secret_vault.migrate_legacy_file("active_colab_runtime", self.active_runtime_path)
         self.token_store = ColabTokenStore(self.workspace, vault=self.secret_vault)
         self.pair_store = StudioPairStore(self.workspace)
         self._colab_client_factory = colab_client_factory or (
@@ -378,20 +387,13 @@ class StudioService:
         return StudioRunRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
     def _load_active_runtime(self) -> dict[str, Any] | None:
-        raw_text = self._runtime_store.get("dataforge", "active_colab_runtime")
-        if not raw_text:
-            return None
-        try:
-            raw = json.loads(raw_text)
-        except json.JSONDecodeError:
-            return None
-        return dict(raw) if isinstance(raw, Mapping) else None
+        return self.secret_vault.get_json("active_colab_runtime")
 
     def _save_active_runtime(self, payload: Mapping[str, Any] | None) -> None:
         if payload is None:
-            self._runtime_store.delete("dataforge", "active_colab_runtime")
+            self.secret_vault.delete("active_colab_runtime")
             return
-        self._runtime_store.set("dataforge", "active_colab_runtime", json.dumps(dict(payload)))
+        self.secret_vault.set_json("active_colab_runtime", dict(payload))
 
     def _redacted_active_runtime(self, cfg: ColabConfig | None = None) -> dict[str, Any]:
         resolved_cfg = cfg or self.get_config()
@@ -2978,7 +2980,13 @@ class StudioService:
 
     def _collect_safe_dir_uploads(self, root_dir: Path) -> list[tuple[str, Path]]:
         files: list[tuple[str, Path]] = []
-        for item in sorted(root_dir.rglob("*")):
+        try:
+            reject_link_ancestors(root_dir)
+        except ValueError as exc:
+            raise StudioError("DF618", str(exc)) from exc
+        for item in artifact_tree_entries(root_dir):
+            if is_link_metadata(item.lstat()):
+                raise StudioError("DF618", "Reparse points and symlinks are forbidden in upload artifacts")
             if item.is_symlink() or not item.is_file():
                 continue
             rel = item.relative_to(root_dir).as_posix()
@@ -3065,6 +3073,16 @@ class StudioService:
         if target is None or target.is_symlink() or not target.exists():
             raise StudioError("DF618", f"Could not locate local {artifact_kind} artifact to push")
 
+        snapshot_dir = scratch_dir.resolve() / "source_snapshot"
+        snapshot_dir.mkdir()
+        snapshot = snapshot_dir / target.name
+        try:
+            reject_link_ancestors(target)
+            snapshot_artifact(target, snapshot)
+        except (OSError, ValueError) as exc:
+            raise StudioError("DF618", f"Cannot safely snapshot upload artifact: {exc}") from exc
+        target = snapshot
+
         base_model = ""
         if run_record is not None and run_record.base_model:
             base_model = run_record.base_model
@@ -3087,7 +3105,8 @@ class StudioService:
             extract_dir = scratch_dir / "extracted_adapter"
             extract_dir.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(target, "r") as zf:
-                for member in zf.infolist():
+                expanded_bytes = 0
+                for member in safe_zip_members(zf):
                     if member.is_dir():
                         continue
                     try:
@@ -3096,7 +3115,15 @@ class StudioService:
                         raise StudioError("DF618", f"Unsafe path in adapter archive: {member.filename}") from None
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(member, "r") as src_fh, dest.open("wb") as out_fh:
-                        shutil.copyfileobj(src_fh, out_fh)
+                        member_bytes = 0
+                        while chunk := src_fh.read(1024 * 1024):
+                            member_bytes += len(chunk)
+                            expanded_bytes += len(chunk)
+                            if member_bytes > member.file_size or expanded_bytes > MAX_ARCHIVE_EXPANDED_BYTES:
+                                raise StudioError("DF618", "Archive actual expanded size exceeds limit")
+                            out_fh.write(chunk)
+                        if member_bytes != member.file_size:
+                            raise StudioError("DF618", "Archive actual size does not match declared size")
             assert_model_artifact_safe(extract_dir)
             files.extend(self._collect_safe_dir_uploads(extract_dir))
         elif target.is_file():
@@ -3249,7 +3276,7 @@ class StudioService:
         clean_repo = validate_hf_repo_id(repo_id)
 
         with tempfile.TemporaryDirectory(prefix="df_hf_push_") as tmp_str:
-            scratch = Path(tmp_str)
+            scratch = Path(tmp_str).resolve()
             files, run_dict, vec_dict, base_model = self._resolve_hf_push_artifact(
                 artifact_kind=artifact_kind,
                 run_id=run_id,

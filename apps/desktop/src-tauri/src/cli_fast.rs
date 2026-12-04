@@ -2163,7 +2163,9 @@ fn call_rpc_value_until(
             "needsConfirmation": spec.destructive,
             "route": spec.route,
             "refreshScopes": spec.refresh_scopes,
-            "normalizedPayload": redact_rpc_payload_for_preview(spec.canonical, &normalized),
+            "normalizedPayload": normalize_rpc_payload(
+                spec, &redact_rpc_payload_for_preview(spec.canonical, &payload), active_ws.as_deref()
+            ).expect("validated payload remains valid after redaction"),
         }));
     }
     if spec.destructive && !opts.yes {
@@ -4128,6 +4130,45 @@ fn sensitive_command(text: &str) -> bool {
     .any(|key| lower.contains(key))
 }
 
+fn sensitive_decoded_value(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, value)| sensitive_command(key) || sensitive_decoded_value(value)),
+        Value::Array(items) => items.iter().any(sensitive_decoded_value),
+        Value::String(text) => {
+            sensitive_command(text)
+                || serde_json::from_str::<Value>(text)
+                    .ok()
+                    .filter(|v| v.is_object() || v.is_array())
+                    .is_some_and(|v| sensitive_decoded_value(&v))
+        }
+        _ => false,
+    }
+}
+
+fn sensitive_embedded_command(command: &str, mode: &str) -> bool {
+    let trimmed = command.trim();
+    if mode.trim().eq_ignore_ascii_case("batch") {
+        if trimmed.starts_with(['[', '{']) {
+            return parse_batch_ops(trimmed)
+                .map(|ops| ops.iter().any(sensitive_decoded_value))
+                .unwrap_or(true);
+        }
+        return trimmed
+            .lines()
+            .filter(|line| !line.trim().starts_with('#'))
+            .any(|line| sensitive_embedded_command(line, "single"));
+    }
+    // Use the same shell/JSON decoding as execution; malformed input fails closed.
+    split_shell_words(trimmed)
+        .map(|args| {
+            args.iter()
+                .any(|arg| sensitive_decoded_value(&Value::String(arg.clone())))
+        })
+        .unwrap_or(true)
+}
+
 fn redact_embedded_value(value: &mut Value, sensitive: bool) {
     match value {
         Value::Object(obj) => {
@@ -4149,6 +4190,15 @@ fn redact_embedded_value(value: &mut Value, sensitive: bool) {
         Value::Array(items) => items
             .iter_mut()
             .for_each(|v| redact_embedded_value(v, sensitive)),
+        Value::String(text) if sensitive => *text = "[REDACTED]".to_owned(),
+        Value::String(text) => {
+            if let Ok(mut nested @ (Value::Object(_) | Value::Array(_))) =
+                serde_json::from_str(text)
+            {
+                redact_embedded_value(&mut nested, false);
+                *text = nested.to_string();
+            }
+        }
         _ => {}
     }
 }
@@ -4163,15 +4213,16 @@ pub(crate) fn run_embedded_cli_command(
 ) -> CliCommandRunResult {
     let mut result =
         run_embedded_cli_command_inner(command_line, mode, actor, follow, live, target);
-    let sensitive = sensitive_command(command_line);
+    let sensitive = sensitive_embedded_command(command_line, mode) || sensitive_command(&result.method);
     if sensitive {
         result.command = "[REDACTED sensitive command]".to_owned();
         if find_method_spec(&result.method).is_none() && result.method != "live.batch" {
             result.method = "[REDACTED]".to_owned();
         }
     }
+    let original_data = result.data.clone();
     redact_embedded_value(&mut result.data, sensitive);
-    if sensitive {
+    if sensitive || result.data != original_data {
         result.output = if result.data.is_null() {
             format!(
                 "Sensitive command finished with exit code {} (command details redacted).",
@@ -4492,6 +4543,10 @@ mod tests {
             handler: &handler,
         };
         for (mode, command) in [
+            ("batch", r#"[{"method":"\u0073ecrets.set","payload":{"slot":"hf","value":"UNIQUE_CREDENTIAL"}}]"#),
+            ("single", r#"--dry-run batch '[{"method":"\u0073ecrets.set","payload":{"slot":"hf","value":"UNIQUE_CREDENTIAL"}}]'"#),
+            ("batch", r#"{"method":"\u0073ecrets.set","payload":{"slot":"hf","value":"UNIQUE_CREDENTIAL"}}"#),
+            ("single", r#"--dry-run rpc health.ping '{"extra":[{"\u0074oken":"UNIQUE_CREDENTIAL"}]}'"#),
             (
                 "single",
                 r#"--dry-run rpc secrets.set '{"slot":"hf","value":"UNIQUE_CREDENTIAL"}'"#,
@@ -4673,6 +4728,14 @@ mod tests {
             assert_eq!(preview["normalizedPayload"][field], "[REDACTED]");
             assert_eq!(preview["normalizedPayload"]["workspace"], "/tmp/ws-preview");
             assert!(!preview.to_string().contains("preview-secret"));
+        }
+        for extra in [
+            serde_json::json!({"token": "preview-secret"}),
+            serde_json::json!([{"nested": [{"password": "preview-secret"}]}]),
+        ] {
+            let preview = call_rpc_value(&opts, "health.ping", serde_json::json!({"extra": extra}), None, false).unwrap();
+            assert!(!preview.to_string().contains("preview-secret"));
+            assert!(preview.to_string().contains("REDACTED"));
         }
     }
 

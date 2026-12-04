@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from dataforge.security.paths import contained_destination
+from dataforge.security.paths import contained_destination, destination_key
 
 from .manifest import load_manifest
 from .models import PluginError, PluginManifest
@@ -530,12 +530,17 @@ def _git_archive(git: str, repository: Path, revision: str) -> Path:
 
 def _extract_archive(archive: Path, destination: Path) -> None:
     destination.mkdir()
+    destinations = set()
     count = 0
     total = 0
     try:
         with tarfile.open(archive, mode="r|") as stream:
             for member in stream:
                 try:
+                    key = destination_key(member.name)
+                    if key in destinations:
+                        raise ValueError("Duplicate normalized archive destination")
+                    destinations.add(key)
                     target = contained_destination(destination, member.name)
                 except ValueError:
                     raise PluginError("manifest_invalid") from None

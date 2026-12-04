@@ -1,6 +1,8 @@
 pub mod cli_fast;
 mod live_ipc;
 mod discovery;
+#[cfg(unix)]
+mod process_tree;
 pub mod secrets;
 
 use serde::de::DeserializeOwned;
@@ -979,6 +981,8 @@ type SidecarWrite = (Vec<u8>, SyncSender<Result<(), &'static str>>);
 struct ManagedChild {
     process: Child,
     terminated: bool,
+    #[cfg(unix)]
+    tree: process_tree::ProcessTree,
     #[cfg(windows)]
     job: std::os::windows::io::OwnedHandle,
 }
@@ -1017,9 +1021,15 @@ fn resume_sidecar(process_id: u32) -> Result<(), BridgeFault> {
 }
 
 impl ManagedChild {
-    fn new(process: Child) -> Result<Self, BridgeFault> {
-        #[cfg(windows)]
-        let mut process = process;
+    fn new(mut process: Child) -> Result<Self, BridgeFault> {
+        #[cfg(unix)]
+        let tree = match process_tree::ProcessTree::new(process.id()) {
+            Ok(tree) => tree,
+            Err(_) => {
+                terminate_child(&mut process);
+                return Err(BridgeFault("DF621"));
+            }
+        };
         #[cfg(windows)]
         let job = {
             use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -1058,6 +1068,8 @@ impl ManagedChild {
         Ok(Self {
             process,
             terminated: false,
+            #[cfg(unix)]
+            tree,
             #[cfg(windows)]
             job,
         })
@@ -1072,8 +1084,9 @@ impl ManagedChild {
             return;
         }
         #[cfg(unix)]
-        unsafe {
-            libc::kill(-(self.process.id() as i32), libc::SIGKILL);
+        {
+            self.tree.terminate();
+            unsafe { libc::kill(-(self.process.id() as i32), libc::SIGKILL); }
         }
         #[cfg(windows)]
         {
@@ -1259,16 +1272,17 @@ impl Sidecar {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command
+        let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| BridgeFault("DF621"))?;
+        let mut child = ManagedChild::new(child)?;
         let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+            (child.process.stdin.take(), child.process.stdout.take(), child.process.stderr.take())
         else {
-            terminate_child(&mut child);
+            child.terminate();
             return Err(BridgeFault("DF621"));
         };
 
@@ -1278,7 +1292,7 @@ impl Sidecar {
             .spawn(move || read_frames(stdout, sender))
             .is_err()
         {
-            terminate_child(&mut child);
+            child.terminate();
             return Err(BridgeFault("DF621"));
         }
         if thread::Builder::new()
@@ -1286,7 +1300,7 @@ impl Sidecar {
             .spawn(move || drain_stderr(stderr))
             .is_err()
         {
-            terminate_child(&mut child);
+            child.terminate();
             return Err(BridgeFault("DF621"));
         }
 
@@ -1309,10 +1323,10 @@ impl Sidecar {
             })
             .is_err()
         {
-            terminate_child(&mut child);
+            child.terminate();
             return Err(BridgeFault("DF621"));
         }
-        let child = Arc::new(Mutex::new(ManagedChild::new(child)?));
+        let child = Arc::new(Mutex::new(child));
         let mut sidecar = Self {
             child,
             writes,
@@ -5393,8 +5407,109 @@ fn resolve_macos_install_target() -> PathBuf {
     PathBuf::from("/Applications/DataForge.app")
 }
 
+// Held through download, verification, replacement and recording the installed version.
+static UPDATE_INSTALL_STATE: Mutex<Option<String>> = Mutex::new(None);
+
+struct UpdateInstallGuard<'a> {
+    pending: MutexGuard<'a, Option<String>>,
+    record: fs::File,
+}
+
+impl<'a> UpdateInstallGuard<'a> {
+    fn acquire(
+        state: &'a Mutex<Option<String>>,
+        directory: &Path,
+    ) -> Result<Self, DesktopDiagnostic> {
+        let pending = state
+            .try_lock()
+            .map_err(|_| DesktopDiagnostic::new("DF631"))?;
+        if pending.is_some() {
+            return Err(DesktopDiagnostic::new("DF631"));
+        }
+        discovery::prepare_directory(directory).map_err(|_| DesktopDiagnostic::new("DF631"))?;
+        let record_path = directory.join("highest-installed-version");
+        match discovery::open_private(&record_path, true) {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(DesktopDiagnostic::new("DF631")),
+        }
+        discovery::validate(&record_path, false).map_err(|_| DesktopDiagnostic::new("DF631"))?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let record = options
+            .open(&record_path)
+            .map_err(|_| DesktopDiagnostic::new("DF631"))?;
+        record
+            .try_lock()
+            .map_err(|_| DesktopDiagnostic::new("DF631"))?;
+        Ok(Self { pending, record })
+    }
+
+    fn check_version(
+        &self,
+        latest: &str,
+        running: &str,
+        installed: Option<&str>,
+    ) -> Result<(), DesktopDiagnostic> {
+        use std::io::Seek;
+        let mut highest = String::new();
+        let mut record = &self.record;
+        record
+            .rewind()
+            .and_then(|()| record.read_to_string(&mut highest))
+            .map_err(|_| DesktopDiagnostic::new("DF632"))?;
+        for baseline in std::iter::once(running)
+            .chain(installed)
+            .chain((!highest.trim().is_empty()).then_some(highest.trim()))
+        {
+            if !is_newer_version(latest, baseline) {
+                return Err(DesktopDiagnostic::new("DF632"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn installed(&mut self, version: &str) -> Result<(), DesktopDiagnostic> {
+        // Keep installs blocked even if recording the completed replacement fails.
+        *self.pending = Some(version.to_owned());
+        use std::io::Seek;
+        self.record
+            .rewind()
+            .and_then(|()| self.record.set_len(0))
+            .and_then(|()| self.record.write_all(version.as_bytes()))
+            .and_then(|()| self.record.sync_all())
+            .map_err(|_| DesktopDiagnostic::new("DF631"))
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn install_macos_dmg_atomic(dmg_path: &Path, asset_name: &str) -> Result<&'static str, DesktopDiagnostic> {
+fn macos_bundle_version(bundle: &Path) -> Result<Option<String>, DesktopDiagnostic> {
+    if !bundle
+        .try_exists()
+        .map_err(|_| DesktopDiagnostic::new("DF632"))?
+    {
+        return Ok(None);
+    }
+    let output = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :CFBundleShortVersionString"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()
+        .map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    let version = String::from_utf8(output.stdout).map_err(|_| DesktopDiagnostic::new("DF632"))?;
+    if !output.status.success() || parse_semver(version.trim()).is_none() {
+        return Err(DesktopDiagnostic::new("DF632"));
+    }
+    Ok(Some(version.trim().to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dmg_atomic(dmg_path: &Path, asset_name: &str, latest: &str, guard: &mut UpdateInstallGuard<'_>) -> Result<&'static str, DesktopDiagnostic> {
     let parent_tmp = dmg_path.parent().ok_or_else(|| DesktopDiagnostic::new("DF631"))?;
     let mount_point = parent_tmp.join("mount");
     fs::create_dir_all(&mount_point).map_err(|_| DesktopDiagnostic::new("DF631"))?;
@@ -5452,6 +5567,17 @@ fn install_macos_dmg_atomic(dmg_path: &Path, asset_name: &str) -> Result<&'stati
         return Ok("downloaded");
     }
 
+    let version_check = (|| {
+        if macos_bundle_version(&staging)?.as_deref() != Some(latest) {
+            return Err(DesktopDiagnostic::new("DF632"));
+        }
+        // Re-read disk state at the replacement boundary, while both locks are held.
+        guard.check_version(latest, env!("CARGO_PKG_VERSION"), macos_bundle_version(&target)?.as_deref())
+    })();
+    if let Err(error) = version_check {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
     let had_existing = target.exists();
     if had_existing && fs::rename(&target, &backup).is_err() {
         let _ = fs::remove_dir_all(&staging);
@@ -5468,6 +5594,7 @@ fn install_macos_dmg_atomic(dmg_path: &Path, asset_name: &str) -> Result<&'stati
         return Ok("downloaded");
     }
 
+    guard.installed(latest)?;
     if had_existing {
         let _ = fs::remove_dir_all(&backup);
     }
@@ -5524,14 +5651,17 @@ fn check_app_update_sync() -> Result<AppUpdateInfo, DesktopDiagnostic> {
     })
 }
 
-fn install_app_update_sync() -> Result<AppUpdateInstallResult, DesktopDiagnostic> {
-    install_app_update_with_key(DATAFORGE_MINISIGN_PUBKEY)
+fn install_app_update_sync(state_directory: &Path) -> Result<AppUpdateInstallResult, DesktopDiagnostic> {
+    install_app_update_with_key(DATAFORGE_MINISIGN_PUBKEY, state_directory)
 }
 
 fn install_app_update_with_key(
     public_key: Option<&str>,
+    state_directory: &Path,
 ) -> Result<AppUpdateInstallResult, DesktopDiagnostic> {
     let pubkey = required_update_public_key(public_key)?;
+    #[allow(unused_mut)]
+    let mut install_guard = UpdateInstallGuard::acquire(&UPDATE_INSTALL_STATE, state_directory)?;
     let current = env!("CARGO_PKG_VERSION").to_owned();
     let release = fetch_latest_github_release()?;
     let latest = release
@@ -5608,11 +5738,12 @@ fn install_app_update_with_key(
         }
     }
     verify_file_sha256(&downloaded_file, &signed_hex)?;
+    install_guard.check_version(&latest, &current, None)?;
 
     #[cfg(target_os = "macos")]
     {
         if asset_name.ends_with(".dmg") {
-            let status = install_macos_dmg_atomic(&downloaded_file, &asset_name)?;
+            let status = install_macos_dmg_atomic(&downloaded_file, &asset_name, &latest, &mut install_guard)?;
             return Ok(AppUpdateInstallResult {
                 status: status.to_owned(),
                 version: latest,
@@ -5639,8 +5770,11 @@ async fn app_update_check() -> Result<AppUpdateInfo, DesktopDiagnostic> {
 }
 
 #[tauri::command]
-async fn app_update_install() -> Result<AppUpdateInstallResult, DesktopDiagnostic> {
-    tauri::async_runtime::spawn_blocking(install_app_update_sync)
+async fn app_update_install(app: tauri::AppHandle) -> Result<AppUpdateInstallResult, DesktopDiagnostic> {
+    let config = app.path().app_config_dir().map_err(|_| DesktopDiagnostic::new("DF631"))?;
+    fs::create_dir_all(&config).map_err(|_| DesktopDiagnostic::new("DF631"))?;
+    let state_directory = config.join("updater");
+    tauri::async_runtime::spawn_blocking(move || install_app_update_sync(&state_directory))
         .await
         .map_err(|_| DesktopDiagnostic::new("DF631"))?
 }
@@ -6341,7 +6475,17 @@ mod tests {
 
     #[test]
     fn close_during_active_rpc_reaps_the_process_tree_and_prevents_restart() {
-        let peer = compile_peer("busy_close");
+        assert_close_reaps_process_tree("busy_close");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_reaps_detached_grandchild_after_parent_exits() {
+        assert_close_reaps_process_tree("detached_close");
+    }
+
+    fn assert_close_reaps_process_tree(mode: &str) {
+        let peer = compile_peer(mode);
         let mut bridge = Bridge::default();
         let control = Arc::clone(&bridge.control);
         bridge.start(&peer.executable).unwrap();
@@ -6364,6 +6508,10 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(heartbeat.exists(), "descendant never started");
+        if mode == "detached_close" {
+            // Let the intermediate parent exit and the detached grandchild reparent.
+            thread::sleep(Duration::from_millis(250));
+        }
         let start = Instant::now();
         control.shutdown_until(start + Duration::from_millis(80));
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -6386,6 +6534,31 @@ mod tests {
                 .0,
             "DF628"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_timeout_reaps_detached_grandchild() {
+        let peer = compile_peer("detached_close");
+        let mut sidecar = Sidecar::spawn(&peer.executable).unwrap();
+        assert_eq!(
+            sidecar
+                .request_with_timeout("health.ping", Duration::from_millis(400))
+                .unwrap_err()
+                .0,
+            "DF626"
+        );
+        let heartbeat = peer.executable.with_extension("heartbeat");
+        assert!(heartbeat.exists());
+        thread::sleep(Duration::from_millis(100));
+        let stopped = fs::read(&heartbeat).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            fs::read(&heartbeat).unwrap(),
+            stopped,
+            "detached grandchild survived timeout"
+        );
+        assert!(sidecar.child.lock().unwrap().try_wait().unwrap().is_some());
     }
 
     #[test]
@@ -7285,10 +7458,78 @@ V+aCoorc8cp2qzAQMPbFoUV9TBZ76be4TEdF7vcfQAPKjVfgAG1pEDnP+el8Oq+9+EsvfAorzKvjIx+B
         .is_err());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn updater_reads_installed_bundle_version_at_replacement_boundary() {
+        let directory = std::env::temp_dir().join(format!("df-bundle-{}", Uuid::new_v4()));
+        let state = Mutex::new(None);
+        let guard = UpdateInstallGuard::acquire(&state, &directory).unwrap();
+        let bundle = directory.join("DataForge.app");
+        assert_eq!(macos_bundle_version(&bundle).unwrap(), None);
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        let plist = bundle.join("Contents/Info.plist");
+        for installed in ["0.4.0", "0.6.0"] {
+            fs::write(&plist, format!(r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>{installed}</string></dict></plist>"#)).unwrap();
+            let version = macos_bundle_version(&bundle).unwrap().unwrap();
+            assert_eq!(version, installed);
+            assert_eq!(
+                guard
+                    .check_version("0.5.0", "0.3.0", Some(&version))
+                    .is_ok(),
+                installed == "0.4.0"
+            );
+        }
+        fs::write(&plist, "invalid plist").unwrap();
+        assert!(macos_bundle_version(&bundle).is_err());
+        drop(guard);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn updater_serializes_installs_and_blocks_replay_and_pending_relaunch() {
+        let directory = std::env::temp_dir().join(format!("df-updater-{}", Uuid::new_v4()));
+        let state = Mutex::new(None);
+        let other_process = Mutex::new(None);
+        let mut guard = UpdateInstallGuard::acquire(&state, &directory).unwrap();
+        assert!(UpdateInstallGuard::acquire(&state, &directory).is_err());
+        assert!(
+            UpdateInstallGuard::acquire(&other_process, &directory).is_err(),
+            "OS file lock must cover other processes"
+        );
+        assert!(guard.check_version("0.6.0", "0.3.0", Some("0.5.0")).is_ok());
+        for (latest, running, installed) in [
+            ("0.3.0", "0.3.0", "0.2.0"),
+            ("0.4.0", "0.3.0", "0.5.0"),
+            ("0.5.0", "0.3.0", "0.5.0"),
+        ] {
+            assert!(guard
+                .check_version(latest, running, Some(installed))
+                .is_err());
+        }
+        // Disk changes between release fetch and replacement must be seen.
+        guard.record.write_all(b"0.7.0").unwrap();
+        assert!(guard
+            .check_version("0.6.0", "0.3.0", Some("0.5.0"))
+            .is_err());
+        guard.installed("0.8.0").unwrap();
+        drop(guard);
+        assert!(
+            UpdateInstallGuard::acquire(&state, &directory).is_err(),
+            "relaunch pending"
+        );
+        let fresh_process = Mutex::new(None);
+        let guard = UpdateInstallGuard::acquire(&fresh_process, &directory).unwrap();
+        assert!(guard.check_version("0.7.0", "0.3.0", None).is_err());
+        assert!(guard.check_version("0.8.0", "0.3.0", None).is_err());
+        assert!(guard.check_version("0.9.0", "0.8.0", None).is_ok());
+        drop(guard);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn installer_policy_rejects_missing_empty_or_invalid_trusted_key() {
         for key in [None, Some(""), Some("  "), Some("invalid-key")] {
-            assert_eq!(install_app_update_with_key(key).unwrap_err().code, "DF632");
+            assert_eq!(install_app_update_with_key(key, Path::new("unused")).unwrap_err().code, "DF632");
         }
         assert!(required_update_public_key(Some(
             "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"

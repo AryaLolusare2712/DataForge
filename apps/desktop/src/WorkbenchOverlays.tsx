@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { desktopIpc, type CliCommandRunResult, type JobDetail, type ReviewSummary, type StudioRun } from "./desktopIpc";
 import { isActiveStudioStatus } from "./runStatus";
@@ -15,6 +15,7 @@ import {
   pushToast,
   subscribeCliFeed,
   subscribeOutput,
+  subscribeRefreshScopes,
   subscribeToasts,
   type CliTerminalEntry,
   type OutputEntry,
@@ -96,6 +97,8 @@ export function CommandPalette({
   const modalRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const listId = useId();
+  const optionId = (id: string) => `${listId}-${encodeURIComponent(id)}`;
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -184,6 +187,11 @@ export function CommandPalette({
             ref={inputRef}
             type="text"
             className="palette-input"
+            role="combobox"
+            aria-expanded={open}
+            aria-autocomplete="list"
+            aria-controls={listId}
+            aria-activedescendant={filtered[activeIndex] ? optionId(filtered[activeIndex].id) : undefined}
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);
@@ -194,13 +202,14 @@ export function CommandPalette({
             aria-label={t("palette.title")}
           />
         </div>
-        <div ref={listRef} className="palette-list" role="listbox" aria-label={t("palette.title")}>
+        <div ref={listRef} id={listId} className="palette-list" role="listbox" aria-label={t("palette.title")}>
           {filtered.length === 0 ? (
             <div className="palette-empty">{t("palette.empty")}</div>
           ) : (
             filtered.map((item, idx) => (
               <button
                 key={item.id}
+                id={optionId(item.id)}
                 type="button"
                 role="option"
                 aria-selected={idx === activeIndex}
@@ -348,34 +357,66 @@ export function BottomPanel({
     [agentAutoFollow, cliInput, cliMode, cliRunning, onRunCliCommand],
   );
 
+  const subtabSequence = useRef(0);
   const refreshActiveSubtab = useCallback(async () => {
+    const requestId = ++subtabSequence.current;
     if (!open || !workspaceReady) return;
     if (activeTab === "jobs") {
       setLoadingSubtab(true);
       try {
         const res = await desktopIpc.studioRunsList();
-        setStudioRuns(Array.isArray(res.runs) ? res.runs : []);
+        if (requestId === subtabSequence.current) setStudioRuns(Array.isArray(res.runs) ? res.runs : []);
       } catch {
-        setStudioRuns([]);
+        if (requestId === subtabSequence.current) setStudioRuns([]);
       } finally {
-        setLoadingSubtab(false);
+        if (requestId === subtabSequence.current) setLoadingSubtab(false);
       }
     } else if (activeTab === "qa") {
       setLoadingSubtab(true);
       try {
         const res = await desktopIpc.listReviews("OPEN", "10", "");
-        setQaItems(Array.isArray(res.items) ? res.items : []);
+        if (requestId === subtabSequence.current) setQaItems(Array.isArray(res.items) ? res.items : []);
       } catch {
-        setQaItems([]);
+        if (requestId === subtabSequence.current) setQaItems([]);
       } finally {
-        setLoadingSubtab(false);
+        if (requestId === subtabSequence.current) setLoadingSubtab(false);
       }
     }
   }, [open, activeTab, workspaceReady]);
 
   useEffect(() => {
+    setLoadingSubtab(false);
     void refreshActiveSubtab();
+    return () => { subtabSequence.current += 1; };
   }, [refreshActiveSubtab]);
+
+  useEffect(() => {
+    if (!open || !workspaceReady) return;
+    return subscribeRefreshScopes(activeTab === "qa" ? ["review", "workspace"] : ["jobs", "studio", "workspace"], () => { void refreshActiveSubtab(); });
+  }, [open, workspaceReady, activeTab, refreshActiveSubtab]);
+
+  useEffect(() => {
+    if (!open || !workspaceReady || activeTab !== "jobs" || !("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event").then(({ listen }) => listen("dataforge:studio-runs-changed", () => {
+      if (active) void refreshActiveSubtab();
+    })).then((dispose) => { if (active) unlisten = dispose; else dispose(); }).catch(() => undefined);
+    return () => { active = false; unlisten?.(); };
+  }, [open, workspaceReady, activeTab, refreshActiveSubtab]);
+
+  const hasActiveRuns = studioRuns.some((run) => isActiveStudioStatus(run.status));
+  useEffect(() => {
+    if (!open || !workspaceReady || activeTab !== "jobs" || !hasActiveRuns) return;
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      await refreshActiveSubtab();
+      if (active) timer = window.setTimeout(poll, 2500);
+    };
+    timer = window.setTimeout(poll, 2500);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [open, workspaceReady, activeTab, hasActiveRuns, refreshActiveSubtab]);
 
   if (!open) return null;
 
@@ -513,14 +554,15 @@ export function BottomPanel({
                 <button
                   type="button"
                   className="bottom-panel-btn"
-                  onClick={() => {
+                  onClick={async () => {
                     const text = filteredEntries
                       .map((e) => `[${e.timestamp}] [${e.source}] ${e.message}`)
                       .join("\n");
-                    if (navigator.clipboard?.writeText) {
-                      void navigator.clipboard.writeText(text).catch(() => undefined);
-                    }
-                    pushToast({ kind: "info", title: t("panel.outputCopied") });
+                    try {
+                      if (!navigator.clipboard?.writeText) return;
+                      await navigator.clipboard.writeText(text);
+                      pushToast({ kind: "info", title: t("panel.outputCopied") });
+                    } catch { /* Clipboard access can be denied by the webview. */ }
                   }}
                 >
                   {t("panel.copyOutput")}
@@ -557,12 +599,12 @@ export function BottomPanel({
                       <span className="bottom-panel-row-actions">
                         {job.canCancel && (
                           <button type="button" className="bottom-panel-btn" onClick={() => onChangeJob(job.jobId, "cancel")}>
-                            Cancel
+                            {t("jobs.cancel")}
                           </button>
                         )}
                         {job.canRetry && (
                           <button type="button" className="bottom-panel-btn" onClick={() => onChangeJob(job.jobId, "retry")}>
-                            Retry
+                            {t("jobs.retry")}
                           </button>
                         )}
                       </span>
@@ -806,7 +848,7 @@ export function ToastViewport() {
   if (items.length === 0) return null;
 
   return (
-    <div className="toast-viewport" aria-label="Notifications">
+    <div className="toast-viewport" aria-label={t("toast.notifications")}>
       {items.map((item) => {
         const isAlert = item.kind === "error" || item.kind === "warning";
         return (

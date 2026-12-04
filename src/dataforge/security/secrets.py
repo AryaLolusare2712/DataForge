@@ -597,6 +597,32 @@ class WindowsCredentialBackend:
         return deleted
 
 
+def _restrict_windows_secret_acl(path: Path, *, directory: bool = False) -> None:
+    """Replace inherited/public grants with a protected owner-only Windows DACL."""
+    from ctypes import wintypes
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+    convert.restype = wintypes.BOOL
+    apply = advapi.SetFileSecurityW
+    apply.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    apply.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    descriptor = ctypes.c_void_p()
+    inheritance = "OICI" if directory else ""
+    if not convert(f"D:P(A;{inheritance};FA;;;OW)", 1, ctypes.byref(descriptor), None):
+        raise OSError("Cannot construct owner-only secret ACL")
+    try:
+        # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        if not apply(str(path), 0x80000004, descriptor):
+            raise OSError("Cannot enforce owner-only secret ACL")
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 class FileFallbackSecretBackend:
     """Strict 0700/0600 workspace `.secrets/` backend used for fallback or hermetic tests."""
 
@@ -632,6 +658,8 @@ class FileFallbackSecretBackend:
         if target.parent.is_symlink():
             raise OSError("Refusing to write secrets into symlinked directory")
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "nt":
+            _restrict_windows_secret_acl(target.parent, directory=True)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.{std_secrets.token_hex(6)}.tmp")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         raw_bytes = value.encode("utf-8")
@@ -642,6 +670,8 @@ class FileFallbackSecretBackend:
             fd = os.open(tmp_name, flags, 0o600, **kwargs)
             try:
                 with os.fdopen(fd, "wb") as fh:
+                    if os.name == "nt":
+                        _restrict_windows_secret_acl(tmp)
                     fh.write(raw_bytes)
                     fh.flush()
                     os.fsync(fh.fileno())

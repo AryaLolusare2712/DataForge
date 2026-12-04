@@ -1089,11 +1089,12 @@ function ModelStudioContent({
     2,
   );
 
-  function copyFinetunePreset() {
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(finetunePresetJson).catch(() => undefined);
-    }
-    pushToast({ kind: "info", title: t("studio.presetCopied") });
+  async function copyFinetunePreset() {
+    try {
+      if (!navigator.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(finetunePresetJson);
+      pushToast({ kind: "info", title: t("studio.presetCopied") });
+    } catch { /* Clipboard access can be denied by the webview. */ }
   }
 
   function applyFinetunePreset() {

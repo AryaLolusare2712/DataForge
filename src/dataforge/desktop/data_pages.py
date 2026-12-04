@@ -13,7 +13,7 @@ from threading import Lock
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from dataforge.artifacts.local import LocalArtifactStore
+from dataforge.artifacts.local import LocalArtifactStore, artifact_dependency_fingerprint as _dataset_fingerprint
 from dataforge.datasets.common import canonical_bytes
 from dataforge.datasets.m11 import verify_m11_dataset_manifest
 from dataforge.datasets.models import QAResultArtifact, TrainingCandidateArtifact
@@ -58,26 +58,6 @@ _PAGE_OFFSETS: OrderedDict[tuple, int] = OrderedDict()
 _MAX_PAGE_OFFSETS = 512
 
 
-def _dataset_fingerprint(store: LocalArtifactStore, manifest_ref: ArtifactRef, manifest: dict[str, Any]) -> tuple:
-    refs = {manifest_ref.artifact_id: manifest_ref.content_hash}
-
-    def collect(value):
-        if isinstance(value, dict):
-            if isinstance(value.get("artifact_id"), str) and isinstance(value.get("content_hash"), str):
-                refs[value["artifact_id"]] = value["content_hash"]
-            for child in value.values():
-                collect(child)
-        elif isinstance(value, list):
-            for child in value:
-                collect(child)
-
-    collect(manifest)
-    result = []
-    for artifact_id, content_hash in sorted(refs.items()):
-        stat = store._path_for_id(artifact_id).stat()
-        result.append((artifact_id, content_hash, stat.st_dev, stat.st_ino,
-                       stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    return tuple(result)
 
 
 class DesktopDataError(RuntimeError):

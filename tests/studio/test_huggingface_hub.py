@@ -570,7 +570,7 @@ def test_hf_push_all_four_artifact_kinds_and_redacted_model_card(tmp_path: Path)
 def test_lfs_actions_validate_url_before_sending_bytes(action, href):
     import hashlib
 
-    payload = b"model bytes"
+    payload = _minimal_safetensors_bytes()
     oid = hashlib.sha256(payload).hexdigest()
     requests = []
 

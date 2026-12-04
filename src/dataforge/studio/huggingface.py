@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from dataforge.security.paths import contained_destination, external_relative_path
+from dataforge.security.paths import contained_destination, destination_key, external_relative_path, snapshot_artifact
 from dataforge.security.secrets import redact_secret_text
 from dataforge.state import LocalFileLock
 from dataforge.security.supply_chain import (
@@ -104,6 +104,11 @@ def _validate_https_url(url: str) -> urllib.parse.ParseResult:
     return parsed
 
 
+def _origin(url: str) -> tuple[str, str, int]:
+    parsed = _validate_https_url(url)
+    return parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port or 443
+
+
 def mask_hf_token(token: str | None) -> str:
     """Return a non-sensitive masked preview of a Hugging Face access token."""
     cleaned = str(token or "").strip()
@@ -177,11 +182,12 @@ def classify_hf_repo_file(rfilename: str, *, kind: str = "model") -> tuple[bool,
 
 
 class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Redirect handler that enforces HTTPS and strips Authorization across host boundaries."""
+    """Enforce HTTPS and bind Authorization to trusted scheme/host/port origins."""
 
-    def __init__(self, *, allowed_auth_hosts: frozenset[str], enforce_https: bool = True) -> None:
+    def __init__(self, *, allowed_auth_hosts: frozenset[str], enforce_https: bool = True,
+                 allowed_auth_origins: frozenset[tuple[str, str, int]] | None = None) -> None:
         super().__init__()
-        self._allowed_auth_hosts = allowed_auth_hosts
+        self._allowed_auth_origins = allowed_auth_origins or frozenset(("https", host, 443) for host in allowed_auth_hosts)
         self._enforce_https = enforce_https
 
     def redirect_request(
@@ -201,8 +207,8 @@ class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise StudioError("DF618", "Blocked non-HTTPS Hugging Face redirect")
         if self._enforce_https:
             _validate_https_url(redirected.full_url)
-        target_host = (parsed_new.hostname or "").lower()
-        if target_host not in self._allowed_auth_hosts:
+        target_origin = (parsed_new.scheme.lower(), (parsed_new.hostname or "").lower(), parsed_new.port or 443)
+        if target_origin not in self._allowed_auth_origins:
             for key in list(redirected.headers.keys()):
                 if key.lower() == "authorization":
                     redirected.headers.pop(key, None)
@@ -407,6 +413,9 @@ class HuggingFaceHubClient:
         self._token = str(token or "").strip()
         self.base_url = cleaned_base
         self._base_host = (parsed.hostname or "huggingface.co").lower()
+        self._auth_origins = frozenset(
+            {("https", host, 443) for host in HF_ALLOWED_API_HOSTS} | {_origin(cleaned_base)}
+        )
         self._timeout_s = float(timeout_s)
         if opener is not None:
             self._opener = opener
@@ -414,6 +423,7 @@ class HuggingFaceHubClient:
             allowed_hosts = frozenset(set(HF_ALLOWED_API_HOSTS) | {self._base_host})
             handler = _StripAuthRedirectHandler(
                 allowed_auth_hosts=allowed_hosts,
+                allowed_auth_origins=self._auth_origins,
                 enforce_https=True,
             )
             url_opener = urllib.request.build_opener(handler)
@@ -424,10 +434,8 @@ class HuggingFaceHubClient:
 
     def _auth_headers(self, url: str) -> dict[str, str]:
         headers = {"User-Agent": "DataForge-Studio/0.3.0", "Accept": "application/json"}
-        if self._token:
-            host = (urllib.parse.urlparse(url).hostname or "").lower()
-            if host in HF_ALLOWED_API_HOSTS or host == self._base_host:
-                headers["Authorization"] = f"Bearer {self._token}"
+        if self._token and _origin(url) in self._auth_origins:
+            headers["Authorization"] = f"Bearer {self._token}"
         return headers
 
     def _open_request(
@@ -703,6 +711,7 @@ class HuggingFaceHubClient:
 
         chosen: list[tuple[str, str, str | None]] = []
         skipped: list[dict[str, str]] = []
+        destinations = set()
         for entry in tree_entries:
             if str(entry.get("type") or "file") != "file":
                 continue
@@ -715,6 +724,10 @@ class HuggingFaceHubClient:
             if not allowed:
                 skipped.append({"path": rf, "reason": reason})
                 continue
+            key = destination_key(rf)
+            if key in destinations:
+                raise StudioError("DF618", "Duplicate normalized download destination")
+            destinations.add(key)
             lfs = entry.get("lfs") if isinstance(entry.get("lfs"), Mapping) else {}
             lfs_oid = str(lfs.get("oid") or "").strip().lower() or None
             chosen.append((rf, reason, lfs_oid))
@@ -803,9 +816,7 @@ class HuggingFaceHubClient:
         item: _PreparedUploadFile,
         extra_headers: Mapping[str, str],
     ) -> None:
-        parsed = _validate_https_url(upload_url)
-        target_host = (parsed.hostname or "").lower()
-        include_auth = target_host in HF_ALLOWED_API_HOSTS or target_host == self._base_host
+        include_auth = _origin(upload_url) in self._auth_origins
         headers = {str(k): str(v) for k, v in extra_headers.items()}
         headers["Content-Length"] = str(item.size)
         if item.path is not None:
@@ -844,7 +855,34 @@ class HuggingFaceHubClient:
         if not files:
             raise StudioError("DF618", "No files provided to push")
 
-        prepared = [_prepare_upload_file(rf, src) for rf, src in files]
+        with tempfile.TemporaryDirectory(prefix="dataforge-hf-upload-") as raw_snapshot:
+            snapshot_root = Path(raw_snapshot).resolve()
+            snapshots = []
+            destinations = set()
+            for name, source in files:
+                relative = _validate_rfilename(name).as_posix()
+                key = destination_key(relative)
+                if key in destinations:
+                    raise StudioError("DF618", "Duplicate normalized upload destination")
+                destinations.add(key)
+                destination = contained_destination(snapshot_root, relative)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if isinstance(source, (bytes, bytearray)):
+                        destination.write_bytes(source)
+                    else:
+                        snapshot_artifact(Path(source), destination)
+                except (OSError, ValueError) as exc:
+                    raise StudioError("DF618", f"Cannot safely snapshot upload source: {exc}") from exc
+                snapshots.append((relative, destination))
+            assert_model_artifact_safe(snapshot_root)
+            prepared = [_prepare_upload_file(name, source) for name, source in snapshots]
+            return self._push_prepared(clean_repo, clean_branch, prepared, private=private, commit_message=commit_message)
+
+    def _push_prepared(
+        self, clean_repo: str, clean_branch: str, prepared: Sequence[_PreparedUploadFile],
+        *, private: bool, commit_message: str,
+    ) -> dict[str, Any]:
 
         parts = clean_repo.split("/")
         create_payload: dict[str, Any] = {
@@ -922,12 +960,11 @@ class HuggingFaceHubClient:
                 verify_action = actions.get("verify") if isinstance(actions.get("verify"), Mapping) else None
                 if verify_action and verify_action.get("href"):
                     verify_url = str(verify_action["href"])
-                    verify_host = (_validate_https_url(verify_url).hostname or "").lower()
                     self._request_json(
                         verify_url,
                         method="POST",
                         payload={"oid": item.sha256, "size": item.size},
-                        include_auth=(verify_host in HF_ALLOWED_API_HOSTS or verify_host == self._base_host),
+                        include_auth=(_origin(verify_url) in self._auth_origins),
                     )
 
         clean_summary = redact_secret_text(str(commit_message or "Upload artifact from DataForge").strip())

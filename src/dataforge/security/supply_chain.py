@@ -7,13 +7,20 @@ import io
 import json
 import pickletools
 import re
+import stat
 import struct
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .paths import external_relative_path
+from .paths import (
+    artifact_tree_entries,
+    destination_key,
+    external_relative_path,
+    is_link_metadata,
+    reject_link_ancestors,
+)
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 UNSAFE_WEIGHT_EXTENSIONS = frozenset(
@@ -68,6 +75,40 @@ _SSTI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _MAX_PICKLE_SCAN_BYTES = 16 * 1024 * 1024
 _MAX_GGUF_STR_BYTES = 256 * 1024
 _MAX_GGUF_KV_ENTRIES = 4096
+
+MAX_ARCHIVE_MEMBERS = 10_000
+MAX_ARCHIVE_EXPANDED_BYTES = 128 * 1024 ** 3
+MAX_ARCHIVE_METADATA_BYTES = 1024 * 1024
+
+
+def safe_zip_members(zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    members = zf.infolist()
+    if len(members) > MAX_ARCHIVE_MEMBERS:
+        raise ValueError("Archive member count exceeds limit")
+    total = 0
+    destinations = set()
+    for member in members:
+        key = destination_key(member.filename)
+        if key in destinations:
+            raise ValueError("Duplicate normalized archive destination")
+        destinations.add(key)
+        mode = member.external_attr >> 16
+        if stat.S_ISLNK(mode) or (stat.S_IFMT(mode) and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))):
+            raise ValueError("Special archive members are forbidden")
+        total += member.file_size
+        if member.file_size < 0 or total > MAX_ARCHIVE_EXPANDED_BYTES:
+            raise ValueError("Archive expanded size exceeds limit")
+    return members
+
+
+def _bounded_zip_read(zf, info, limit):
+    if info.file_size > limit:
+        raise ValueError("Archive metadata exceeds limit")
+    with zf.open(info) as source:
+        raw = source.read(limit + 1)
+    if len(raw) > limit or len(raw) != info.file_size:
+        raise ValueError("Archive metadata size mismatch or limit exceeded")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -489,7 +530,7 @@ def _check_zip_archive(path: Path, policy: ModelSecurityPolicy) -> list[Security
     try:
         with zipfile.ZipFile(path, "r") as zf:
             has_safetensors = False
-            for info in zf.infolist():
+            for info in safe_zip_members(zf):
                 norm = info.filename.replace("\\", "/")
                 try:
                     posix = external_relative_path(info.filename)
@@ -519,7 +560,7 @@ def _check_zip_archive(path: Path, policy: ModelSecurityPolicy) -> list[Security
                     )
                     if info.file_size <= _MAX_PICKLE_SCAN_BYTES:
                         with zf.open(info, "r") as member_fh:
-                            findings.extend(scan_pickle_bytes(member_fh.read(), source=norm))
+                            findings.extend(scan_pickle_bytes(member_fh.read(_MAX_PICKLE_SCAN_BYTES + 1), source=norm))
                 elif suffix == ".py" and not policy.trust_remote_code:
                     findings.append(
                         SecurityFinding(
@@ -531,7 +572,7 @@ def _check_zip_archive(path: Path, policy: ModelSecurityPolicy) -> list[Security
                     )
                 elif policy.scan_chat_template and posix.name in {"tokenizer_config.json", "chat_template.json"}:
                     try:
-                        cfg = json.loads(zf.read(info).decode("utf-8"))
+                        cfg = json.loads(_bounded_zip_read(zf, info, MAX_ARCHIVE_METADATA_BYTES).decode("utf-8"))
                         findings.extend(_scan_chat_template_json_obj(cfg, f"{path.name}:{norm}"))
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         pass
@@ -543,7 +584,7 @@ def _check_zip_archive(path: Path, policy: ModelSecurityPolicy) -> list[Security
                     with contextlib.suppress(UnicodeDecodeError):
                         findings.extend(
                             scan_chat_template_ssti(
-                                zf.read(info).decode("utf-8"),
+                                _bounded_zip_read(zf, info, _MAX_GGUF_STR_BYTES).decode("utf-8"),
                                 source=f"{path.name}:{norm}",
                             )
                         )
@@ -556,11 +597,11 @@ def _check_zip_archive(path: Path, policy: ModelSecurityPolicy) -> list[Security
                         message="Archive contains no .safetensors tensor payload",
                     )
                 )
-    except zipfile.BadZipFile as exc:
+    except (ValueError, zipfile.BadZipFile) as exc:
         findings.append(
             SecurityFinding(
                 severity="CRITICAL",
-                code="CORRUPT_ARCHIVE",
+                code="ZIP_PATH_TRAVERSAL" if "Unsafe external relative path" in str(exc) else "CORRUPT_ARCHIVE",
                 file=path.name,
                 message=f"Corrupt archive: {exc}",
             )
@@ -579,7 +620,15 @@ def scan_model_artifact(
     findings: list[SecurityFinding] = []
     scanned_files = 0
 
-    if target.is_symlink():
+    try:
+        reject_link_ancestors(target)
+        linked = False
+    except ValueError:
+        linked = True
+    except OSError:
+        linked = False
+
+    if linked:
         findings.append(
             SecurityFinding(
                 severity="CRITICAL",
@@ -630,8 +679,8 @@ def scan_model_artifact(
                 )
             )
     elif target.is_dir():
-        for item in sorted(target.rglob("*")):
-            if item.is_symlink():
+        for item in artifact_tree_entries(target):
+            if is_link_metadata(item.lstat()):
                 rel = str(item.relative_to(target))
                 findings.append(
                     SecurityFinding(

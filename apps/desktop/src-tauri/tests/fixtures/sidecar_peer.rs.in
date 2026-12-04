@@ -31,6 +31,17 @@ fn response(id: &str, result: &str) -> String {
 }
 
 fn main() {
+    #[cfg(unix)]
+    if std::env::args().any(|arg| arg == "--detached-parent") {
+        use std::os::unix::process::CommandExt;
+        extern "C" { fn setsid() -> i32; }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.arg("--descendant");
+        unsafe { command.pre_exec(|| if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }); }
+        let _grandchild = command.spawn().unwrap();
+        thread::sleep(Duration::from_millis(150));
+        return;
+    }
     if std::env::args().any(|arg| arg == "--descendant") {
         let heartbeat = std::env::current_exe().unwrap().with_extension("heartbeat");
         for tick in 0..3000 {
@@ -131,9 +142,9 @@ fn main() {
             continue;
         }
         if text.contains("health.ping") {
-            if MODE == "busy_close" {
+            if MODE == "busy_close" || MODE == "detached_close" {
                 let _descendant = std::process::Command::new(std::env::current_exe().unwrap())
-                    .arg("--descendant").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                    .arg(if MODE == "detached_close" { "--detached-parent" } else { "--descendant" }).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
                 thread::sleep(Duration::from_secs(60));
                 return;
             }

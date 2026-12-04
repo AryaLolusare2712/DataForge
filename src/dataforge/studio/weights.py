@@ -785,9 +785,15 @@ def _extract_vector_values(
                 val = float(x)
             except (TypeError, ValueError) as exc:
                 raise StudioError("DF618", f"Steering vector contains non-numeric weights: {exc}") from None
-            if math.isfinite(val):
-                vals.append(val)
+            if not math.isfinite(val):
+                raise StudioError("DF618", "Steering vector contains nonfinite weights")
+            vals.append(val)
         if vals:
+            for source in (payload, meta or {}):
+                if "vector_dim" in source:
+                    dimension = source["vector_dim"]
+                    if type(dimension) is not int or dimension != len(vals):
+                        raise StudioError("DF618", "Declared vector dimension does not match dense vector length")
             return vals, True
     neurons = payload.get("top_neurons")
     if not isinstance(neurons, list) or not neurons:

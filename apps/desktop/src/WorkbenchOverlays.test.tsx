@@ -93,7 +93,7 @@ describe("Command Palette keyboard focus", () => {
     const commands = ["First", "Last"].map((label) => ({ id: label, label, group: "Test", run: vi.fn() }));
     const close = vi.fn();
     const { rerender } = render(<CommandPalette open onClose={close} commands={commands} />);
-    const input = screen.getByRole("textbox");
+    const input = screen.getByRole("combobox");
     await waitFor(() => expect(input).toHaveFocus());
     fireEvent.keyDown(input, { key: "Tab", shiftKey: true });
     expect(screen.getByRole("option", { name: "Test Last" })).toHaveFocus();

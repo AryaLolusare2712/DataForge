@@ -2048,7 +2048,9 @@ fn handle_live_rpc_with_ws(
                 "needsConfirmation": spec.destructive,
                 "route": spec.route,
                 "refreshScopes": spec.refresh_scopes,
-                "normalizedPayload": redact_rpc_payload_for_preview(spec.canonical, &normalized),
+                "normalizedPayload": normalize_rpc_payload(
+                    spec, &redact_rpc_payload_for_preview(spec.canonical, &raw_params), fallback_ws.as_deref()
+                ).expect("validated payload remains valid after redaction"),
             }),
         );
     }
@@ -2544,6 +2546,12 @@ pub fn normalize_rpc_payload(
         _ => return Err("DF618: rpc payload must be a JSON object".to_owned()),
     };
 
+    if matches!(spec.canonical, "secrets.set" | "secrets.delete" | "secrets.status" | "studio.hf.auth")
+        && map.keys().any(|key| key != "workspace" && !spec.params.iter().any(|p| p.name == key))
+    {
+        return Err("DF618: unsupported credential operation field".to_owned());
+    }
+
     if spec.needs_workspace {
         let has_ws = map
             .get("workspace")
@@ -2807,6 +2815,12 @@ pub(crate) fn redact_rpc_payload_for_preview(method: &str, payload: &Value) -> V
                 }
             }
             Value::Array(values) => values.iter_mut().for_each(redact),
+            Value::String(text) => {
+                if let Ok(mut nested @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text) {
+                    redact(&mut nested);
+                    *text = nested.to_string();
+                }
+            }
             _ => {}
         }
     }
@@ -4119,6 +4133,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rej_norm["reason_code"], "NOT_USABLE");
+    }
+
+    #[test]
+    fn previews_redact_nested_json_before_string_coercion() {
+        let spec = find_method_spec("health.ping").unwrap();
+        for extra in [
+            serde_json::json!({"token": "NESTED_CREDENTIAL"}),
+            serde_json::json!([{"nested": [{"password": "NESTED_CREDENTIAL"}]}]),
+        ] {
+            let raw = serde_json::json!({"extra": extra});
+            let safe = redact_rpc_payload_for_preview(spec.canonical, &raw);
+            let normalized = normalize_rpc_payload(spec, &safe, None).unwrap();
+            assert!(!normalized.to_string().contains("NESTED_CREDENTIAL"));
+            // Defense in depth for already normalized or caller-supplied JSON strings.
+            let normalized_raw = normalize_rpc_payload(spec, &raw, None).unwrap();
+            assert!(
+                !redact_rpc_payload_for_preview(spec.canonical, &normalized_raw)
+                    .to_string()
+                    .contains("NESTED_CREDENTIAL")
+            );
+            let (live, prefs) = test_live_and_prefs();
+            let handler = |_: &str, _: &Value| panic!("preview must not dispatch");
+            let target = RpcTarget::Mock {
+                preferences: &prefs,
+                handler: &handler,
+            };
+            let reply = handle_live_rpc(
+                Value::Null,
+                &serde_json::json!({
+                    "method": spec.canonical, "payload": raw, "dryRun": true
+                }),
+                &live,
+                &target,
+            );
+            assert_eq!(reply["ok"], true);
+            assert!(!reply.to_string().contains("NESTED_CREDENTIAL"));
+        }
+        let spec = find_method_spec("secrets.set").unwrap();
+        let error = normalize_rpc_payload(
+            spec,
+            &serde_json::json!({
+                "slot": "hf", "value": "secret", "extra": {"token": "NESTED_CREDENTIAL"}
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, "DF618: unsupported credential operation field");
     }
 
     #[test]

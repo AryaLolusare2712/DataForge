@@ -153,6 +153,13 @@ def extract_emitted_artifact_targets(
         if isinstance(val, str) and val.strip():
             targets.append((local_key, val))
 
+    adapter_size = completed_ev.get("adapter_zip_bytes")
+    if type(adapter_size) is int and adapter_size >= 0:
+        artifact_metadata["adapter_zip_path"] = {"size_bytes": adapter_size}
+    adapter_sha = _normalize_optional_sha256(completed_ev.get("adapter_zip_sha256"))
+    if adapter_sha is not None:
+        artifact_metadata.setdefault("adapter_zip_path", {})["sha256"] = adapter_sha
+
     extracted_ev = next(
         (ev for ev in reversed(events) if isinstance(ev, Mapping) and ev.get("stage") == "steering_extracted"),
         {},

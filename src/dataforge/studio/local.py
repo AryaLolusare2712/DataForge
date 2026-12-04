@@ -18,6 +18,13 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from dataforge.security.paths import (
+    destination_key,
+    external_relative_path,
+    is_link_metadata,
+    open_artifact,
+    snapshot_artifact_fd,
+)
 from dataforge.security.sandbox import (
     SandboxPolicy,
     prepare_sandboxed_command,
@@ -518,60 +525,30 @@ def _extract_artifact_targets(events: Sequence[Mapping[str, Any]]) -> list[tuple
 def _artifact_entry_mode(metadata: os.stat_result) -> int:
     mode = metadata.st_mode
     if (not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) or
-            getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+            is_link_metadata(metadata)):
         raise StudioError("DF099", "Symlinks and special files are forbidden in artifacts")
     return mode
 
 
 def _walk_artifact_directory(source: Path, destination: Path | None = None) -> None:
-    """Pin directories on POSIX so swapping an ancestor cannot redirect a read."""
-    before = source.lstat()
-    if not stat.S_ISDIR(_artifact_entry_mode(before)):
-        raise StudioError("DF099", "Artifact tree root must be a directory")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
-
-    def visit(directory_fd: int, output: Path | None) -> None:
-        if output is not None:
-            output.mkdir()
-        with os.scandir(directory_fd) as entries:
-            for entry in entries:
-                metadata = entry.stat(follow_symlinks=False)
-                mode = _artifact_entry_mode(metadata)
-                fd = os.open(entry.name, flags if stat.S_ISDIR(mode) else (
-                    os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-                ), dir_fd=directory_fd)
-                try:
-                    opened = os.fstat(fd)
-                    _artifact_entry_mode(opened)
-                    if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
-                        raise StudioError("DF099", "Artifact changed while opening")
-                    if stat.S_ISDIR(mode):
-                        visit(fd, output / entry.name if output is not None else None)
-                    elif output is not None:
-                        with os.fdopen(os.dup(fd), "rb") as handle, (output / entry.name).open("xb") as target:
-                            shutil.copyfileobj(handle, target, length=1024 * 1024)
-                finally:
-                    os.close(fd)
-
-    if os.open in os.supports_dir_fd and os.scandir in os.supports_fd:
-        fd = os.open(source, flags)
-        try:
-            opened = os.fstat(fd)
-            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-                raise StudioError("DF099", "Artifact directory changed while opening")
-            visit(fd, destination)
-        finally:
-            os.close(fd)
-    else:
-        # Windows exposes no directory-fd traversal; inspect reparse points without following them.
-        with os.scandir(source) as entries:
-            for entry in entries:
-                mode = _artifact_entry_mode(entry.stat(follow_symlinks=False))
-                if stat.S_ISDIR(mode):
-                    _walk_artifact_directory(Path(entry.path))
-        if destination is not None:
-            shutil.copytree(source, destination, symlinks=True, copy_function=_copy_file_atomic)
-            _validate_artifact_tree(destination)
+    """Retain ancestor handles throughout validation and snapshot copying."""
+    try:
+        with open_artifact(source) as fd:
+            if not stat.S_ISDIR(_artifact_entry_mode(os.fstat(fd))):
+                raise StudioError("DF099", "Artifact tree root must be a directory")
+            if destination is not None:
+                snapshot_artifact_fd(fd, destination)
+            else:
+                # Validation is also descriptor-relative; no pathname reopen is trusted.
+                def validate(directory_fd):
+                    with os.scandir(directory_fd) as entries:
+                        for entry in entries:
+                            with open_artifact(Path(entry.name), root_fd=directory_fd) as child:
+                                if stat.S_ISDIR(_artifact_entry_mode(os.fstat(child))):
+                                    validate(child)
+                validate(fd)
+    except ValueError as exc:
+        raise StudioError("DF099", str(exc)) from exc
 
 
 def _validate_artifact_tree(path: Path) -> None:
@@ -583,49 +560,38 @@ def _copy_artifact_tree(source: Path, destination: Path) -> None:
     _walk_artifact_directory(source, destination)
 
 
-def _copy_file_atomic(src: Path, dst: Path) -> None:
+def _copy_file_atomic(src: Path, dst: Path, *, source_fd: int | None = None) -> None:
     src, dst = Path(src), Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        before = src.lstat()
-        if not stat.S_ISREG(_artifact_entry_mode(before)):
-            raise StudioError("DF099", "Artifact source must be a regular non-symlink file")
-        fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        with os.fdopen(fd, "rb") as source:
-            opened = os.fstat(source.fileno())
-            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-                raise StudioError("DF099", "Artifact source changed while opening")
-            with tmp.open("xb") as output:
-                shutil.copyfileobj(source, output, length=1024 * 1024)
+        if source_fd is None:
+            with open_artifact(src) as fd:
+                if not stat.S_ISREG(_artifact_entry_mode(os.fstat(fd))):
+                    raise StudioError("DF099", "Artifact source must be a regular file")
+                snapshot_artifact_fd(fd, tmp)
+        else:
+            snapshot_artifact_fd(source_fd, tmp)
         tmp.replace(dst)
-    except Exception:
+    except Exception as exc:
         with contextlib.suppress(OSError):
             tmp.unlink()
+        if isinstance(exc, (OSError, ValueError)):
+            raise StudioError("DF099", f"Unsafe or unreadable artifact source: {exc}") from exc
         raise
 
 
-def _move_or_copy_dir_atomic(src: Path, dst: Path) -> None:
-    _validate_artifact_tree(src)
+def _move_or_copy_dir_atomic(src: Path, dst: Path, *, source_fd: int | None = None) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if not dst.exists() and not dst.is_symlink():
-        try:
-            src.rename(dst)
-            try:
-                _validate_artifact_tree(dst)
-            except BaseException:
-                dst.rename(src)
-                raise
-            return
-        except OSError:
-            pass
     staging = Path(tempfile.mkdtemp(prefix=f".{dst.name}.", dir=dst.parent))
     copied = staging / "new"
     previous = staging / "previous"
     installed = False
     try:
-        _copy_artifact_tree(src, copied)
-        _validate_artifact_tree(copied)
+        if source_fd is None:
+            _copy_artifact_tree(src, copied)
+        else:
+            snapshot_artifact_fd(source_fd, copied)
         if dst.exists() or dst.is_symlink():
             dst.rename(previous)
         try:
@@ -636,7 +602,6 @@ def _move_or_copy_dir_atomic(src: Path, dst: Path) -> None:
             raise
         installed = True
     finally:
-        # Retain the backup if restoration itself fails.
         if installed or not (previous.exists() or previous.is_symlink()):
             shutil.rmtree(staging, ignore_errors=True)
 
@@ -647,11 +612,10 @@ class StudioRunCancelled(Exception):
 
 def terminate_local_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Force-terminate a local Studio worker process and its process group."""
-    if proc.poll() is not None:
-        return
     if os.name != "nt":
         with contextlib.suppress(OSError):
-            os.killpg(os.getpgid(proc.pid), 9)
+            # Studio workers start a new session: their PID remains the group ID after exit.
+            os.killpg(proc.pid, 9)
             return
     with contextlib.suppress(OSError):
         proc.kill()
@@ -713,7 +677,15 @@ def run_local_script(
 
     if on_stage is not None:
         on_stage("uploading_dataset")
+    destinations = set()
     for remote_name, content in uploads:
+        try:
+            key = destination_key(remote_name)
+        except ValueError as exc:
+            raise StudioError("DF618", f"Unsafe path: {exc}") from exc
+        if key in destinations:
+            raise StudioError("DF618", "Duplicate normalized local upload destination")
+        destinations.add(key)
         target = _safe_work_child(work_dir_resolved, remote_name)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -769,6 +741,8 @@ def run_local_script(
         readable_dirs=(work_dir_resolved,),
         allow_network=allow_network,
         read_workspace=(workspace_dir is not None),
+        # Only explicitly configured overrides may disable kernel isolation for tests.
+        mode="off" if os.environ.get("DATAFORGE_SANDBOX_MODE", "").strip().lower() == "off" else "enforce",
     )
     launch = prepare_sandboxed_command(
         [resolved_py, "-u", str(script_path)],
@@ -790,92 +764,104 @@ def run_local_script(
     if launch.preexec_fn is not None and os.name == "posix":
         popen_kwargs["preexec_fn"] = launch.preexec_fn
 
-    proc = subprocess.Popen(launch.argv, **popen_kwargs)
-    timed_out = threading.Event()
+    with open_artifact(work_dir_resolved) as work_fd:
+        proc = subprocess.Popen(launch.argv, **popen_kwargs)
+        timed_out = threading.Event()
 
-    def _kill_proc_tree() -> None:
-        timed_out.set()
-        terminate_local_process_tree(proc)
+        def _kill_proc_tree() -> None:
+            timed_out.set()
+            terminate_local_process_tree(proc)
 
-    timer = threading.Timer(float(timeout_s), _kill_proc_tree)
-    timer.daemon = True
+        timer = threading.Timer(float(timeout_s), _kill_proc_tree)
+        timer.daemon = True
 
-    events: list[dict[str, Any]] = []
-    tail_buf = ""
-    line_buf = ""
-    try:
-        if launch.preexec_fn is not None:
-            launch.status["enforced"] = True  # The fail-closed preexec hook completed before exec.
-        if on_process_start is not None:
-            on_process_start(proc)
-        timer.start()
-        assert proc.stdout is not None
-        for chunk in iter(proc.stdout.readline, ""):
+        events: list[dict[str, Any]] = []
+        tail_buf = ""
+        line_buf = ""
+        try:
+            if launch.preexec_fn is not None:
+                launch.status["enforced"] = True  # The fail-closed preexec hook completed before exec.
+            if on_process_start is not None:
+                on_process_start(proc)
+            timer.start()
+            assert proc.stdout is not None
+            for chunk in iter(proc.stdout.readline, ""):
+                if cancel_event is not None and cancel_event.is_set():
+                    terminate_local_process_tree(proc)
+                    break
+                tail_buf = (tail_buf + chunk)[-_MAX_STDOUT_TAIL_CHARS:]
+                line_buf, parsed = consume_dataforge_event_lines(line_buf, chunk)
+                for ev in parsed:
+                    append_telemetry_event(events, ev)
+                    if on_event is not None:
+                        on_event(ev)
             if cancel_event is not None and cancel_event.is_set():
                 terminate_local_process_tree(proc)
-                break
-            tail_buf = (tail_buf + chunk)[-_MAX_STDOUT_TAIL_CHARS:]
-            line_buf, parsed = consume_dataforge_event_lines(line_buf, chunk)
-            for ev in parsed:
-                append_telemetry_event(events, ev)
-                if on_event is not None:
-                    on_event(ev)
-        if cancel_event is not None and cancel_event.is_set():
-            terminate_local_process_tree(proc)
-        else:
-            line_buf, final_parsed = consume_dataforge_event_lines(line_buf, "", flush=True)
-            for ev in final_parsed:
-                append_telemetry_event(events, ev)
-                if on_event is not None:
-                    on_event(ev)
-        proc.stdout.close()
-        returncode = proc.wait()
-    finally:
-        timer.cancel()
-        try:
-            terminate_local_process_tree(proc)
-            if proc.stdout is not None:
-                with contextlib.suppress(OSError):
-                    proc.stdout.close()
-            proc.wait()
+            else:
+                line_buf, final_parsed = consume_dataforge_event_lines(line_buf, "", flush=True)
+                for ev in final_parsed:
+                    append_telemetry_event(events, ev)
+                    if on_event is not None:
+                        on_event(ev)
+            proc.stdout.close()
+            returncode = proc.wait()
         finally:
-            launch.cleanup()
+            timer.cancel()
+            try:
+                terminate_local_process_tree(proc)
+                if proc.stdout is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stdout.close()
+                proc.wait()
+            finally:
+                launch.cleanup()
 
-    if cancel_event is not None and cancel_event.is_set():
-        raise StudioRunCancelled("Cancelled by user")
-    if timed_out.is_set():
-        raise StudioError("DF626", f"Local compute run timed out after {int(timeout_s)}s")
-    if returncode != 0:
-        err_tail = " ".join(tail_buf.splitlines()[-6:]).strip()[-400:]
-        detail = f": {err_tail}" if err_tail else ""
-        raise StudioError("DF099", f"Local compute script exited with code {returncode}{detail}")
+        if cancel_event is not None and cancel_event.is_set():
+            raise StudioRunCancelled("Cancelled by user")
+        if timed_out.is_set():
+            raise StudioError("DF626", f"Local compute run timed out after {int(timeout_s)}s")
+        if returncode != 0:
+            err_tail = " ".join(tail_buf.splitlines()[-6:]).strip()[-400:]
+            detail = f": {err_tail}" if err_tail else ""
+            raise StudioError("DF099", f"Local compute script exited with code {returncode}{detail}")
 
-    downloaded: dict[str, str] = {}
-    if download_dir is not None:
-        targets = _extract_artifact_targets(events)
-        if targets:
-            if on_stage is not None:
-                has_train = any(isinstance(ev, Mapping) and ev.get("stage") == "training_completed" for ev in events)
-                on_stage("downloading_adapter" if has_train else "downloading_artifacts")
-            download_dir.mkdir(parents=True, exist_ok=True)
-            for local_key, raw_remote in targets:
-                src_entry = _resolve_emitted_artifact(work_dir_resolved, raw_remote)
-                dst_entry = download_dir / src_entry.name
-                if src_entry.is_file():
-                    if src_entry.resolve() != dst_entry.resolve():
-                        _copy_file_atomic(src_entry, dst_entry)
-                    downloaded[local_key] = str(dst_entry)
-                elif src_entry.is_dir():
-                    if src_entry.resolve() != dst_entry.resolve():
-                        _move_or_copy_dir_atomic(src_entry, dst_entry)
-                    downloaded[local_key] = str(dst_entry)
+        downloaded: dict[str, str] = {}
+        if download_dir is not None:
+            targets = _extract_artifact_targets(events)
+            if targets:
+                if on_stage is not None:
+                    has_train = any(isinstance(ev, Mapping) and ev.get("stage") == "training_completed" for ev in events)
+                    on_stage("downloading_adapter" if has_train else "downloading_artifacts")
+                download_dir.mkdir(parents=True, exist_ok=True)
+                for local_key, raw_remote in targets:
+                    candidate = Path(raw_remote)
+                    if candidate.is_absolute():
+                        try:
+                            candidate = candidate.relative_to(work_dir_resolved)
+                        except ValueError:
+                            raise StudioError("DF099", "Emitted artifact path outside work dir") from None
+                    try:
+                        relative = external_relative_path(candidate.as_posix())
+                        with open_artifact(Path(relative), root_fd=work_fd) as source_fd:
+                            mode = _artifact_entry_mode(os.fstat(source_fd))
+                            src_entry = work_dir_resolved / relative
+                            dst_entry = download_dir / relative.name
+                            if src_entry == dst_entry:
+                                raise StudioError("DF099", "Artifact publication requires a separate snapshot destination")
+                            if stat.S_ISREG(mode):
+                                _copy_file_atomic(src_entry, dst_entry, source_fd=source_fd)
+                            else:
+                                _move_or_copy_dir_atomic(src_entry, dst_entry, source_fd=source_fd)
+                            downloaded[local_key] = str(dst_entry)
+                    except ValueError as exc:
+                        raise StudioError("DF099", str(exc)) from exc
 
-    return {
-        "stdout": tail_buf,
-        "events": events,
-        "downloaded_artifacts": downloaded,
-        "resolved_runtime_spec": "local_mlx" if clean_mode == "local_mlx" else f"local_{clean_device}",
-        "local_compute": True,
-        "gpu_auto_shutdown": False,
-        "sandbox": launch.status,
-    }
+        return {
+            "stdout": tail_buf,
+            "events": events,
+            "downloaded_artifacts": downloaded,
+            "resolved_runtime_spec": "local_mlx" if clean_mode == "local_mlx" else f"local_{clean_device}",
+            "local_compute": True,
+            "gpu_auto_shutdown": False,
+            "sandbox": launch.status,
+        }

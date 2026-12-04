@@ -506,6 +506,7 @@ function AppShell() {
     const update = (status: BackendStatus) => {
       if (active) setBackend((current) => JSON.stringify(current) === JSON.stringify(status) ? current : status);
     };
+    let initialized = false;
     const connect = async () => {
       try {
         update(await desktopIpc.initializeBackend());
@@ -539,8 +540,10 @@ function AppShell() {
             })
             .catch(() => undefined);
         }
+        initialized = true;
         update({ state: "connected", diagnostic: null });
       } catch (error) {
+        initialized = false;
         if (active) setWorkspaceLoaded(true);
         update({
           state: stateForError(error),
@@ -550,8 +553,11 @@ function AppShell() {
     };
     let timer: number | undefined;
     const pollHealth = async () => {
-      try { await desktopIpc.healthPing(); update({ state: "connected", diagnostic: null }); }
-      catch (error) { update({ state: stateForError(error), diagnostic: error instanceof DesktopIpcError ? error.diagnostic : null }); }
+      try {
+        if (!initialized) await connect();
+        else { await desktopIpc.healthPing(); update({ state: "connected", diagnostic: null }); }
+      }
+      catch (error) { initialized = false; update({ state: stateForError(error), diagnostic: error instanceof DesktopIpcError ? error.diagnostic : null }); }
       finally { if (active) timer = window.setTimeout(pollHealth, 5000); }
     };
     void connect().finally(() => { if (active) timer = window.setTimeout(pollHealth, 5000); });
@@ -575,7 +581,11 @@ function AppShell() {
   }, [backend.state, workspace.state, refreshJobs]);
 
   useEffect(() => {
-    const syncRoute = () => setActive(currentRoute());
+    const syncRoute = () => {
+      const route = currentRoute();
+      setActive(route);
+      setSplitRoute((current) => current === route ? defaultSplitFor(route) : current);
+    };
     window.addEventListener("hashchange", syncRoute);
     return () => window.removeEventListener("hashchange", syncRoute);
   }, []);
@@ -611,7 +621,7 @@ function AppShell() {
             group: dsGroup,
             label: name,
             keywords: `dataset ${name} ${ds.manifestArtifactId}`,
-            run: () => navigateTo("datasets"),
+            run: () => navigateTo("datasets", `dataset=${encodeURIComponent(ds.manifestArtifactId)}`),
           });
         }
       }
@@ -2598,12 +2608,13 @@ function SettingsPage({
     }
   }
 
-  function handleCopyQuickstart() {
+  async function handleCopyQuickstart() {
     const cmd = "dforge schema --compact && dforge watch";
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(cmd).catch(() => undefined);
-    }
-    pushToast({ kind: "success", title: t("settings.cliQuickstartCopied") });
+    try {
+      if (!navigator.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(cmd);
+      pushToast({ kind: "success", title: t("settings.cliQuickstartCopied") });
+    } catch { /* Clipboard access can be denied by the webview. */ }
   }
   const choices: { id: Theme; label: TranslationKey; detail: TranslationKey }[] = [
     { id: "system", label: "settings.system", detail: "settings.followSystem" },

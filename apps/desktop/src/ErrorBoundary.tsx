@@ -118,7 +118,17 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     if (!this.state.error) {
       return <Fragment key={this.state.retryNonce}>{this.props.children}</Fragment>;
     }
-    const { scope, title, body, reloadLabel, homeLabel, copyLabel, copiedLabel, detailsLabel, onReturnHome } = this.props;
+    const { scope, homeLabel, onReturnHome } = this.props;
+    let { title, body, reloadLabel, copyLabel, copiedLabel, detailsLabel } = this.props;
+    if (scope === "app") {
+      const catalog = currentAppCatalog();
+      title = catalog["resilience.appErrorTitle"];
+      body = catalog["resilience.paneErrorBody"];
+      reloadLabel = catalog["resilience.reloadApp"];
+      copyLabel = catalog["resilience.copyDetails"];
+      copiedLabel = catalog["resilience.copiedDetails"];
+      detailsLabel = catalog["resilience.technicalDetails"];
+    }
     return (
       <section
         className={`error-boundary-card error-boundary-card-${scope}`}
@@ -179,8 +189,7 @@ export function PaneErrorBoundary({
   );
 }
 
-/** Standalone shell boundary placed above LanguageProvider to prevent full-window white screens. */
-export function AppErrorBoundary({ children }: { children: ReactNode }) {
+function currentAppCatalog() {
   let lang: "en" | "vi" = "en";
   try {
     if (typeof window !== "undefined" && window.localStorage?.getItem(languageKey) === "vi") {
@@ -189,7 +198,12 @@ export function AppErrorBoundary({ children }: { children: ReactNode }) {
   } catch {
     lang = "en";
   }
-  const catalog = translationCatalogs()[lang];
+  return translationCatalogs()[lang];
+}
+
+/** Standalone shell boundary placed above LanguageProvider to prevent full-window white screens. */
+export function AppErrorBoundary({ children }: { children: ReactNode }) {
+  const catalog = currentAppCatalog();
   return (
     <ErrorBoundary
       scope="app"

@@ -286,7 +286,7 @@ export function ResourceMonitorStrip({
             <span className="resource-meter-name">{t("studio.diskLabel")}</span>
             <span className="resource-meter-val">
               {diskFreeGb !== undefined
-                ? `${diskFreeGb.toFixed(1)} GB free`
+                ? t("studio.diskFree", { gb: diskFreeGb.toFixed(1) })
                 : "—"}
             </span>
           </div>
@@ -569,12 +569,13 @@ export function RunLiveTelemetryPanel({
   const latestStage = events.length > 0 ? String(events[events.length - 1]?.stage ?? "event") : "event";
   const consoleLines = events.map(formatRunEventLine);
 
-  function copyConsole() {
+  async function copyConsole() {
     const text = consoleLines.join("\n");
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => undefined);
-    }
-    pushToast({ kind: "info", title: t("studio.logCopied") });
+    try {
+      if (!navigator.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(text);
+      pushToast({ kind: "info", title: t("studio.logCopied") });
+    } catch { /* Clipboard access can be denied by the webview. */ }
   }
 
   return (

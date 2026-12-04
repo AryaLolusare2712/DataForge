@@ -4,7 +4,7 @@ import tempfile
 import uuid
 from contextlib import suppress
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 from dataforge.domain.artifact import ArtifactRef, ArtifactStat
 
@@ -157,3 +157,25 @@ def _fsync_directory(path: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def artifact_dependency_fingerprint(store: LocalArtifactStore, manifest_ref: ArtifactRef, manifest: dict[str, Any]) -> tuple:
+    refs = {manifest_ref.artifact_id: manifest_ref.content_hash}
+
+    def collect(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("artifact_id"), str) and isinstance(value.get("content_hash"), str):
+                refs[value["artifact_id"]] = value["content_hash"]
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    collect(manifest)
+    result = []
+    for artifact_id, content_hash in sorted(refs.items()):
+        stat = store._path_for_id(artifact_id).stat()
+        result.append((artifact_id, content_hash, stat.st_dev, stat.st_ino,
+                       stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(result)

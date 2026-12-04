@@ -73,18 +73,26 @@ function useDatasets(ready: boolean, t: (key: TranslationKey) => string) {
   const [history, setHistory] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const load = useCallback(async (nextCursor: string) => {
+  const loadSequence = useRef(0);
+  const load = useCallback(async (nextCursor: string, nextHistory?: string[]) => {
     if (!ready) return;
+    const requestId = ++loadSequence.current;
     setLoading(true);
     try {
       const next = await desktopIpc.listDatasets("20", nextCursor);
+      if (requestId !== loadSequence.current) return;
       setPage(next);
       setCursor(nextCursor);
+      if (nextHistory) setHistory(nextHistory);
       setError(null);
-    } catch (reason) { setError(safeError(reason, tRef.current)); }
-    finally { setLoading(false); }
+    } catch (reason) { if (requestId === loadSequence.current) setError(safeError(reason, tRef.current)); }
+    finally { if (requestId === loadSequence.current) setLoading(false); }
   }, [ready]);
-  useEffect(() => { void load(""); }, [load]);
+  useEffect(() => {
+    setLoading(false);
+    void load("", []);
+    return () => { loadSequence.current += 1; };
+  }, [load]);
   useEffect(() => {
     if (!ready) return;
     return subscribeRefreshScopes(["datasets", "search", "export", "workspace"], () => {
@@ -93,14 +101,12 @@ function useDatasets(ready: boolean, t: (key: TranslationKey) => string) {
   }, [ready, cursor, load]);
   const next = () => {
     if (!page?.nextCursor) return;
-    setHistory((items) => [...items, cursor]);
-    void load(page.nextCursor);
+    void load(page.nextCursor, [...history, cursor]);
   };
   const previous = () => {
     const prior = history.at(-1);
     if (prior === undefined) return;
-    setHistory((items) => items.slice(0, -1));
-    void load(prior);
+    void load(prior, history.slice(0, -1));
   };
   return { datasets: page?.datasets ?? [], loading, error, next, previous, hasNext: Boolean(page?.nextCursor), hasPrevious: history.length > 0 };
 }
@@ -118,6 +124,8 @@ function readSearchQueryFromHash(): string {
 
 export function SearchPage({ ready }: { ready: boolean }) {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const listing = useDatasets(ready, t);
   const [selected, setSelected] = useState("");
   const [selectedNameResult, setSelectedNameResult] = useState<DatasetSummary | null>(null);
@@ -136,6 +144,9 @@ export function SearchPage({ ready }: { ready: boolean }) {
   const lastNameQuery = useRef("");
   const pageDataset = listing.datasets.find((item) => item.manifestArtifactId === selected);
   const dataset = selectedNameResult?.manifestArtifactId === selected ? selectedNameResult : pageDataset;
+  const datasetId = dataset?.manifestArtifactId;
+  const datasetHash = dataset?.manifestContentHash;
+  const datasetValid = dataset?.verificationState === "VALID";
   const nameQuery = query.trim().toLowerCase();
   const matchingDatasets = nameMatches?.datasets ?? [];
   const pickerDatasets = dataset && !listing.datasets.some((item) => item.manifestArtifactId === selected)
@@ -175,11 +186,11 @@ export function SearchPage({ ready }: { ready: boolean }) {
     const timer = window.setTimeout(() => {
       void desktopIpc.searchDatasetNames(nameQuery, "20", nameCursor)
         .then((page) => { if (active && requestId === nameSearchSequence.current) setNameMatches(page); })
-        .catch((reason: unknown) => { if (active && requestId === nameSearchSequence.current) setError(safeError(reason, t)); })
+        .catch((reason: unknown) => { if (active && requestId === nameSearchSequence.current) setError(safeError(reason, tRef.current)); })
         .finally(() => { if (active && requestId === nameSearchSequence.current) setNameSearching(false); });
     }, 220);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [nameQuery, nameCursor, t]);
+  }, [nameQuery, nameCursor]);
 
   useEffect(() => {
     if (!listing.datasets.some((item) => item.manifestArtifactId === selected)
@@ -190,31 +201,35 @@ export function SearchPage({ ready }: { ready: boolean }) {
   }, [listing.datasets, selected, selectedNameResult]);
 
   const search = useCallback(async (cursor = "", queryValue = query.trim()) => {
-    if (!queryValue) { setError(t("search.enterWords")); setResult(null); return; }
-    if (!dataset || dataset.verificationState !== "VALID") return;
+    if (!queryValue) { setError(tRef.current("search.enterWords")); setResult(null); return; }
+    if (!ready || !datasetId || !datasetHash || !datasetValid) return;
     const requestId = ++requestSequence.current;
-    lastQueryKey.current = `${dataset.manifestArtifactId}\u0000${dataset.manifestContentHash}\u0000${queryValue}`;
+    lastQueryKey.current = `${datasetId}\u0000${datasetHash}\u0000${queryValue}`;
     setLoading(true);
     setError(null);
     try {
-      const page = await desktopIpc.searchCorpus(dataset.manifestArtifactId, dataset.manifestContentHash, queryValue, cursor);
+      const page = await desktopIpc.searchCorpus(datasetId, datasetHash, queryValue, cursor);
       if (requestId !== requestSequence.current) return;
       setResult(page);
       setSubmitted(queryValue);
     } catch (reason) {
-      if (requestId === requestSequence.current) { setError(safeError(reason, t)); setResult(null); }
+      if (requestId === requestSequence.current) { setError(safeError(reason, tRef.current)); setResult(null); }
     } finally { if (requestId === requestSequence.current) setLoading(false); }
-  }, [dataset, query, t]);
+  }, [ready, datasetId, datasetHash, datasetValid, query]);
 
   useEffect(() => {
+    setLoading(false);
     const queryValue = query.trim();
-    if (!queryValue || !dataset || dataset.verificationState !== "VALID") return;
-    const key = `${dataset.manifestArtifactId}\u0000${dataset.manifestContentHash}\u0000${queryValue}`;
+    if (!ready || !queryValue || !datasetId || !datasetHash || !datasetValid) {
+      lastQueryKey.current = "";
+      return;
+    }
+    const key = `${datasetId}\u0000${datasetHash}\u0000${queryValue}`;
     const timer = window.setTimeout(() => {
       if (lastQueryKey.current !== key) void search("", queryValue);
     }, 220);
     return () => { window.clearTimeout(timer); requestSequence.current += 1; };
-  }, [query, dataset, search]);
+  }, [ready, query, datasetId, datasetHash, datasetValid, search]);
 
   if (!ready) return <section className="d5-panel"><Empty>{t("search.localWorkspace")}</Empty><button type="button" className="primary-action empty-inline-action" onClick={requestWorkspacePick}>{t("workbench.chooseWorkspace")}</button></section>;
   return <section className="d5-page" aria-label={t("search.localCorpus")}>

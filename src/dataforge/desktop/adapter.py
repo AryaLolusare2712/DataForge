@@ -1701,7 +1701,7 @@ class DesktopAdapter:
         active = self._worker_is_active(workspace, job_id)
         state = result["state"]
         result["can_cancel"] = state in {"QUEUED", "RUNNING"}
-        result["can_resume"] = state in {"QUEUED", "RUNNING"} and not active
+        result["can_resume"] = state in {"QUEUED", "RUNNING", "CANCELLING"} and not active
         result["can_retry"] = result["metrics"].get("task_retryable", 0) > 0 and not active
         return result
 
@@ -1717,7 +1717,7 @@ class DesktopAdapter:
         for job in jobs:
             active = self._worker_is_active(workspace, job["job_id"])
             job["can_cancel"] = job["state"] in {"QUEUED", "RUNNING"}
-            job["can_resume"] = job["state"] in {"QUEUED", "RUNNING"} and not active
+            job["can_resume"] = job["state"] in {"QUEUED", "RUNNING", "CANCELLING"} and not active
             job["can_retry"] = job["metrics"].get("task_retryable", 0) > 0 and not active
         return jobs
 
@@ -1750,11 +1750,14 @@ class DesktopAdapter:
         current = self._job_status(workspace, job_id)
         if self._worker_is_active(workspace, job_id):
             return current
-        if current["state"] not in {"QUEUED", "RUNNING"}:
+        if current["state"] not in {"QUEUED", "RUNNING", "CANCELLING"}:
             raise ProtocolFault("DF021")
         try:
             with self._service(workspace) as service:
                 service.recover_interrupted(job_id)
+            recovered = self._job_status(workspace, job_id)
+            if recovered["state"] == "CANCELLED":
+                return recovered
             self._start_worker(workspace, job_id)
             return self._job_status(workspace, job_id)
         except ProtocolFault:

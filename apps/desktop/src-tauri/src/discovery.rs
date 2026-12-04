@@ -26,6 +26,8 @@ pub(crate) fn validate(path: &Path, directory: bool) -> io::Result<()> {
             return Err(denied());
         }
     }
+    #[cfg(target_os = "macos")]
+    macos_acl::validate(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -46,6 +48,8 @@ pub(crate) fn prepare_directory(path: &Path) -> io::Result<()> {
             builder.mode(0o700);
         }
         builder.create(path)?;
+        #[cfg(target_os = "macos")]
+        macos_acl::clear(&fs::File::open(path)?)?;
         #[cfg(windows)]
         windows_acl(path, true)?;
     }
@@ -66,6 +70,10 @@ pub(crate) fn open_private(path: &Path, create: bool) -> io::Result<fs::File> {
         validate(path, false)?;
     }
     let file = opts.open(path)?;
+    #[cfg(target_os = "macos")]
+    if create {
+        macos_acl::clear(&file)?;
+    }
     #[cfg(windows)]
     if create {
         windows_acl(path, true)?;
@@ -81,6 +89,83 @@ pub(crate) fn open_private(path: &Path, create: bool) -> io::Result<fs::File> {
         }
     }
     Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use super::*;
+    use std::{
+        ffi::CString,
+        os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    };
+    type Acl = *mut libc::c_void;
+    extern "C" {
+        fn acl_get_file(path: *const libc::c_char, kind: libc::c_int) -> Acl;
+        fn acl_init(count: libc::c_int) -> Acl;
+        fn acl_free(object: Acl) -> libc::c_int;
+        fn acl_get_entry(acl: Acl, id: libc::c_int, entry: *mut Acl) -> libc::c_int;
+        fn acl_get_tag_type(entry: Acl, tag: *mut libc::c_int) -> libc::c_int;
+        fn acl_get_qualifier(entry: Acl) -> Acl;
+        fn acl_set_fd(fd: libc::c_int, acl: Acl) -> libc::c_int;
+        fn mbr_uid_to_uuid(uid: libc::uid_t, uuid: *mut u8) -> libc::c_int;
+    }
+    struct OwnedAcl(Acl);
+    impl Drop for OwnedAcl {
+        fn drop(&mut self) {
+            unsafe {
+                acl_free(self.0);
+            }
+        }
+    }
+    pub(super) fn clear(file: &fs::File) -> io::Result<()> {
+        let acl = OwnedAcl(unsafe { acl_init(0) });
+        if acl.0.is_null() || unsafe { acl_set_fd(file.as_raw_fd(), acl.0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    pub(super) fn validate(path: &Path) -> io::Result<()> {
+        let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| denied())?;
+        let acl = OwnedAcl(unsafe { acl_get_file(cpath.as_ptr(), 0x100) }); // ACL_TYPE_EXTENDED
+        if acl.0.is_null() {
+            let error = io::Error::last_os_error();
+            // Darwin also uses ENOENT for an existing object with no extended ACL.
+            if error.raw_os_error() == Some(libc::ENOENT) && fs::symlink_metadata(path).is_ok() {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        let mut owner = [0u8; 16];
+        if unsafe { mbr_uid_to_uuid(libc::geteuid(), owner.as_mut_ptr()) } != 0 {
+            return Err(denied());
+        }
+        let mut entry = std::ptr::null_mut();
+        let mut id = 0; // ACL_FIRST_ENTRY; subsequent entries use ACL_NEXT_ENTRY (-1).
+        loop {
+            if unsafe { acl_get_entry(acl.0, id, &mut entry) } != 0 {
+                // Darwin signals end of entries with EINVAL, not a zero entry count.
+                return if io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                };
+            }
+            id = -1;
+            let mut tag = 0;
+            if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                return Err(denied());
+            }
+            if tag == 1 {
+                // ACL_EXTENDED_ALLOW
+                let who = OwnedAcl(unsafe { acl_get_qualifier(entry) });
+                if who.0.is_null()
+                    || unsafe { std::slice::from_raw_parts(who.0.cast::<u8>(), 16) } != owner
+                {
+                    return Err(denied());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -140,6 +225,50 @@ mod tests {
             .read_to_string(&mut token)
             .unwrap();
         assert_eq!(token, "private token");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rejects_macos_acl_grants_and_clears_inherited_acl_before_writing() {
+        fn chmod(path: &Path, rule: &str) {
+            assert!(std::process::Command::new("/bin/chmod")
+                .args(["+a", rule])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let root = std::env::temp_dir().join(format!("df-acl-{}", uuid::Uuid::new_v4()));
+        prepare_directory(&root).unwrap();
+        let path = root.join("live.json");
+        drop(open_private(&path, true).unwrap());
+        chmod(&path, "everyone allow read");
+        assert_eq!(
+            validate(&path, false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(open_private(&path, false).is_err());
+        fs::remove_file(&path).unwrap();
+        chmod(
+            &root,
+            "everyone allow read,search,file_inherit,directory_inherit",
+        );
+        assert!(prepare_directory(&root).is_err());
+        assert!(open_private(&path, true).is_err());
+        let private = root.join("private");
+        prepare_directory(&private).unwrap();
+        drop(open_private(&private.join("live.json"), true).unwrap());
+        assert!(validate(&private, true).is_ok());
+        // Exercise file creation beneath an inheritable owner-only ACL as well.
+        macos_acl::clear(&fs::File::open(&root).unwrap()).unwrap();
+        let user = std::env::var("USER").unwrap();
+        chmod(
+            &private,
+            &format!("user:{user} allow read,write,file_inherit"),
+        );
+        drop(open_private(&private.join("other.json"), true).unwrap());
+        assert!(validate(&private.join("other.json"), false).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 

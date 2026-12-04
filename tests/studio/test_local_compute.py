@@ -755,18 +755,17 @@ def test_config_integer_fields_preserve_integral_values_and_defaults(field, defa
     assert getattr(parsed, field) == (default if value is None or value == "" else 30)
 
 
-def test_new_directory_export_keeps_fast_move_without_copying_weights(tmp_path, monkeypatch):
-    import dataforge.studio.local as local
+def test_new_directory_export_publishes_detached_snapshot(tmp_path):
+    from dataforge.studio.local import _move_or_copy_dir_atomic
 
     source, destination = tmp_path / "source", tmp_path / "export"
     source.mkdir()
-    (source / "model").write_bytes(b"weights")
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("A same-filesystem move must not copy the whole checkpoint")
-
-    monkeypatch.setattr(local, "_copy_artifact_tree", forbidden)
-    local._move_or_copy_dir_atomic(source, destination)
+    weights = source / "model"
+    weights.write_bytes(b"weights")
+    with weights.open("r+b") as worker_handle:
+        _move_or_copy_dir_atomic(source, destination)
+        worker_handle.write(b"changed")
+    assert weights.read_bytes() == b"changed"
     assert (destination / "model").read_bytes() == b"weights"
 
 

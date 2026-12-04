@@ -405,6 +405,7 @@ class ColabComputeBackend:
                 if watcher.ident is not None:
                     watcher.join(timeout=1)
             check_cancelled()
+            retrieval_error: Exception | None = None
             downloaded: dict[str, str] = {}
             download_metadata: dict[str, dict[str, Any]] = {}
             persisted_dl_events: list[dict[str, Any]] = []
@@ -449,57 +450,77 @@ class ColabComputeBackend:
                                 and declared_size > max_direct_fallback_bytes
                             )
                         )
-                        if use_streaming and hasattr(client, "download_file_to_path"):
-                            allow_fallback = not (
-                                isinstance(declared_size, int)
-                                and not isinstance(declared_size, bool)
-                                and declared_size > max_direct_fallback_bytes
-                            )
-                            artifact_dl_events: list[dict[str, Any]] = []
-
-                            def _on_dl_progress(
-                                ev: dict[str, Any],
-                                bucket: list[dict[str, Any]] = artifact_dl_events,
-                            ) -> None:
-                                bucket.append(ev)
-                                if request.on_event is not None:
-                                    request.on_event(ev)
-
-                            dl_kwargs: dict[str, Any] = {
-                                "expected_sha256": expected_sha,
-                                "allow_contents_fallback": allow_fallback,
-                                "on_progress": _on_dl_progress,
-                                "cancel_event": request.cancel_event,
-                            }
-                            if download_chunk_bytes is not None:
-                                dl_kwargs["chunk_size"] = download_chunk_bytes
-                            try:
-                                dl_info = client.download_file_to_path(
-                                    connection_info,
-                                    jpath,
-                                    local_path,
-                                    **dl_kwargs,
+                        try:
+                            if use_streaming and not hasattr(client, "download_file_to_path"):
+                                if isinstance(declared_size, int) and declared_size > max_direct_fallback_bytes:
+                                    res["download_skipped_reason"] = "streaming_endpoint_unavailable_for_large_artifact"
+                                    res["remote_artifact_path"] = remote_p
+                                    res["large_artifact_guidance"] = build_large_artifact_guidance(
+                                        remote_p, size_bytes=declared_size,
+                                        reason=res["download_skipped_reason"],
+                                    )
+                                    continue
+                            if use_streaming and hasattr(client, "download_file_to_path"):
+                                allow_fallback = not (
+                                    isinstance(declared_size, int)
+                                    and not isinstance(declared_size, bool)
+                                    and declared_size > max_direct_fallback_bytes
                                 )
-                            except ColabStreamingUnavailableError:
-                                res["download_skipped_reason"] = "streaming_endpoint_unavailable_for_large_artifact"
-                                res["remote_artifact_path"] = remote_p
-                                res["large_artifact_guidance"] = build_large_artifact_guidance(
-                                    remote_p,
-                                    size_bytes=declared_size if isinstance(declared_size, int) else None,
-                                    reason="streaming_endpoint_unavailable_for_large_artifact",
+                                artifact_dl_events: list[dict[str, Any]] = []
+
+                                def _on_dl_progress(
+                                    ev: dict[str, Any],
+                                    bucket: list[dict[str, Any]] = artifact_dl_events,
+                                ) -> None:
+                                    bucket.append(ev)
+                                    if request.on_event is not None:
+                                        request.on_event(ev)
+
+                                dl_kwargs: dict[str, Any] = {
+                                    "expected_sha256": expected_sha,
+                                    "allow_contents_fallback": allow_fallback,
+                                    "on_progress": _on_dl_progress,
+                                    "cancel_event": request.cancel_event,
+                                }
+                                if download_chunk_bytes is not None:
+                                    dl_kwargs["chunk_size"] = download_chunk_bytes
+                                try:
+                                    dl_info = client.download_file_to_path(
+                                        connection_info,
+                                        jpath,
+                                        local_path,
+                                        **dl_kwargs,
+                                    )
+                                except ColabStreamingUnavailableError:
+                                    res["download_skipped_reason"] = "streaming_endpoint_unavailable_for_large_artifact"
+                                    res["remote_artifact_path"] = remote_p
+                                    res["large_artifact_guidance"] = build_large_artifact_guidance(
+                                        remote_p,
+                                        size_bytes=declared_size if isinstance(declared_size, int) else None,
+                                        reason="streaming_endpoint_unavailable_for_large_artifact",
+                                    )
+                                    continue
+                                downloaded[local_key] = str(dl_info["path"])
+                                download_metadata[local_key] = dict(dl_info)
+                                persisted_dl_events.extend(_sample_progress_events(artifact_dl_events))
+                            else:
+                                raw_bytes = client.download_file_from_jupyter(connection_info, jpath)
+                                tmp_path = local_path.with_name(
+                                    f".{local_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
                                 )
-                                continue
-                            downloaded[local_key] = str(dl_info["path"])
-                            download_metadata[local_key] = dict(dl_info)
-                            persisted_dl_events.extend(_sample_progress_events(artifact_dl_events))
-                        else:
-                            raw_bytes = client.download_file_from_jupyter(connection_info, jpath)
-                            tmp_path = local_path.with_name(
-                                f".{local_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                                tmp_path.write_bytes(raw_bytes)
+                                tmp_path.replace(local_path)
+                                downloaded[local_key] = str(local_path)
+                        except StudioRunCancelled:
+                            raise
+                        except (StudioError, OSError) as exc:
+                            retrieval_error = exc
+                            res["download_skipped_reason"] = "artifact_retrieval_failed"
+                            res["remote_artifact_path"] = remote_p
+                            res["large_artifact_guidance"] = build_large_artifact_guidance(
+                                remote_p, size_bytes=declared_size if isinstance(declared_size, int) else None,
+                                reason="artifact_retrieval_failed",
                             )
-                            tmp_path.write_bytes(raw_bytes)
-                            tmp_path.replace(local_path)
-                            downloaded[local_key] = str(local_path)
                 if persisted_dl_events:
                     merged_events = [*list(events), *persisted_dl_events]
                     if len(merged_events) > MAX_LIVE_TELEMETRY_EVENTS:
@@ -511,18 +532,21 @@ class ColabComputeBackend:
                 res["downloaded_artifacts"] = downloaded
             res["resolved_runtime_spec"] = resolved_spec_id
             check_cancelled()
-            preserve_runtime = bool(res.get("download_skipped_reason"))
-            if preserve_runtime:
+            if res.get("download_skipped_reason"):
                 res["runtime_name"] = runtime_name
                 res["runtime_preserved"] = True
-                if self._save_runtime is not None:
-                    now = utc_now_iso()
-                    self._save_runtime({
-                        "runtime_name": runtime_name, "spec_id": resolved_spec_id,
-                        "started_at": now, "last_used_at": now,
-                        "connection_info": dict(connection_info),
-                    })
+                if self._save_runtime is None:
+                    raise StudioError("DF099", "Cannot preserve Colab runtime without durable runtime storage")
+                now = utc_now_iso()
+                self._save_runtime({
+                    "runtime_name": runtime_name, "spec_id": resolved_spec_id,
+                    "started_at": now, "last_used_at": now,
+                    "connection_info": dict(connection_info),
+                })
+                preserve_runtime = True
             res["gpu_auto_shutdown"] = not preserve_runtime
+            if retrieval_error is not None:
+                raise retrieval_error
             return res
         except Exception:
             had_error = True

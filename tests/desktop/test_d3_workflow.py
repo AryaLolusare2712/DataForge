@@ -494,3 +494,25 @@ def test_recent_and_detail_read_model_comes_from_m8_service(tmp_path):
     assert displayed["job_id"] == canonical["job_id"]
     assert displayed["expected_task_count"] == canonical["expected_task_count"]
     assert len(displayed["tasks"]) <= 100
+
+
+def test_resume_inactive_cancelling_job_settles_without_starting_worker(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = tmp_path / "source.txt"
+    source.write_text("cancel an interrupted worker", encoding="utf-8")
+    adapter = DesktopAdapter(start_workers=False)
+    _dispatch(adapter, "workspace.init", workspace=str(workspace))
+    ingested = _dispatch(adapter, "source.ingest_file", workspace=str(workspace), source=str(source))
+    submitted = _dispatch(adapter, "job.submit", workspace=str(workspace), materialization_id=ingested["materialization_id"], profile="text")
+    job_id = submitted["job_id"]
+    with MultiworkerService(workspace, owner_instance_id="exited-worker") as service:
+        task = service.repository.list_tasks(job_id)[0]
+        service.repository.claim_task(job_id, task["task_id"], owner_instance_id=service.owner_instance_id, process_id=service.process_id)
+        assert service.cancel(job_id)["state"] == "CANCELLING"
+    monkeypatch.setattr(adapter, "_start_worker", lambda *args: pytest.fail("Cancelled jobs must not spawn a worker"))
+    assert _dispatch(adapter, "job.status", workspace=str(workspace), job_id=job_id)["can_resume"]
+    recent = adapter._recent_jobs(workspace)
+    assert recent[0]["can_resume"]
+    result = _dispatch(adapter, "job.resume", workspace=str(workspace), job_id=job_id)
+    assert result["state"] == "CANCELLED" and not result["can_resume"]

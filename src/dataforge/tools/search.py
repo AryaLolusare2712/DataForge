@@ -6,10 +6,12 @@ import json
 import re
 import unicodedata
 from bisect import insort
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
+from threading import Lock
 from typing import Any
 
-from dataforge.artifacts.local import ArtifactCollisionError
+from dataforge.artifacts.local import ArtifactCollisionError, LocalArtifactStore, artifact_dependency_fingerprint
 from dataforge.artifacts.record_ndjson import encode_record, iter_record_ndjson
 from dataforge.artifacts.store import ArtifactStore
 from dataforge.datasets.common import canonical_bytes, digest_id
@@ -34,6 +36,9 @@ MAX_RECORDS = 100_000
 MAX_QUERY_CHARS = 512
 MAX_SOURCE_FILTERS = 64
 MAX_SNIPPET_CHARS = 240
+_VERIFIED_CORPORA: OrderedDict[tuple, tuple] = OrderedDict()
+_VERIFICATION_LOCK = Lock()
+_MAX_VERIFIED_CORPORA = 128
 
 
 class SearchFailure(ValueError):
@@ -205,6 +210,19 @@ def _verified_corpus(
     if not refs:
         raise SearchFailure("DF606")
     _validate_corpus_limits(store, refs)
+    fingerprint = None
+    cache_key = None
+    if isinstance(store, LocalArtifactStore):
+        cache_key = (str(store.objects_dir.resolve()), manifest_ref.artifact_id, manifest_ref.content_hash)
+        try:
+            fingerprint = artifact_dependency_fingerprint(store, manifest_ref, value)
+        except OSError:
+            pass
+        with _VERIFICATION_LOCK:
+            if fingerprint is not None and _VERIFIED_CORPORA.get(cache_key) == fingerprint:
+                _VERIFIED_CORPORA.move_to_end(cache_key)
+                return value["dataset_id"], tuple(refs)
+            _VERIFIED_CORPORA.pop(cache_key, None)
     try:
         verification = verify_manifest(store, value)
     except (KeyError, OSError, TypeError, ValueError):
@@ -214,6 +232,17 @@ def _verified_corpus(
     dataset_id = value.get("dataset_id")
     if not isinstance(dataset_id, str) or not dataset_id:
         raise SearchFailure("DF606")
+    if fingerprint is not None:
+        try:
+            unchanged = artifact_dependency_fingerprint(store, manifest_ref, value) == fingerprint
+        except OSError:
+            unchanged = False
+        if unchanged:
+            with _VERIFICATION_LOCK:
+                _VERIFIED_CORPORA[cache_key] = fingerprint
+                _VERIFIED_CORPORA.move_to_end(cache_key)
+                while len(_VERIFIED_CORPORA) > _MAX_VERIFIED_CORPORA:
+                    _VERIFIED_CORPORA.popitem(last=False)
     return dataset_id, tuple(refs)
 
 

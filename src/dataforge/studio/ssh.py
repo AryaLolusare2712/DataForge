@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from dataforge.security.paths import contained_destination, destination_key, external_relative_path
 from dataforge.security.sandbox import sanitized_subprocess_env
 from dataforge.security.secrets import (
     STANDARD_SECRET_SLOTS,
@@ -223,13 +224,10 @@ def _safe_job_tag(job_tag: str) -> str:
 
 
 def _safe_remote_rel_path(raw_name: str) -> str:
-    clean = str(raw_name or "").strip()
-    if not clean or "\x00" in clean or "\\" in clean or clean.startswith("/"):
-        raise StudioError("DF618", f"Invalid upload filename for SSH stage: {raw_name!r}")
-    parts = [part for part in clean.split("/") if part]
-    if not parts or any(part in {".", ".."} for part in parts):
-        raise StudioError("DF618", f"Unsafe upload filename for SSH stage: {raw_name!r}")
-    return "/".join(parts)
+    try:
+        return external_relative_path(str(raw_name or "")).as_posix()
+    except ValueError:
+        raise StudioError("DF618", f"Unsafe upload filename for SSH stage: {raw_name!r}") from None
 
 
 def _normalize_remote_base(remote_work_dir: str) -> str:
@@ -551,9 +549,14 @@ def run_ssh_script(
         with tempfile.TemporaryDirectory(prefix="df_ssh_stage_") as stage_raw:
             stage_dir = Path(stage_raw)
             staged_items: list[tuple[Path, str]] = []
+            destinations = {destination_key(script_filename)}
             for remote_name, content in uploads:
                 rel = _safe_remote_rel_path(remote_name)
-                local_file = stage_dir / rel
+                key = destination_key(rel)
+                if key in destinations:
+                    raise StudioError("DF618", "Duplicate normalized SSH upload destination")
+                destinations.add(key)
+                local_file = contained_destination(stage_dir, rel)
                 local_file.parent.mkdir(parents=True, exist_ok=True)
                 if isinstance(content, Path):
                     shutil.copyfile(content, local_file)

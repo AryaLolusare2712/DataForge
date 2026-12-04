@@ -309,6 +309,11 @@ export function ReviewPage({ ready }: { ready: boolean }) {
   tRef.current = t;
   const [items, setItems] = useState<ReviewSummary[]>([]);
   const [filter, setFilter] = useState("OPEN");
+  const [cursor, setCursor] = useState("");
+  const cursorRef = useRef(cursor);
+  cursorRef.current = cursor;
+  const [nextCursor, setNextCursor] = useState("");
+  const [history, setHistory] = useState<string[]>([]);
   const queueSequence = useRef(0);
   const filterRef = useRef(filter);
   filterRef.current = filter;
@@ -316,7 +321,10 @@ export function ReviewPage({ ready }: { ready: boolean }) {
   const [requestedItemId, setRequestedItemId] = useState<string>(readReviewItemParamFromHash);
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<ReviewDetail | null>(null);
-  const [pending, setPending] = useState<"ACCEPT" | "REJECT" | "EDIT" | null>(null);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const detailSequence = useRef(0);
+  const [pending, setPending] = useState<{ reviewId: string; version: number; action: "ACCEPT" | "REJECT" | "EDIT" } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [editInput, setEditInput] = useState("");
@@ -330,9 +338,9 @@ export function ReviewPage({ ready }: { ready: boolean }) {
 
   useEffect(() => {
     if (pending) {
-      const target = pending === "EDIT"
+      const target = pending?.action === "EDIT"
         ? document.getElementById("review-edit-input")
-        : pending === "REJECT"
+        : pending?.action === "REJECT"
           ? document.getElementById("review-reason")
           : confirmRef.current?.querySelector<HTMLElement>("button:not(:disabled)");
       target?.focus();
@@ -355,17 +363,20 @@ export function ReviewPage({ ready }: { ready: boolean }) {
     return () => document.removeEventListener("keydown", cancelOnEscape);
   }, [pending, loading]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (pageCursor = cursorRef.current, pageHistory?: string[]) => {
     if (!ready || submittingRef.current) return;
     const requestId = ++queueSequence.current;
     const isCurrent = () => requestId === queueSequence.current && filter === filterRef.current;
     setLoading(true);
     try {
-      const result = await desktopIpc.listReviews(filter, "20");
+      const result = await desktopIpc.listReviews(filter, "20", pageCursor);
       if (!isCurrent()) return;
       setItems(result.items);
+      setCursor(pageCursor);
+      setNextCursor(result.nextCursor);
+      if (pageHistory) setHistory(pageHistory);
       setSelected((current) => {
-        if (requestedItemId && result.items.some((item) => item.reviewId === requestedItemId)) {
+        if (requestedItemId && (!current || current === requestedItemId)) {
           return requestedItemId;
         }
         return current && result.items.some((item) => item.reviewId === current)
@@ -384,10 +395,10 @@ export function ReviewPage({ ready }: { ready: boolean }) {
   }, []);
 
   useEffect(() => {
-    if (!submitting && requestedItemId && items.some((item) => item.reviewId === requestedItemId)) {
+    if (!submitting && requestedItemId) {
       setSelected(requestedItemId);
     }
-  }, [requestedItemId, items, submitting]);
+  }, [requestedItemId, submitting]);
 
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
@@ -397,17 +408,20 @@ export function ReviewPage({ ready }: { ready: boolean }) {
     });
   }, [ready, refresh]);
   useEffect(() => {
+    const requestId = ++detailSequence.current;
     let active = true;
+    setPending(null);
+    setWatchReplacement(false);
     if (!ready || !selected) { setDetail(null); return; }
     setDetail(null);
     setError(null);
     void desktopIpc.getReview(selected).then((result) => {
-      if (!active) return;
+      if (!active || selectedRef.current !== selected || requestId !== detailSequence.current) return;
       setDetail(result);
       setEditInput(result.candidate.editableInput ?? "");
       setError(null);
-    }).catch((reason: unknown) => { if (active) setError(safeError(reason, tRef.current)); });
-    return () => { active = false; };
+    }).catch((reason: unknown) => { if (active && selectedRef.current === selected && requestId === detailSequence.current) setError(safeError(reason, tRef.current)); });
+    return () => { active = false; detailSequence.current += 1; };
   }, [ready, selected]);
 
   useEffect(() => {
@@ -415,9 +429,10 @@ export function ReviewPage({ ready }: { ready: boolean }) {
     let active = true;
     let timer = 0;
     const poll = async () => {
+      const requestId = ++detailSequence.current;
       try {
         const result = await desktopIpc.getReview(selected);
-        if (!active) return;
+        if (!active || selectedRef.current !== selected || requestId !== detailSequence.current) return;
         setDetail(result);
         if (result.replacement?.reqa) {
           setWatchReplacement(false);
@@ -435,21 +450,42 @@ export function ReviewPage({ ready }: { ready: boolean }) {
     return () => { active = false; window.clearTimeout(timer); };
   }, [ready, selected, watchReplacement]);
 
+  async function refreshDetail(reviewId: string) {
+    const requestId = ++detailSequence.current;
+    try {
+      const result = await desktopIpc.getReview(reviewId);
+      if (selectedRef.current === reviewId && requestId === detailSequence.current) setDetail(result);
+    } catch (reason) {
+      if (selectedRef.current === reviewId && requestId === detailSequence.current) setError(safeError(reason, tRef.current));
+    }
+  }
+
+  useEffect(() => {
+    setPending((current) => current && (current.reviewId !== selected || current.version !== detail?.version) ? null : current);
+  }, [selected, detail?.version]);
+
   async function commitAction() {
     if (!detail || !pending || submittingRef.current) return;
+    if (pending.reviewId !== selectedRef.current || pending.reviewId !== detail.reviewId || pending.version !== detail.version) {
+      setPending(null);
+      return;
+    }
+    detailSequence.current += 1;
     queueSequence.current += 1;
     submittingRef.current = true;
     setSubmitting(true);
     setLoading(true);
     try {
-      const updated = pending === "ACCEPT"
+      const updated = pending?.action === "ACCEPT"
         ? await desktopIpc.acceptReview(detail.reviewId, detail.version)
-        : pending === "REJECT"
+        : pending?.action === "REJECT"
           ? await desktopIpc.rejectReview(detail.reviewId, detail.version, reasonCode)
           : await desktopIpc.editReview(detail.reviewId, detail.version, editInput);
       setPending(null);
-      const list = await desktopIpc.listReviews(filter, "20");
+      const list = await desktopIpc.listReviews(filter, "20", cursorRef.current);
       setItems(list.items);
+      setNextCursor(list.nextCursor);
+      if (selectedRef.current !== updated.reviewId) return;
       setDetail(updated);
       setWatchReplacement(Boolean(updated.replacementJobId));
       setError(null);
@@ -460,8 +496,9 @@ export function ReviewPage({ ready }: { ready: boolean }) {
         setPending(null);
         try {
           const latest = await desktopIpc.getReview(detail.reviewId);
+          if (selectedRef.current !== latest.reviewId) return;
           setDetail(latest);
-          const queue = await desktopIpc.listReviews(filter, "20");
+          const queue = await desktopIpc.listReviews(filter, "20", cursorRef.current);
           setItems(queue.items);
           setError(t("review.changedElsewhere"));
         } catch (refreshError) {
@@ -480,7 +517,7 @@ export function ReviewPage({ ready }: { ready: boolean }) {
 
   function requestAction(action: "ACCEPT" | "REJECT" | "EDIT", event: MouseEvent<HTMLButtonElement>) {
     focusReturnRef.current = event.currentTarget;
-    setPending(action);
+    if (detail && detail.reviewId === selectedRef.current) setPending({ reviewId: detail.reviewId, version: detail.version, action });
   }
 
   useEffect(() => {
@@ -518,10 +555,10 @@ export function ReviewPage({ ready }: { ready: boolean }) {
         }
       } else if (key === "a" && detail && (detail.state === "OPEN" || detail.state === "CLAIMED")) {
         event.preventDefault();
-        setPending("ACCEPT");
+        setPending({ reviewId: detail.reviewId, version: detail.version, action: "ACCEPT" });
       } else if (key === "r" && detail && (detail.state === "OPEN" || detail.state === "CLAIMED")) {
         event.preventDefault();
-        setPending("REJECT");
+        setPending({ reviewId: detail.reviewId, version: detail.version, action: "REJECT" });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -541,8 +578,12 @@ export function ReviewPage({ ready }: { ready: boolean }) {
       </div>
       {error && <p className="data-error" role="alert">{error} · {t("review.refreshBeforeRetry")}</p>}
       <div className="review-filters" role="group" aria-label={t("review.status")}>
-        {(["OPEN", "CLAIMED", "DECIDED", "CANCELLED", "INVALID"] as const).map((state) => <button key={state} disabled={submitting} className={filter === state ? "selected" : ""} aria-pressed={filter === state} onClick={() => { if (state === filter) return; queueSequence.current += 1; filterRef.current = state; setItems([]); setSelected(null); setDetail(null); setFilter(state); setPending(null); setWatchReplacement(false); }}>{reviewStateLabel(state, t)}</button>)}
+        {(["OPEN", "CLAIMED", "DECIDED", "CANCELLED", "INVALID"] as const).map((state) => <button key={state} disabled={submitting} className={filter === state ? "selected" : ""} aria-pressed={filter === state} onClick={() => { if (state === filter) return; queueSequence.current += 1; filterRef.current = state; setItems([]); setSelected(null); setDetail(null); setFilter(state); setCursor(""); cursorRef.current = ""; setNextCursor(""); setHistory([]); setPending(null); setWatchReplacement(false); }}>{reviewStateLabel(state, t)}</button>)}
         <span className="review-shortcuts-hint">{t("review.shortcutsHint")}</span>
+      </div>
+      <div className="page-controls">
+        <button className="secondary-action" disabled={!history.length || loading || submitting} onClick={() => void refresh(history.at(-1)!, history.slice(0, -1))}>{t("datasets.previous")}</button>
+        <button className="secondary-action" disabled={!nextCursor || loading || submitting} onClick={() => void refresh(nextCursor, [...history, cursor])}>{t("datasets.next")}</button>
       </div>
       <div className="data-layout review-layout">
         <div className="data-list" aria-label={t("review.items")}>{items.length === 0 ? <Empty message={t("review.noItems")} /> : items.map((item) => <button key={item.reviewId} disabled={submitting} className={`data-list-item${selected === item.reviewId ? " selected" : ""}`} aria-pressed={selected === item.reviewId} onClick={() => { setSelected(item.reviewId); setPending(null); setWatchReplacement(false); }}><strong>{qaStatusLabel(item.qaStatus, t)} · {t(item.mode === "source_only" ? "review.sourceAndOutput" : "review.expectedOutput")}</strong><span>{item.sourcePreview ?? t("common.emptyValue")}</span><small>{new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US").format(new Date(item.updatedAt))}</small></button>)}</div>
@@ -550,11 +591,11 @@ export function ReviewPage({ ready }: { ready: boolean }) {
           <div className="data-detail-heading"><div><span className="eyebrow">{qaStatusLabel(detail.qa.status, t)} · {reviewStateLabel(detail.state, t)}</span><h2 ref={detailHeadingRef} tabIndex={-1}>{t("review.item")}</h2></div></div>
           <div className="review-content"><h3>{t("review.data")}</h3><label>{t("review.source")}<pre>{detail.candidate.inputPreview ?? t("common.emptyValue")}</pre></label>{detail.candidate.targetIsNull ? <p className="null-target">{t("review.noExpectedOutput")}</p> : <label>{t("review.expectedOutput")}<pre>{detail.candidate.targetPreview ?? t("common.emptyValue")}</pre></label>}<h3>{t("review.qualityChecks")}</h3><p>{qaStatusExplanation(detail.qa.status, t)}</p><details className="review-findings"><summary>{detail.qa.findings.length ? t("review.findingDetails", { count: detail.qa.findings.length }) : t("review.noFindingDetails")}</summary>{detail.qa.findings.length ? <ul>{detail.qa.findings.map((finding, index) => <li key={`${finding.validatorId}:${finding.detailCode}:${index}`}>{finding.severity} · {finding.validatorId} · {finding.detailCode}</li>)}</ul> : <p>{t("review.noFindings")}</p>}</details></div>
           {detail.decision && <p className="canonical-decision">{t("review.decisionRecorded", { decision: decisionLabel(detail.decision.action, t), date: new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US").format(new Date(detail.decision.acceptedAt)) })}</p>}
-          {detail.replacement && <div className="replacement-panel"><h3>{t("review.replacement")}</h3><p>{detail.replacement.inputPreview}</p><p>{t("review.qualityCheck", { status: qaStatusLabel(detail.replacement.reqa?.status ?? "PENDING", t) })}</p><button className="secondary-action" onClick={() => void desktopIpc.getReview(detail.reviewId).then(setDetail).catch((reason) => setError(safeError(reason, tRef.current)))}>{t("review.refreshReplacement")}</button></div>}
+          {detail.replacement && <div className="replacement-panel"><h3>{t("review.replacement")}</h3><p>{detail.replacement.inputPreview}</p><p>{t("review.qualityCheck", { status: qaStatusLabel(detail.replacement.reqa?.status ?? "PENDING", t) })}</p><button className="secondary-action" onClick={() => void refreshDetail(detail.reviewId)}>{t("review.refreshReplacement")}</button></div>}
           {detail.state === "OPEN" || detail.state === "CLAIMED" ? <div className="review-actions"><h3>{t("review.chooseAction")}</h3><div className="action-buttons"><button className="primary-action" disabled={loading || submitting} onClick={(event) => requestAction("ACCEPT", event)}>{t("review.accept")}</button><button className="secondary-action danger-button" disabled={loading || submitting} onClick={(event) => requestAction("REJECT", event)}>{t("review.reject")}</button><button className="secondary-action" disabled={loading || submitting || !detail.candidate.editAvailable} onClick={(event) => requestAction("EDIT", event)}>{t("review.edit")}</button></div>
-            {pending === "REJECT" && <label>{t("review.reasonCode")}<input id="review-reason" value={reasonCode} maxLength={128} onChange={(event) => setReasonCode(event.target.value)} /></label>}
-            {pending === "EDIT" && <label>{t("review.editedSource")}<textarea id="review-edit-input" value={editInput} maxLength={65536} onChange={(event) => setEditInput(event.target.value)} /></label>}
-            {pending && <div className="confirm-panel" ref={confirmRef} role="group" aria-labelledby="review-confirm-title" aria-describedby="review-confirm-copy"><strong id="review-confirm-title">{pending === "ACCEPT" ? t("review.confirmAccept") : pending === "REJECT" ? t("review.confirmReject") : t("review.confirmEdit")}</strong><p id="review-confirm-copy">{pending === "ACCEPT" ? t("review.acceptExplain") : pending === "REJECT" ? t("review.rejectExplain") : t("review.editExplain")}</p><button className="primary-action" disabled={loading || submitting || (pending === "REJECT" && !reasonCode.trim()) || (pending === "EDIT" && !editInput.trim())} onClick={() => void commitAction()}>{loading ? t("review.saving") : t("review.confirm")}</button><button className="secondary-action" disabled={loading || submitting} onClick={() => setPending(null)}>{t("review.cancel")}</button></div>}
+            {pending?.action === "REJECT" && <label>{t("review.reasonCode")}<input id="review-reason" value={reasonCode} maxLength={128} onChange={(event) => setReasonCode(event.target.value)} /></label>}
+            {pending?.action === "EDIT" && <label>{t("review.editedSource")}<textarea id="review-edit-input" value={editInput} maxLength={65536} onChange={(event) => setEditInput(event.target.value)} /></label>}
+            {pending && <div className="confirm-panel" ref={confirmRef} role="group" aria-labelledby="review-confirm-title" aria-describedby="review-confirm-copy"><strong id="review-confirm-title">{pending?.action === "ACCEPT" ? t("review.confirmAccept") : pending?.action === "REJECT" ? t("review.confirmReject") : t("review.confirmEdit")}</strong><p id="review-confirm-copy">{pending?.action === "ACCEPT" ? t("review.acceptExplain") : pending?.action === "REJECT" ? t("review.rejectExplain") : t("review.editExplain")}</p><button className="primary-action" disabled={loading || submitting || (pending?.action === "REJECT" && !reasonCode.trim()) || (pending?.action === "EDIT" && !editInput.trim())} onClick={() => void commitAction()}>{loading ? t("review.saving") : t("review.confirm")}</button><button className="secondary-action" disabled={loading || submitting} onClick={() => setPending(null)}>{t("review.cancel")}</button></div>}
           </div> : <p className="canonical-decision">{t("review.terminal")}</p>}
           <details className="provenance-panel"><summary>{t("review.audit", { count: detail.events.length })}</summary><dl><dt>{t("review.version")}</dt><dd>{detail.version}</dd><dt>{t("review.candidateArtifact")}</dt><dd><code>{detail.provenance.candidateArtifactId}</code></dd></dl>{detail.events.map((event) => <div key={`${event.eventSeq}:${event.eventType}`}><span>#{event.eventSeq} {event.eventType}</span><small>{event.stateAfter} · v{event.itemVersion}</small></div>)}</details>
         </>}</div>
