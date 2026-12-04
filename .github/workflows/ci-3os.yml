@@ -51,7 +51,9 @@ jobs:
 
       - name: Verify release gate policy
         if: runner.os == 'Linux'
-        run: ruby .github/workflows/tests/release_policy.rb
+        run: |
+          ruby .github/workflows/tests/release_policy.rb
+          ruby .github/workflows/tests/release_artifacts.rb
 
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -62,6 +64,24 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Identify Rust toolchain and build flags
+        id: rust-cache-key
+        shell: bash
+        run: |
+          ruby -rdigest -e 'puts "rustc=#{Digest::SHA256.hexdigest(IO.popen(["rustc", "-vV"], &:read))}"; puts "flags=#{Digest::SHA256.hexdigest(["cargo test --lib debug default-features", ENV["RUSTFLAGS"], ENV["CARGO_ENCODED_RUSTFLAGS"], ENV["CARGO_PROFILE_TEST_OPT_LEVEL"], ENV["CARGO_PROFILE_TEST_DEBUG"]].join("\0"))}"' >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo registry, git, and test build
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            apps/desktop/src-tauri/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-cache-key.outputs.rustc }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}-${{ steps.rust-cache-key.outputs.flags }}
 
       - name: Setup uv & Python 3.12.14
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6

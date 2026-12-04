@@ -93,6 +93,7 @@ export function CommandPalette({
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const modalRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
@@ -108,10 +109,14 @@ export function CommandPalette({
 
   useEffect(() => {
     if (!open) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setQuery("");
     setActiveIndex(0);
     const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (previousFocus?.isConnected) previousFocus.focus();
+    };
   }, [open]);
 
   useEffect(() => {
@@ -150,6 +155,7 @@ export function CommandPalette({
       executeCommand(filtered[activeIndex]);
     } else if (event.key === "Escape") {
       event.preventDefault();
+      event.stopPropagation();
       onClose();
     }
   }
@@ -162,7 +168,17 @@ export function CommandPalette({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="palette-modal" role="dialog" aria-modal="true" aria-label={t("palette.title")}>
+      <div ref={modalRef} className="palette-modal" role="dialog" aria-modal="true" aria-label={t("palette.title")}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") { event.preventDefault(); onClose(); }
+          if (event.key !== "Tab") return;
+          const controls = modalRef.current?.querySelectorAll<HTMLElement>("input, button:not(:disabled), [tabindex='0']");
+          if (!controls?.length) return;
+          const first = controls[0];
+          const last = controls[controls.length - 1];
+          if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+        }}>
         <div className="palette-search-row">
           <input
             ref={inputRef}

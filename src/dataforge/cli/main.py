@@ -669,13 +669,12 @@ def _live_command(args: argparse.Namespace) -> int:
         return 0
 
     try:
-        client = LiveClient()
         if op == "status":
-            dump(client.status())
+            dump(LiveClient().status())
             return 0
         if op == "go":
             dump(
-                client.navigate(
+                LiveClient().navigate(
                     args.route,
                     query=args.query,
                     split=args.split,
@@ -685,7 +684,7 @@ def _live_command(args: argparse.Namespace) -> int:
             return 0
         if op == "gpu":
             dump(
-                client.gpu(
+                LiveClient().gpu(
                     args.power,
                     target=args.target,
                     follow=not args.no_follow,
@@ -697,10 +696,10 @@ def _live_command(args: argparse.Namespace) -> int:
             raw_json = sys.stdin.read() if args.payload_json == "-" else args.payload_json
             payload = json.loads(raw_json) if raw_json.strip() else {}
             if not isinstance(payload, dict):
-                raise LiveSyncError("rpc payload must be a JSON object")
+                raise ValueError("rpc payload must be a JSON object")
             ws_str = str(args.ws.expanduser().resolve()) if args.ws is not None else None
             dump(
-                client.rpc(
+                LiveClient().rpc(
                     args.method,
                     payload,
                     workspace=ws_str,
@@ -728,7 +727,7 @@ def _live_command(args: argparse.Namespace) -> int:
                 raise LiveSyncError("batch ops must be a JSON array or NDJSON")
             ws_arg = getattr(args, "ws", None)
             ws_str = str(ws_arg.expanduser().resolve()) if ws_arg is not None else None
-            res = client.batch(
+            res = LiveClient().batch(
                 ops,
                 workspace=ws_str,
                 stop_on_error=args.stop_on_error,
@@ -751,19 +750,21 @@ def _live_command(args: argparse.Namespace) -> int:
             return 0
         if op == "schema":
             dump(
-                client.schema(
+                LiveClient().schema(
                     filter=getattr(args, "filter", None),
                     include_params=bool(getattr(args, "full", False)),
                 )
             )
             return 0
         if op == "watch":
-            for event in client.watch():
+            for event in LiveClient().watch():
                 print(json.dumps(event, ensure_ascii=False, separators=(",", ":")), flush=True)
             return 0
     except (LiveSyncError, ValueError, OSError) as exc:
         err_body: dict[str, object] = {"ok": False, "error": str(exc)}
-        exit_code = 1
+        exit_code = 2 if isinstance(exc, ValueError) else 1
+        if isinstance(exc, ValueError):
+            err_body["hint"] = "Provide valid JSON: an object for live rpc, or an array of operations for live batch."
         if isinstance(exc, LiveSyncError) and exc.code is not None:
             err_body["errorDetail"] = exc.to_detail()
             exit_code = exc.exit_code

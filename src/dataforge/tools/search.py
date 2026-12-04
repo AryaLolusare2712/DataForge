@@ -338,7 +338,7 @@ def _parse_json_line(line: bytes) -> dict[str, Any]:
     return value
 
 
-def _iter_documents(stream: Any, *, identity: str, dataset_id: str) -> Iterator[dict[str, Any]]:
+def _iter_documents(stream: Any, *, identity: str, dataset_id: str, expected_hash: str | None = None) -> Iterator[dict[str, Any]]:
     digest = hashlib.sha256()
     header_raw = _read_line(stream, MAX_INDEX_LINE_BYTES)
     header = _parse_json_line(header_raw)
@@ -370,6 +370,9 @@ def _iter_documents(stream: Any, *, identity: str, dataset_id: str) -> Iterator[
                 or row.get("body_sha256") != f"sha256:{digest.hexdigest()}"
                 or stream.read(1)
             ):
+                raise SearchFailure("DF605")
+            digest.update(raw)
+            if expected_hash is not None and f"sha256:{digest.hexdigest()}" != expected_hash:
                 raise SearchFailure("DF605")
             return
         if set(row) != {
@@ -547,6 +550,7 @@ def _publish_manifest(
 def _load_cached_index(
     store: ArtifactStore, *, identity: str, dataset_id: str,
     manifest_id: str | None = None,
+    validate: bool = True,
 ) -> tuple[dict[str, Any], ArtifactRef] | None:
     manifest = _read_index_manifest(store, identity, manifest_id=manifest_id)
     if manifest is None or manifest.get("dataset_id") != dataset_id:
@@ -557,12 +561,12 @@ def _load_cached_index(
             not store.exists(ref)
             or store.stat(ref).size_bytes != manifest["index_size_bytes"]
             or manifest["index_size_bytes"] > MAX_INDEX_BYTES
-            or store.hash(ref) != ref.content_hash
         ):
             return None
-        with store.open(ref) as stream:
-            for _row in _iter_documents(stream, identity=identity, dataset_id=dataset_id):
-                pass
+        if validate:
+            with store.open(ref) as stream:
+                for _row in _iter_documents(stream, identity=identity, dataset_id=dataset_id, expected_hash=ref.content_hash):
+                    pass
     except (OSError, ValueError):
         return None
     return manifest, ref
@@ -574,13 +578,14 @@ def _get_or_build_index(
     *,
     identity: str,
     dataset_id: str,
+    validate: bool = True,
 ) -> tuple[dict[str, Any], ArtifactRef]:
     manifest_id = _manifest_id(identity)
     data_id = _data_id(identity)
     recovering = False
     for _ in range(8):
         cached = _load_cached_index(
-            store, identity=identity, dataset_id=dataset_id, manifest_id=manifest_id
+            store, identity=identity, dataset_id=dataset_id, manifest_id=manifest_id, validate=validate,
         )
         if cached is not None:
             return cached
@@ -706,12 +711,13 @@ def _page_top(
     source_filters: tuple[str, ...],
     after: tuple[int, str, int, str] | None,
     limit: int,
+    expected_hash: str | None = None,
 ) -> list[tuple[tuple[int, str, int, str], dict[str, Any]]]:
     from dataforge.tools.api import MAX_PAGE_SIZE
 
     wanted = set(query_terms)
     best: list[tuple[tuple[int, str, int, str], dict[str, Any]]] = []
-    for row in _iter_documents(stream, identity=identity, dataset_id=dataset_id):
+    for row in _iter_documents(stream, identity=identity, dataset_id=dataset_id, expected_hash=expected_hash):
         if source_filters and row["source_asset_id"] not in source_filters:
             continue
         corpus_terms = set(row["terms"])
@@ -818,15 +824,21 @@ def search_corpus(
             raise ToolError("DF603")
         after = (position[0], position[1], position[2], position[3])
     try:
-        index_manifest, index_ref = _get_or_build_index(
-            store, refs, identity=identity, dataset_id=dataset_id
-        )
-        with store.open(index_ref) as stream:
-            page = _page_top(
-                stream, identity=identity, dataset_id=dataset_id,
-                query_terms=query_terms, source_filters=source_filters,
-                after=after, limit=limit,
+        for attempt in range(2):
+            index_manifest, index_ref = _get_or_build_index(
+                store, refs, identity=identity, dataset_id=dataset_id, validate=bool(attempt),
             )
+            try:
+                with store.open(index_ref) as stream:
+                    page = _page_top(
+                        stream, identity=identity, dataset_id=dataset_id,
+                        query_terms=query_terms, source_filters=source_filters,
+                        after=after, limit=limit, expected_hash=index_ref.content_hash,
+                    )
+                break
+            except SearchFailure:
+                if attempt:
+                    raise
     except ToolError:
         raise
     except SearchFailure as exc:

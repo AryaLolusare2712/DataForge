@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -499,7 +500,14 @@ def _resolve_emitted_artifact(work_dir_resolved: Path, raw_path: str) -> Path:
         resolved = cand.resolve()
     if not resolved.is_relative_to(work_dir_resolved):
         raise StudioError("DF099", f"Emitted artifact path outside work dir: {raw_path!r}")
-    return resolved
+    lexical = cand if cand.is_absolute() else work_dir_resolved / cand
+    for component in (lexical, *lexical.parents):
+        if component == work_dir_resolved:
+            break
+        if component.is_symlink():
+            raise StudioError("DF099", f"Symlinked emitted artifact: {raw_path!r}")
+    _validate_artifact_tree(lexical)
+    return lexical
 
 
 def _extract_artifact_targets(events: Sequence[Mapping[str, Any]]) -> list[tuple[str, str]]:
@@ -507,11 +515,89 @@ def _extract_artifact_targets(events: Sequence[Mapping[str, Any]]) -> list[tuple
     return targets
 
 
+def _artifact_entry_mode(metadata: os.stat_result) -> int:
+    mode = metadata.st_mode
+    if (not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) or
+            getattr(metadata, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        raise StudioError("DF099", "Symlinks and special files are forbidden in artifacts")
+    return mode
+
+
+def _walk_artifact_directory(source: Path, destination: Path | None = None) -> None:
+    """Pin directories on POSIX so swapping an ancestor cannot redirect a read."""
+    before = source.lstat()
+    if not stat.S_ISDIR(_artifact_entry_mode(before)):
+        raise StudioError("DF099", "Artifact tree root must be a directory")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+
+    def visit(directory_fd: int, output: Path | None) -> None:
+        if output is not None:
+            output.mkdir()
+        with os.scandir(directory_fd) as entries:
+            for entry in entries:
+                metadata = entry.stat(follow_symlinks=False)
+                mode = _artifact_entry_mode(metadata)
+                fd = os.open(entry.name, flags if stat.S_ISDIR(mode) else (
+                    os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                ), dir_fd=directory_fd)
+                try:
+                    opened = os.fstat(fd)
+                    _artifact_entry_mode(opened)
+                    if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
+                        raise StudioError("DF099", "Artifact changed while opening")
+                    if stat.S_ISDIR(mode):
+                        visit(fd, output / entry.name if output is not None else None)
+                    elif output is not None:
+                        with os.fdopen(os.dup(fd), "rb") as handle, (output / entry.name).open("xb") as target:
+                            shutil.copyfileobj(handle, target, length=1024 * 1024)
+                finally:
+                    os.close(fd)
+
+    if os.open in os.supports_dir_fd and os.scandir in os.supports_fd:
+        fd = os.open(source, flags)
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                raise StudioError("DF099", "Artifact directory changed while opening")
+            visit(fd, destination)
+        finally:
+            os.close(fd)
+    else:
+        # Windows exposes no directory-fd traversal; inspect reparse points without following them.
+        with os.scandir(source) as entries:
+            for entry in entries:
+                mode = _artifact_entry_mode(entry.stat(follow_symlinks=False))
+                if stat.S_ISDIR(mode):
+                    _walk_artifact_directory(Path(entry.path))
+        if destination is not None:
+            shutil.copytree(source, destination, symlinks=True, copy_function=_copy_file_atomic)
+            _validate_artifact_tree(destination)
+
+
+def _validate_artifact_tree(path: Path) -> None:
+    if stat.S_ISDIR(_artifact_entry_mode(path.lstat())):
+        _walk_artifact_directory(path)
+
+
+def _copy_artifact_tree(source: Path, destination: Path) -> None:
+    _walk_artifact_directory(source, destination)
+
+
 def _copy_file_atomic(src: Path, dst: Path) -> None:
+    src, dst = Path(src), Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        shutil.copyfile(src, tmp)
+        before = src.lstat()
+        if not stat.S_ISREG(_artifact_entry_mode(before)):
+            raise StudioError("DF099", "Artifact source must be a regular non-symlink file")
+        fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as source:
+            opened = os.fstat(source.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                raise StudioError("DF099", "Artifact source changed while opening")
+            with tmp.open("xb") as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
         tmp.replace(dst)
     except Exception:
         with contextlib.suppress(OSError):
@@ -520,10 +606,16 @@ def _copy_file_atomic(src: Path, dst: Path) -> None:
 
 
 def _move_or_copy_dir_atomic(src: Path, dst: Path) -> None:
+    _validate_artifact_tree(src)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not dst.exists() and not dst.is_symlink():
         try:
             src.rename(dst)
+            try:
+                _validate_artifact_tree(dst)
+            except BaseException:
+                dst.rename(src)
+                raise
             return
         except OSError:
             pass
@@ -532,7 +624,8 @@ def _move_or_copy_dir_atomic(src: Path, dst: Path) -> None:
     previous = staging / "previous"
     installed = False
     try:
-        shutil.copytree(src, copied, symlinks=False)
+        _copy_artifact_tree(src, copied)
+        _validate_artifact_tree(copied)
         if dst.exists() or dst.is_symlink():
             dst.rename(previous)
         try:
@@ -565,16 +658,15 @@ def terminate_local_process_tree(proc: subprocess.Popen[Any]) -> None:
 
 
 def _collect_local_cache_dirs() -> tuple[Path, ...]:
-    candidates: list[Path] = []
-    for key in ("HF_HOME", "HUGGINGFACE_HUB_CACHE", "TORCH_HOME", "XDG_CACHE_HOME", "MLX_CACHE_DIR"):
-        raw = str(os.environ.get(key) or "").strip()
-        if raw:
-            candidates.append(Path(raw))
     home = Path.home()
-    for sub in (".cache/huggingface", ".cache/torch", ".cache/mlx"):
-        cand = home / sub
-        if cand.exists():
-            candidates.append(cand)
+    xdg = Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache")
+    hf_home = Path(os.environ.get("HF_HOME") or xdg / "huggingface")
+    candidates = [
+        Path(os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or hf_home / "hub"),
+        hf_home / "xet",
+        Path(os.environ.get("TORCH_HOME") or xdg / "torch"),
+        Path(os.environ.get("MLX_CACHE_DIR") or xdg / "mlx"),
+    ]
     return tuple(candidates)
 
 
@@ -582,7 +674,7 @@ def run_local_script(
     *,
     script: str,
     work_dir: Path,
-    uploads: Sequence[tuple[str, bytes]],
+    uploads: Sequence[tuple[str, bytes | Path]],
     python_executable: str = "",
     job_tag: str = "local_job",
     device_preference: str = "auto",
@@ -625,7 +717,10 @@ def run_local_script(
         target = _safe_work_child(work_dir_resolved, remote_name)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_bytes(content)
+        if isinstance(content, Path):
+            _copy_file_atomic(content, tmp)
+        else:
+            tmp.write_bytes(content)
         tmp.replace(target)
 
     safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", str(job_tag or "local_job")).strip("._") or "local_job"
@@ -639,12 +734,26 @@ def run_local_script(
 
     sandbox_tmp = work_dir_resolved / ".tmp"
     sandbox_tmp.mkdir(parents=True, exist_ok=True)
+    cache_dirs = list(_collect_local_cache_dirs())
+    for index, cache_dir in enumerate(cache_dirs):
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            cache_dirs[index] = sandbox_tmp / "cache" / str(index)
+            cache_dirs[index].mkdir(parents=True, exist_ok=True)
     env = sanitized_subprocess_env(
         extra_env={
             "PYTHONUNBUFFERED": "1",
             "DATAFORGE_LOCAL_MODE": "1",
             "DATAFORGE_EXECUTION_MODE": clean_mode,
             "DATAFORGE_LOCAL_DEVICE": clean_device,
+            "HF_HOME": str(sandbox_tmp / "huggingface"),
+            "HUGGINGFACE_HUB_CACHE": str(cache_dirs[0]),
+            "HF_HUB_CACHE": str(cache_dirs[0]),
+            "HF_XET_CACHE": str(cache_dirs[1]),
+            "TORCH_HOME": str(cache_dirs[2]),
+            "MLX_CACHE_DIR": str(cache_dirs[3]),
+            "XDG_CACHE_HOME": str(sandbox_tmp / "cache"),
             "TMPDIR": str(sandbox_tmp),
             "TEMP": str(sandbox_tmp),
             "TMP": str(sandbox_tmp),
@@ -656,7 +765,7 @@ def run_local_script(
 
     active_policy = sandbox_policy or SandboxPolicy(
         workspace_dir=(workspace_dir.resolve() if workspace_dir is not None else work_dir_resolved.parent),
-        writable_dirs=(work_dir_resolved, *_collect_local_cache_dirs()),
+        writable_dirs=(work_dir_resolved, *cache_dirs),
         readable_dirs=(work_dir_resolved,),
         allow_network=allow_network,
         read_workspace=(workspace_dir is not None),

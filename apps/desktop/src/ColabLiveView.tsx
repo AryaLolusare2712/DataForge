@@ -9,6 +9,7 @@ import type {
   StudioRun,
 } from "./desktopIpc";
 import { useI18n } from "./i18n";
+import { isActiveStudioStatus } from "./runStatus";
 import { pushToast } from "./workbenchBus";
 
 export type GpuTargetOption = {
@@ -21,17 +22,6 @@ export type GpuTargetOption = {
 };
 
 type CurveMetric = "loss" | "learning_rate" | "vram_used_gb";
-
-const ACTIVE_RUN_STATUS_SET = new Set([
-  "queued",
-  "allocating_gpu",
-  "uploading_dataset",
-  "running_training",
-  "downloading_adapter",
-  "downloading_artifacts",
-  "exporting_model",
-  "running",
-]);
 
 function PowerIcon({ size = 15 }: { size?: number }) {
   return (
@@ -50,7 +40,9 @@ function PowerIcon({ size = 15 }: { size?: number }) {
 export function buildGpuTargetOptions(
   localProbe: StudioLocalProbeResult | null,
   specs: StudioColabSpec[],
+  executionMode?: StudioExecutionMode,
 ): GpuTargetOption[] {
+  if (executionMode === "ssh_remote") return [{ key: "ssh_remote", label: "SSH · Remote GPU", mode: "ssh_remote" }];
   const options: GpuTargetOption[] = [];
   if (localProbe?.cuda_available || localProbe?.configured_local_device === "cuda") {
     const cudaLabel = localProbe.cuda_device_name
@@ -123,6 +115,7 @@ export function defaultGpuTargetKey(
   localDevice: StudioLocalDevicePreference,
   defaultSpec: string,
 ): string {
+  if (executionMode === "ssh_remote") return "ssh_remote";
   if (executionMode === "local_mlx") {
     const exactMlx = options.find((opt) => opt.mode === "local_mlx");
     if (exactMlx) return exactMlx.key;
@@ -213,7 +206,7 @@ export function ResourceMonitorStrip({
   busy?: boolean;
 }) {
   const { t } = useI18n();
-  const options = useMemo(() => buildGpuTargetOptions(localProbe, specs), [localProbe, specs]);
+  const options = useMemo(() => buildGpuTargetOptions(localProbe, specs, executionMode), [localProbe, specs, executionMode]);
   const effectiveTargetKey = useMemo(() => {
     if (preferredGpuTarget && options.some((opt) => opt.key === preferredGpuTarget)) {
       return preferredGpuTarget;
@@ -545,7 +538,7 @@ export function RunLiveTelemetryPanel({
 }) {
   const { t } = useI18n();
   const events = Array.isArray(run.events) ? run.events : [];
-  const isActive = ACTIVE_RUN_STATUS_SET.has(run.status);
+  const isActive = isActiveStudioStatus(run.status);
   const consoleRef = useRef<HTMLPreElement | null>(null);
   const [consoleExpanded, setConsoleExpanded] = useState(isActive);
 

@@ -151,6 +151,8 @@ describe("frontend medium regressions", () => {
     expect(screen.queryByRole("option", { name: "Dataset a (4)" })).not.toBeInTheDocument();
     const navigation = screen.getByRole("navigation", { name: "Main navigation" });
     fireEvent.click(within(navigation).getByRole("link", { name: "Jobs" }));
+    // Job refreshes serialize across workspace switches; the old result is discarded.
+    await act(async () => oldJobs.resolve({ jobs: [] }));
     await screen.findByText("b-workspace-job");
     await act(async () => {
       oldOverview.resolve(overview("stale-a"));

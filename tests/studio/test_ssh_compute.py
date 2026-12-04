@@ -870,3 +870,20 @@ def test_ssh_download_exceptions_cleanup_partial_files_and_preserve_previous_exp
         )
     assert list(download_dir.iterdir()) == [previous]
     assert ((previous / "weights") if directory else previous).read_bytes() == b"old weights"
+
+
+@pytest.mark.parametrize("returncode", [1, 255])
+def test_ssh_nonzero_exit_attempts_remote_cleanup(tmp_path, returncode):
+    vault = _make_vault(tmp_path)
+    vault.set_text(ssh_key_slot("pod1"), _SAMPLE_ED25519_KEY)
+    host = SshHostConfig(host_id="pod1", hostname="gpu.example.net", remote_work_dir="/workspace/df_runs")
+    remote_kills = []
+    def run_cmd(cmd, **kwargs):
+        if "kill" in cmd[-1]:
+            remote_kills.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, stdout="/workspace/df_runs/lost\n", stderr="")
+    with pytest.raises(StudioError, match=f"code {returncode}"):
+        run_ssh_script(host=host, vault=vault, script="pass", uploads=(), job_tag="lost",
+            ssh_bin="/usr/bin/ssh", scp_bin="/usr/bin/scp", run_cmd=run_cmd,
+            popen_factory=lambda *a, **kw: _FakePipePopen(stdout_lines=[], returncode=returncode))
+    assert remote_kills

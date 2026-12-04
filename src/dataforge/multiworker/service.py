@@ -454,8 +454,7 @@ class MultiworkerService:
                 "run_id": detail["run_id"],
                 "diagnostic_code": detail["diagnostic_code"],
             }
-            for row in rows[:task_limit]
-            for detail in [self.repository.get_task_status(job_id, row["task_id"])]
+            for detail in self.repository.get_task_statuses(job_id, [row["task_id"] for row in rows[:task_limit]])
         ]
         return result
 

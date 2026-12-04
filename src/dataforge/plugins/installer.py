@@ -13,8 +13,10 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+from dataforge.security.paths import contained_destination
 
 from .manifest import load_manifest
 from .models import PluginError, PluginManifest
@@ -533,17 +535,10 @@ def _extract_archive(archive: Path, destination: Path) -> None:
     try:
         with tarfile.open(archive, mode="r|") as stream:
             for member in stream:
-                relative = PurePosixPath(member.name)
-                if (
-                    relative.is_absolute()
-                    or not relative.parts
-                    or any(part in {"", ".", ".."} for part in relative.parts)
-                    or "\x00" in member.name
-                    or "\\" in member.name
-                    or ":" in relative.parts[0]
-                ):
-                    raise PluginError("manifest_invalid")
-                target = destination.joinpath(*relative.parts)
+                try:
+                    target = contained_destination(destination, member.name)
+                except ValueError:
+                    raise PluginError("manifest_invalid") from None
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
@@ -560,7 +555,7 @@ def _extract_archive(archive: Path, destination: Path) -> None:
                 with source, target.open("xb") as output:
                     shutil.copyfileobj(source, output, length=65536)
                 target.chmod(0o755 if member.mode & 0o111 else 0o644)
-    except (OSError, tarfile.TarError):
+    except (OSError, tarfile.TarError, PluginError):
         shutil.rmtree(destination, ignore_errors=True)
         raise PluginError("manifest_invalid") from None
 

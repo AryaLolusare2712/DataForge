@@ -276,7 +276,7 @@ export function appendCliFeed(input: {
     source: input.source,
     actor: input.actor,
     command: sensitive ? CLI_REDACTED : input.command,
-    method: input.method,
+    method: sensitive ? CLI_REDACTED : input.method,
     mode: input.mode,
     ok: input.ok,
     phase: input.phase,

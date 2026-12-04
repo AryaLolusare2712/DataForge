@@ -54,6 +54,8 @@ _FILENAME_KEYS = ("original_filename", "filename", "file_name")
 _VERIFIED_DATASETS: OrderedDict[tuple, tuple] = OrderedDict()
 _VERIFICATION_LOCK = Lock()
 _MAX_VERIFIED_DATASETS = 128
+_PAGE_OFFSETS: OrderedDict[tuple, int] = OrderedDict()
+_MAX_PAGE_OFFSETS = 512
 
 
 def _dataset_fingerprint(store: LocalArtifactStore, manifest_ref: ArtifactRef, manifest: dict[str, Any]) -> tuple:
@@ -666,8 +668,16 @@ class DatasetReviewService:
                 if export_schema == "dataforge.dataset-manifest.json"
                 else {"schema", "training_record_id", "input", "output", "source_group_id", "source_record_id", "source_pair_evidence_id"}
             )
+            file_stat = store._path_for_id(ref.artifact_id).stat()
+            identity = (str(self.artifact_root.resolve()), ref.artifact_id, ref.content_hash,
+                        file_stat.st_dev, file_stat.st_ino, file_stat.st_size,
+                        file_stat.st_mtime_ns, file_stat.st_ctime_ns)
+            with _VERIFICATION_LOCK:
+                boundary = max((key[-1] for key in _PAGE_OFFSETS if key[:-1] == identity and key[-1] <= start), default=0)
+                offset = _PAGE_OFFSETS.get((*identity, boundary), 0)
             with store.open(ref) as stream:
-                ordinal = 0
+                stream.seek(offset)
+                ordinal = boundary
                 while ordinal < start:
                     if not _read_bounded_line(stream):
                         raise DesktopDataError("DF478")
@@ -697,6 +707,12 @@ class DatasetReviewService:
                         }
                     )
                     ordinal += 1
+                end_offset = stream.tell()
+            with _VERIFICATION_LOCK:
+                _PAGE_OFFSETS[(*identity, ordinal)] = end_offset
+                _PAGE_OFFSETS.move_to_end((*identity, ordinal))
+                while len(_PAGE_OFFSETS) > _MAX_PAGE_OFFSETS:
+                    _PAGE_OFFSETS.popitem(last=False)
             next_start = start + len(rows)
             next_cursor = str(next_start) if next_start < record_count else ""
             return {

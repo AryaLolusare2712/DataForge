@@ -79,6 +79,9 @@ function readHashParam(key: string): string {
 export function DatasetsPage({ ready }: { ready: boolean }) {
   const { t } = useI18n();
   const [datasets, setDatasets] = useState<DatasetSummary[]>([]);
+  const [listCursor, setListCursor] = useState("");
+  const [listHistory, setListHistory] = useState<string[]>([]);
+  const [listNextCursor, setListNextCursor] = useState<string | null>(null);
   const [requestedDatasetId, setRequestedDatasetId] = useState<string>(() => readHashParam("dataset"));
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<DatasetDetail | null>(null);
@@ -107,12 +110,13 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
     if (!ready) return;
     setLoading(true);
     try {
-      const result = await desktopIpc.listDatasets("20");
+      const result = await desktopIpc.listDatasets("20", listCursor);
       setDatasets(result.datasets);
+      setListNextCursor(result.nextCursor);
       setError(null);
     } catch (reason) { setError(safeError(reason, t)); }
     finally { setLoading(false); }
-  }, [ready, t]);
+  }, [ready, t, listCursor]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -123,10 +127,11 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
   }, []);
 
   useEffect(() => {
-    if (requestedDatasetId && datasets.some((item) => item.manifestArtifactId === requestedDatasetId)) {
+    if (requestedDatasetId) {
       setSelected(requestedDatasetId);
+      setCursor("");
     }
-  }, [requestedDatasetId, datasets]);
+  }, [requestedDatasetId]);
 
   useEffect(() => {
     if (!ready) return;
@@ -243,6 +248,17 @@ export function DatasetsPage({ ready }: { ready: boolean }) {
               <small>{item.counts ? t("datasets.acceptedRecords", { count: item.counts.accepted ?? 0 }) : t("datasets.noRecordCount")}</small>
             </button>
           ))}
+          {!nameQuery.trim() && <div className="page-controls" role="group" aria-label={t("datasets.aria")}>
+            <button className="secondary-action" disabled={!listHistory.length || loading} onClick={() => {
+              setListCursor(listHistory.at(-1) ?? "");
+              setListHistory((items) => items.slice(0, -1));
+            }}>{t("datasets.previous")}</button>
+            <button className="secondary-action" disabled={!listNextCursor || loading} onClick={() => {
+              if (!listNextCursor) return;
+              setListHistory((items) => [...items, listCursor]);
+              setListCursor(listNextCursor);
+            }}>{t("datasets.next")}</button>
+          </div>}
           {nameQuery.trim() && nameMatches && <div className="page-controls">
             <button className="secondary-action" disabled={!nameHistory.length || nameSearching} onClick={() => {
               const previous = nameHistory[nameHistory.length - 1];
@@ -289,6 +305,8 @@ function readReviewItemParamFromHash(): string {
 
 export function ReviewPage({ ready }: { ready: boolean }) {
   const { t, language } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [items, setItems] = useState<ReviewSummary[]>([]);
   const [filter, setFilter] = useState("OPEN");
   const queueSequence = useRef(0);
@@ -355,9 +373,9 @@ export function ReviewPage({ ready }: { ready: boolean }) {
           : result.items[0]?.reviewId ?? null;
       });
       setError(null);
-    } catch (reason) { if (isCurrent()) setError(safeError(reason, t)); }
+    } catch (reason) { if (isCurrent()) setError(safeError(reason, tRef.current)); }
     finally { if (isCurrent()) setLoading(false); }
-  }, [ready, filter, requestedItemId, t]);
+  }, [ready, filter, requestedItemId]);
 
   useEffect(() => {
     const syncRequestedItem = () => setRequestedItemId(readReviewItemParamFromHash());
@@ -388,9 +406,9 @@ export function ReviewPage({ ready }: { ready: boolean }) {
       setDetail(result);
       setEditInput(result.candidate.editableInput ?? "");
       setError(null);
-    }).catch((reason: unknown) => { if (active) setError(safeError(reason, t)); });
+    }).catch((reason: unknown) => { if (active) setError(safeError(reason, tRef.current)); });
     return () => { active = false; };
-  }, [ready, selected, t]);
+  }, [ready, selected]);
 
   useEffect(() => {
     if (!ready || !selected || !watchReplacement) return;
@@ -408,14 +426,14 @@ export function ReviewPage({ ready }: { ready: boolean }) {
         timer = window.setTimeout(poll, 1500);
       } catch (reason) {
         if (active) {
-          setError(safeError(reason, t));
+          setError(safeError(reason, tRef.current));
           setWatchReplacement(false);
         }
       }
     };
     timer = window.setTimeout(poll, 750);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [ready, selected, watchReplacement, t]);
+  }, [ready, selected, watchReplacement]);
 
   async function commitAction() {
     if (!detail || !pending || submittingRef.current) return;
@@ -450,7 +468,7 @@ export function ReviewPage({ ready }: { ready: boolean }) {
           setError(safeError(refreshError, t));
         }
       } else {
-        setError(safeError(reason, t));
+        setError(safeError(reason, tRef.current));
       }
     }
     finally {
@@ -532,7 +550,7 @@ export function ReviewPage({ ready }: { ready: boolean }) {
           <div className="data-detail-heading"><div><span className="eyebrow">{qaStatusLabel(detail.qa.status, t)} · {reviewStateLabel(detail.state, t)}</span><h2 ref={detailHeadingRef} tabIndex={-1}>{t("review.item")}</h2></div></div>
           <div className="review-content"><h3>{t("review.data")}</h3><label>{t("review.source")}<pre>{detail.candidate.inputPreview ?? t("common.emptyValue")}</pre></label>{detail.candidate.targetIsNull ? <p className="null-target">{t("review.noExpectedOutput")}</p> : <label>{t("review.expectedOutput")}<pre>{detail.candidate.targetPreview ?? t("common.emptyValue")}</pre></label>}<h3>{t("review.qualityChecks")}</h3><p>{qaStatusExplanation(detail.qa.status, t)}</p><details className="review-findings"><summary>{detail.qa.findings.length ? t("review.findingDetails", { count: detail.qa.findings.length }) : t("review.noFindingDetails")}</summary>{detail.qa.findings.length ? <ul>{detail.qa.findings.map((finding, index) => <li key={`${finding.validatorId}:${finding.detailCode}:${index}`}>{finding.severity} · {finding.validatorId} · {finding.detailCode}</li>)}</ul> : <p>{t("review.noFindings")}</p>}</details></div>
           {detail.decision && <p className="canonical-decision">{t("review.decisionRecorded", { decision: decisionLabel(detail.decision.action, t), date: new Intl.DateTimeFormat(language === "vi" ? "vi-VN" : "en-US").format(new Date(detail.decision.acceptedAt)) })}</p>}
-          {detail.replacement && <div className="replacement-panel"><h3>{t("review.replacement")}</h3><p>{detail.replacement.inputPreview}</p><p>{t("review.qualityCheck", { status: qaStatusLabel(detail.replacement.reqa?.status ?? "PENDING", t) })}</p><button className="secondary-action" onClick={() => void desktopIpc.getReview(detail.reviewId).then(setDetail).catch((reason) => setError(safeError(reason, t)))}>{t("review.refreshReplacement")}</button></div>}
+          {detail.replacement && <div className="replacement-panel"><h3>{t("review.replacement")}</h3><p>{detail.replacement.inputPreview}</p><p>{t("review.qualityCheck", { status: qaStatusLabel(detail.replacement.reqa?.status ?? "PENDING", t) })}</p><button className="secondary-action" onClick={() => void desktopIpc.getReview(detail.reviewId).then(setDetail).catch((reason) => setError(safeError(reason, tRef.current)))}>{t("review.refreshReplacement")}</button></div>}
           {detail.state === "OPEN" || detail.state === "CLAIMED" ? <div className="review-actions"><h3>{t("review.chooseAction")}</h3><div className="action-buttons"><button className="primary-action" disabled={loading || submitting} onClick={(event) => requestAction("ACCEPT", event)}>{t("review.accept")}</button><button className="secondary-action danger-button" disabled={loading || submitting} onClick={(event) => requestAction("REJECT", event)}>{t("review.reject")}</button><button className="secondary-action" disabled={loading || submitting || !detail.candidate.editAvailable} onClick={(event) => requestAction("EDIT", event)}>{t("review.edit")}</button></div>
             {pending === "REJECT" && <label>{t("review.reasonCode")}<input id="review-reason" value={reasonCode} maxLength={128} onChange={(event) => setReasonCode(event.target.value)} /></label>}
             {pending === "EDIT" && <label>{t("review.editedSource")}<textarea id="review-edit-input" value={editInput} maxLength={65536} onChange={(event) => setEditInput(event.target.value)} /></label>}

@@ -900,7 +900,7 @@ class PluginHost:
             writable_dirs=(plugin_tmp,),
             readable_dirs=tuple(readable_dirs),
             allow_network=("network" in manifest.permissions),
-            mode="auto",
+            mode="enforce",
             read_workspace=False,
         )
         return PluginHost._spawn_process(

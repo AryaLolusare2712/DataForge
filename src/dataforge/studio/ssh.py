@@ -487,7 +487,7 @@ def run_ssh_script(
     host: SshHostConfig,
     vault: WorkspaceSecretVault,
     script: str,
-    uploads: Sequence[tuple[str, bytes]],
+    uploads: Sequence[tuple[str, bytes | Path]],
     job_tag: str = "ssh_job",
     download_dir: Path | None = None,
     on_stage: Callable[[str], None] | None = None,
@@ -555,7 +555,10 @@ def run_ssh_script(
                 rel = _safe_remote_rel_path(remote_name)
                 local_file = stage_dir / rel
                 local_file.parent.mkdir(parents=True, exist_ok=True)
-                local_file.write_bytes(content)
+                if isinstance(content, Path):
+                    shutil.copyfile(content, local_file)
+                else:
+                    local_file.write_bytes(content)
                 staged_items.append((local_file, rel))
 
             local_script = stage_dir / script_filename
@@ -686,7 +689,7 @@ def run_ssh_script(
             returncode = proc.wait()
         finally:
             timer.cancel()
-            if returncode is None:
+            if returncode is None or returncode != 0:
                 try:
                     with contextlib.suppress(Exception):  # Cleanup must preserve the worker/callback error.
                         _best_effort_remote_kill(

@@ -8,12 +8,12 @@ workflows = File.expand_path("..", __dir__)
 release = YAML.load_file(File.join(workflows, "desktop-release.yml"))
 publish = release.fetch("jobs").fetch("publish-release")
 raise "publication must require builds, tests and security" unless
-  %w[build-desktop test-gate security-gate].all? { |job| publish.fetch("needs").include?(job) }
+  %w[build-macos build-windows build-linux test-gate security-gate].all? { |job| publish.fetch("needs").include?(job) }
 raise "publication must retain the success gate" unless publish.fetch("if").include?("success()")
 
 { "test-gate" => "ci-3os.yml", "security-gate" => "security-audit.yml" }.each do |job, file|
   raise "release must reuse the checked commit's gates" unless
-    release.fetch("jobs").fetch(job).fetch("uses") == "$/.github/workflows/#{file}"
+    release.fetch("jobs").fetch(job).fetch("uses") == "./.github/workflows/#{file}"
   workflow = YAML.load_file(File.join(workflows, file))
   events = workflow["on"] || workflow[true] # Psych uses YAML 1.1 booleans.
   raise "gate must be callable by the release workflow" unless events.key?("workflow_call")
@@ -26,8 +26,26 @@ raise "publication must retain the success gate" unless publish.fetch("if").incl
 end
 
 steps = publish.fetch("steps")
-download = steps.find { |step| step["name"] == "Download all platform artifacts" }
-raise "publication must exclude audit artifacts" unless download.fetch("with").fetch("pattern") == "dataforge-*"
+download = steps.find { |step| step["name"] == "Download and verify exact installer artifact IDs" }
+raise "publication must verify exact build outputs" unless download.fetch("run") == "ruby .github/workflows/release_artifacts.rb collect"
+%w[macos windows linux].each do |platform|
+  build = release.fetch("jobs").fetch("build-#{platform}")
+  raise "must build via the local reusable workflow" unless build.fetch("uses") == "./.github/workflows/desktop-build.yml"
+  raise "builds must not receive the release signing secret" if build.key?("secrets")
+  %w[id digest].each do |field|
+    raise "must bind each artifact to its build job output" unless
+      download.fetch("env").fetch("#{platform.upcase}_#{field.upcase}") == "${{ needs.build-#{platform}.outputs.artifact_#{field} }}"
+  end
+end
+build = YAML.load_file(File.join(workflows, "desktop-build.yml")).fetch("jobs").fetch("build")
+raise "must export immutable artifact identity and digest" unless build.fetch("outputs") == {
+  "artifact_id" => '${{ steps.installers.outputs.artifact-id }}', "artifact_digest" => '${{ steps.installers.outputs.artifact-digest }}'
+}
+raise "must sign structured metadata" unless steps.find { |step| step["name"] == "Compute & sign SHA256SUMS.txt" }.fetch("run").include?("for manifest in SHA256SUMS.txt RELEASE.json")
+ci = YAML.load_file(File.join(workflows, "ci-3os.yml"))
+cache = ci.fetch("jobs").fetch("test-suite").fetch("steps").find { |step| step["name"] == "Cache Cargo registry, git, and test build" }.fetch("with")
+%w[runner.os runner.arch rustc Cargo.lock flags].each { |key| raise "cache missing #{key}" unless cache.fetch("key").include?(key) }
+%w[registry git/db src-tauri/target].each { |path| raise "cache missing #{path}" unless cache.fetch("path").include?(path) }
 check_tag = steps.find { |step| step["name"] == "Reject a release tag targeting a different commit" }.fetch("run")
 upload = steps.find { |step| step["name"] == "Upload assets to GitHub Release" }.fetch("run")
 
@@ -75,4 +93,4 @@ Dir.mktmpdir("dataforge-release-policy-") do |directory|
     raise "incorrect publication SHA policy" unless status.success? == expected && File.exist?(log) == expected
   end
 end
-puts "Release policy passed: required gates, exact-SHA checkouts, five tag cases, three upload cases"
+puts "Release policy passed: exact artifact IDs/digests, signed metadata, Cargo cache, required gates, exact-SHA checkouts, five tag cases, three upload cases"

@@ -18,230 +18,60 @@ jobs:
     name: Release Commit Tests
     permissions:
       contents: read
-    uses: $/.github/workflows/ci-3os.yml
+    uses: ./.github/workflows/ci-3os.yml
 
   security-gate:
     name: Release Commit Security Checks
     permissions:
       contents: read
-    uses: $/.github/workflows/security-audit.yml
+    uses: ./.github/workflows/security-audit.yml
 
-  build-desktop:
-    name: Build (${{ matrix.os_label }})
+  build-macos:
     permissions:
       contents: read
-      id-token: write
-      attestations: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            os_label: macos-arm64
-            artifact_name: dataforge-macos-arm64
-            bundle_globs: |
-              apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
-          - os: windows-latest
-            os_label: windows-x64
-            artifact_name: dataforge-windows-x64
-            bundle_globs: |
-              apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
-              apps/desktop/src-tauri/target/release/bundle/msi/*.msi
-          - os: ubuntu-22.04
-            os_label: linux-x64
-            artifact_name: dataforge-linux-x64
-            bundle_globs: |
-              apps/desktop/src-tauri/target/release/bundle/deb/*.deb
-              apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          ref: ${{ github.sha }}
+    uses: ./.github/workflows/desktop-build.yml
+    with:
+      os: macos-15
+      platform: macos
+      arch: aarch64
+      artifact_name: dataforge-macos-arm64
+      bundle_globs: |
+        apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
 
-      - name: Require update signing keys
-        shell: bash
-        env:
-          MINISIGN_PUBKEY: ${{ vars.DATAFORGE_MINISIGN_PUBKEY }}
-          MINISIGN_KEY: ${{ secrets.DATAFORGE_MINISIGN_SECRET_KEY }}
-        run: |
-          test -n "${MINISIGN_PUBKEY//[[:space:]]/}" || { echo "::error::DATAFORGE_MINISIGN_PUBKEY is required"; exit 1; }
-          test -n "${MINISIGN_KEY//[[:space:]]/}" || { echo "::error::DATAFORGE_MINISIGN_SECRET_KEY is required"; exit 1; }
+  build-windows:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-build.yml
+    with:
+      os: windows-latest
+      platform: windows
+      arch: x86_64
+      artifact_name: dataforge-windows-x64
+      bundle_globs: |
+        apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+        apps/desktop/src-tauri/target/release/bundle/msi/*.msi
 
-      - name: Install Linux WebKitGTK & AppImage dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            squashfs-tools \
-            libfuse2
-
-      - name: Setup Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: "22"
-          package-manager-cache: false
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-
-      - name: Setup uv & Python 3.12.14
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-        with:
-          python-version: "3.12.14"
-          enable-cache: false
-
-      - name: Install frontend npm dependencies
-        working-directory: apps/desktop
-        run: npm ci
-
-      - name: Prefetch Cargo crates
-        working-directory: apps/desktop
-        run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
-
-      - name: Bootstrap pinned sidecar build environment
-        working-directory: apps/desktop
-        run: uv run --python 3.12.14 --no-project python scripts/bootstrap_sidecar_build_env.py
-
-      - name: Build & verify native desktop installers
-        working-directory: apps/desktop
-        env:
-          NO_STRIP: "true"
-          DATAFORGE_MINISIGN_PUBKEY: ${{ vars.DATAFORGE_MINISIGN_PUBKEY }}
-        run: uv run --python 3.12.14 --no-project python scripts/build_release.py
-
-      - name: Smoke-test frozen native sidecar (hello + workspace.init + source.ingest_file + shutdown)
-        shell: bash
-        run: |
-          uv run --python 3.12.14 --no-project python - <<'PY'
-          import json
-          import os
-          import subprocess
-          import tempfile
-          import uuid
-          from pathlib import Path
-
-          exe_name = "dataforge-sidecar.exe" if os.name == "nt" else "dataforge-sidecar"
-          sidecar = Path("apps/desktop/src-tauri/sidecar/dist/dataforge-sidecar") / exe_name
-          assert sidecar.is_file(), f"missing frozen sidecar: {sidecar}"
-
-          env = {"PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1"}
-          keep_vars = (
-              ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "COMSPEC", "PATHEXT")
-              if os.name == "nt"
-              else ("HOME", "TMPDIR", "LANG")
-          )
-          for key in keep_vars:
-              if key in os.environ:
-                  env[key] = os.environ[key]
-
-          def fail_with_diagnostics(proc, msg):
-              try:
-                  if proc.stdin and not proc.stdin.closed:
-                      proc.stdin.close()
-              except OSError:
-                  pass
-              try:
-                  rc = proc.wait(timeout=2)
-              except subprocess.TimeoutExpired:
-                  proc.kill()
-                  rc = proc.wait(timeout=2)
-              stderr_text = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-              files = sorted(p.name for p in sidecar.parent.iterdir())
-              warn_path = Path("apps/desktop/src-tauri/target/sidecar-work/dataforge-sidecar/warn-dataforge-sidecar.txt")
-              warn_tail = warn_path.read_text("utf-8", "replace").splitlines()[-25:] if warn_path.is_file() else []
-              raise AssertionError(
-                  f"{msg} | rc={rc} (hex={rc & 0xFFFFFFFF:#x}) | files={files} | stderr={stderr_text!r} | warn_tail={warn_tail}"
-              )
-
-          def send(proc, obj):
-              raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-              try:
-                  proc.stdin.write(len(raw).to_bytes(4, "big", signed=False) + raw)
-                  proc.stdin.flush()
-              except OSError as exc:
-                  fail_with_diagnostics(proc, f"stdin write failed: {exc}")
-
-          def recv(proc):
-              hdr = proc.stdout.read(4)
-              if len(hdr) != 4:
-                  fail_with_diagnostics(proc, f"truncated header: {hdr!r}")
-              size = int.from_bytes(hdr, "big", signed=False)
-              body = proc.stdout.read(size)
-              if len(body) != size:
-                  fail_with_diagnostics(proc, f"truncated body: got {len(body)} of {size}")
-              return json.loads(body.decode("utf-8"))
-
-          with tempfile.TemporaryDirectory() as tmp:
-              ws = Path(tmp) / "ws"
-              ws.mkdir()
-              sample = Path(tmp) / "hello.txt"
-              sample.write_text("Hello DataForge cross-platform smoke test.\n", encoding="utf-8")
-
-              proc = subprocess.Popen(
-                  [str(sidecar)],
-                  env=env,
-                  stdin=subprocess.PIPE,
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.PIPE,
-              )
-              send(proc, {"protocol": "dataforge.desktop.v1", "type": "hello"})
-              ready = recv(proc)
-              if ready.get("type") != "ready":
-                  fail_with_diagnostics(proc, f"unexpected handshake reply: {ready!r}")
-
-              for method, payload in [
-                  ("workspace.init", {"workspace": str(ws)}),
-                  ("source.ingest_file", {"workspace": str(ws), "source": str(sample)}),
-                  ("shutdown", {}),
-              ]:
-                  req_id = str(uuid.uuid4())
-                  send(
-                      proc,
-                      {
-                          "protocol": "dataforge.desktop.v1",
-                          "type": "request",
-                          "id": req_id,
-                          "method": method,
-                          "payload": payload,
-                      },
-                  )
-                  resp = recv(proc)
-                  if resp.get("id") != req_id or resp.get("ok") is not True:
-                      fail_with_diagnostics(proc, f"request {method} failed: {resp!r}")
-
-              rc = proc.wait(timeout=15)
-              if rc != 0:
-                  fail_with_diagnostics(proc, f"non-zero exit after shutdown: {rc}")
-              print("Frozen sidecar smoke test PASSED on", os.name)
-          PY
-
-      - name: Upload built desktop installers
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.bundle_globs }}
-          if-no-files-found: error
+  build-linux:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-build.yml
+    with:
+      os: ubuntu-22.04
+      platform: linux
+      arch: x86_64
+      artifact_name: dataforge-linux-x64
+      bundle_globs: |
+        apps/desktop/src-tauri/target/release/bundle/deb/*.deb
+        apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
 
   publish-release:
     name: Publish GitHub Release Assets
-    needs: [build-desktop, test-gate, security-gate]
+    needs: [build-macos, build-windows, build-linux, test-gate, security-gate]
     if: success() && (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != '')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
       id-token: write
       attestations: write
     steps:
@@ -264,12 +94,20 @@ jobs:
             exit 1
           fi
 
-      - name: Download all platform artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: release-assets
-          pattern: dataforge-*
-          merge-multiple: true
+      - name: Download and verify exact installer artifact IDs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          TARGET_SHA: ${{ github.sha }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.event.inputs.release_tag }}
+          MACOS_ID: ${{ needs.build-macos.outputs.artifact_id }}
+          MACOS_DIGEST: ${{ needs.build-macos.outputs.artifact_digest }}
+          WINDOWS_ID: ${{ needs.build-windows.outputs.artifact_id }}
+          WINDOWS_DIGEST: ${{ needs.build-windows.outputs.artifact_digest }}
+          LINUX_ID: ${{ needs.build-linux.outputs.artifact_id }}
+          LINUX_DIGEST: ${{ needs.build-linux.outputs.artifact_digest }}
+        run: ruby .github/workflows/release_artifacts.rb collect
 
       - name: Compute & sign SHA256SUMS.txt
         env:
@@ -280,22 +118,15 @@ jobs:
           test -n "${MINISIGN_KEY//[[:space:]]/}" || { echo "::error::Missing signing key"; exit 1; }
           test -n "${MINISIGN_PUBKEY//[[:space:]]/}" || { echo "::error::Missing trusted public key"; exit 1; }
           cd release-assets
-          mkdir -p /tmp/flat-assets
-          find . -type f ! -name 'SHA256SUMS.txt' -exec mv -t /tmp/flat-assets {} +
-          find . -mindepth 1 -delete
-          mv /tmp/flat-assets/* .
-          rmdir /tmp/flat-assets
-          ls -lh
-          sha256sum * > /tmp/SHA256SUMS.txt
-          mv /tmp/SHA256SUMS.txt ./SHA256SUMS.txt
-          cat SHA256SUMS.txt
           sudo apt-get update && sudo apt-get install -y minisign
           key_file="$(mktemp)"
           trap 'rm -f "$key_file"' EXIT
           chmod 600 "$key_file"
           printf '%s\n' "$MINISIGN_KEY" > "$key_file"
-          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s "$key_file" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig
-          minisign -V -P "$MINISIGN_PUBKEY" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig
+          for manifest in SHA256SUMS.txt RELEASE.json; do
+            printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s "$key_file" -m "$manifest" -x "$manifest.minisig"
+            minisign -V -P "$MINISIGN_PUBKEY" -m "$manifest" -x "$manifest.minisig"
+          done
 
       - name: Generate SLSA build provenance attestation
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2

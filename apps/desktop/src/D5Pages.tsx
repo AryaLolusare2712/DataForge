@@ -66,6 +66,8 @@ function DatasetPicker({
 }
 
 function useDatasets(ready: boolean, t: (key: TranslationKey) => string) {
+  const tRef = useRef(t);
+  tRef.current = t;
   const [page, setPage] = useState<DatasetListResult | null>(null);
   const [cursor, setCursor] = useState("");
   const [history, setHistory] = useState<string[]>([]);
@@ -79,9 +81,9 @@ function useDatasets(ready: boolean, t: (key: TranslationKey) => string) {
       setPage(next);
       setCursor(nextCursor);
       setError(null);
-    } catch (reason) { setError(safeError(reason, t)); }
+    } catch (reason) { setError(safeError(reason, tRef.current)); }
     finally { setLoading(false); }
-  }, [ready, t]);
+  }, [ready]);
   useEffect(() => { void load(""); }, [load]);
   useEffect(() => {
     if (!ready) return;
@@ -274,6 +276,8 @@ export function SearchPage({ ready }: { ready: boolean }) {
 
 export function ExportPage({ ready }: { ready: boolean }) {
   const { t, language } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const listing = useDatasets(ready, t);
   const [selected, setSelected] = useState("");
   const [prepared, setPrepared] = useState<ExportPreparation | null>(null);
@@ -304,10 +308,10 @@ export function ExportPage({ ready }: { ready: boolean }) {
     setLoading(true);
     void desktopIpc.prepareExport(dataset.manifestArtifactId, dataset.manifestContentHash)
       .then((value) => { if (active) { setPrepared(value); setError(null); } })
-      .catch((reason) => { if (active) { setError(safeError(reason, t)); setPrepared(null); } })
+      .catch((reason) => { if (active) { setError(safeError(reason, tRef.current)); setPrepared(null); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [ready, selected, dataset?.manifestContentHash, dataset?.manifestArtifactId, t]);
+  }, [ready, selected, dataset?.manifestContentHash, dataset?.manifestArtifactId]);
 
   async function chooseDestination() {
     setError(null);

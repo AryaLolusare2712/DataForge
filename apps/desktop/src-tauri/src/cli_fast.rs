@@ -2101,8 +2101,38 @@ fn call_rpc_value(
     follow_override: Option<bool>,
     allow_launch: bool,
 ) -> Result<Value, ErrorDetail> {
+    let default_timeout = if find_method_spec(method).is_some_and(|spec| spec.long_timeout) { 900 } else { 60 };
+    let deadline = Instant::now() + Duration::from_secs(opts.timeout_s.unwrap_or(default_timeout));
+    call_rpc_value_until(opts, method, payload, follow_override, allow_launch, deadline)
+}
+
+fn deadline_remaining(deadline: Instant) -> Result<Duration, ErrorDetail> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| classify_error("DF_WAIT_TIMEOUT: request deadline expired"))
+}
+
+fn live_socket_error(operation: &str, error: std::io::Error) -> ErrorDetail {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        classify_error(&format!(
+            "DF_WAIT_TIMEOUT: live socket {operation} timed out"
+        ))
+    } else {
+        classify_error(&format!("live socket {operation} failed: {error}"))
+    }
+}
+
+fn call_rpc_value_until(
+    opts: &CliGlobalOpts, method: &str, payload: Value,
+    follow_override: Option<bool>, allow_launch: bool, deadline: Instant,
+) -> Result<Value, ErrorDetail> {
+    deadline_remaining(deadline)?;
     if !opts.headless {
-        if let Ok(mut client) = LiveConn::connect(opts, allow_launch) {
+        if let Ok(mut client) = LiveConn::connect_until(opts, allow_launch, deadline) {
             let rpc_payload = serde_json::json!({
                 "method": method,
                 "payload": payload,
@@ -2114,6 +2144,7 @@ fn call_rpc_value(
             return client.request("live.rpc", rpc_payload);
         }
     }
+    deadline_remaining(deadline)?;
 
     // Headless fallback: talk directly to bundled dataforge-sidecar.
     let spec = find_method_spec(method)
@@ -2149,14 +2180,20 @@ fn call_rpc_value(
         });
     }
     validate_headless_submission(spec.canonical)?;
-    let timeout = Duration::from_secs(opts.timeout_s.unwrap_or(if spec.long_timeout { 900 } else { 60 }));
-    run_headless_sidecar(spec.canonical, &normalized, timeout).map_err(|msg| classify_error(&msg))
+    let timeout = deadline_remaining(deadline)?;
+    let result = run_headless_sidecar(spec.canonical, &normalized, timeout).map_err(|msg| classify_error(&msg));
+    deadline_remaining(deadline)?;
+    result
 }
 
 fn execute_wait(opts: &CliGlobalOpts, kind: WaitKind, id: &str) -> i32 {
-    let timeout_secs = opts.timeout_s.unwrap_or(600);
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let start = Instant::now();
+    let deadline = start + Duration::from_secs(opts.timeout_s.unwrap_or(600));
+    execute_wait_until(opts, kind, id, deadline, start)
+}
+
+fn execute_wait_until(opts: &CliGlobalOpts, kind: WaitKind, id: &str, deadline: Instant, start: Instant) -> i32 {
+    let timeout_secs = opts.timeout_s.unwrap_or(600);
     let mut poll_opts = opts.clone();
     poll_opts.dry_run = false;
     poll_opts.wait = false;
@@ -2165,7 +2202,7 @@ fn execute_wait(opts: &CliGlobalOpts, kind: WaitKind, id: &str) -> i32 {
     loop {
         poll_num += 1;
         let (poll_method, poll_payload) = wait_poll_request(kind, id, opts.workspace.as_deref());
-        let resp = match call_rpc_value(&poll_opts, poll_method, poll_payload, Some(false), poll_num == 1 && opts.launch) {
+        let resp = match call_rpc_value_until(&poll_opts, poll_method, poll_payload, Some(false), poll_num == 1 && opts.launch, deadline) {
             Ok(v) => v,
             Err(detail) => {
                 emit_error_detail(opts.json_output || opts.compact, opts.compact, &detail);
@@ -2223,12 +2260,18 @@ fn execute_wait(opts: &CliGlobalOpts, kind: WaitKind, id: &str) -> i32 {
 }
 
 fn execute_rpc(opts: &CliGlobalOpts, method: &str, payload: Value) -> i32 {
+    let start = Instant::now();
+    let deadline = opts.timeout_s.map(|seconds| start + Duration::from_secs(seconds));
     let payload_ws = payload
         .get("workspace")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
-    match call_rpc_value(opts, method, payload, None, opts.launch) {
+    let response = match deadline {
+        Some(deadline) => call_rpc_value_until(opts, method, payload, None, opts.launch, deadline),
+        None => call_rpc_value(opts, method, payload, None, opts.launch),
+    };
+    match response {
         Ok(val) => {
             if opts.wait && !opts.dry_run {
                 if let Some((kind, id)) = extract_wait_target(method, &val) {
@@ -2258,7 +2301,10 @@ fn execute_rpc(opts: &CliGlobalOpts, method: &str, payload: Value) -> i32 {
                     if wait_opts.workspace.is_none() {
                         wait_opts.workspace = payload_ws;
                     }
-                    return execute_wait(&wait_opts, kind, &id);
+                    return match deadline {
+                        Some(deadline) => execute_wait_until(&wait_opts, kind, &id, deadline, start),
+                        None => execute_wait(&wait_opts, kind, &id),
+                    };
                 }
             }
             emit_value(opts, &val);
@@ -2274,23 +2320,63 @@ fn execute_rpc(opts: &CliGlobalOpts, method: &str, payload: Value) -> i32 {
 struct LiveConn {
     stream: TcpStream,
     token: String,
+    deadline: Instant,
+}
+
+fn live_endpoint(host: &str, port: u16) -> Result<std::net::SocketAddr, ErrorDetail> {
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| classify_error("invalid live host"))?;
+    if !ip.is_loopback() {
+        return Err(classify_error("live endpoint must be loopback"));
+    }
+    Ok(std::net::SocketAddr::new(ip, port))
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline expired"))?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        let count = self.stream.read(buf)?;
+        if Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "deadline expired",
+            ));
+        }
+        Ok(count)
+    }
 }
 
 impl LiveConn {
     fn connect(opts: &CliGlobalOpts, allow_launch: bool) -> Result<Self, ErrorDetail> {
-        if let Ok(conn) = Self::try_connect_once() {
+        Self::connect_until(opts, allow_launch, Instant::now() + Duration::from_secs(opts.timeout_s.unwrap_or(910)))
+    }
+
+    fn connect_until(opts: &CliGlobalOpts, allow_launch: bool, deadline: Instant) -> Result<Self, ErrorDetail> {
+        deadline_remaining(deadline)?;
+        if let Ok(conn) = Self::try_connect_until(deadline) {
             return Ok(conn);
         }
         if allow_launch && try_launch_desktop_app() {
-            let deadline = Instant::now() + Duration::from_secs(6);
-            while Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(80));
-                if let Ok(conn) = Self::try_connect_once() {
+            let launch_deadline = deadline.min(Instant::now() + Duration::from_secs(6));
+            while Instant::now() < launch_deadline {
+                thread::sleep(Duration::from_millis(80).min(deadline_remaining(launch_deadline)?));
+                if let Ok(conn) = Self::try_connect_until(deadline) {
                     return Ok(conn);
                 }
             }
         }
         let _ = opts;
+        deadline_remaining(deadline)?;
         Err(ErrorDetail {
             code: "DF_IPC_OFFLINE".to_owned(),
             category: "ipc".to_owned(),
@@ -2301,27 +2387,33 @@ impl LiveConn {
         })
     }
 
-    fn try_connect_once() -> Result<Self, ErrorDetail> {
+    fn try_connect_until(deadline: Instant) -> Result<Self, ErrorDetail> {
+        deadline_remaining(deadline)?;
         let Some(path) = live_discovery_path() else {
             return Err(classify_error("live discovery path unavailable"));
         };
-        let bytes = fs::read(&path).map_err(|_| classify_error("live.json not found"))?;
+        let mut file = crate::discovery::open_private(&path, false)
+            .map_err(|_| classify_error("unsafe or missing live.json"))?;
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file).take(65537).read_to_end(&mut bytes)
+            .map_err(|_| classify_error("cannot read live.json"))?;
+        if bytes.len() > 65536 { return Err(classify_error("oversized live.json")); }
         let info: LiveDiscoveryFile =
             serde_json::from_slice(&bytes).map_err(|_| classify_error("invalid live.json"))?;
         if info.protocol != LIVE_PROTOCOL {
             return Err(classify_error("unsupported live.json protocol"));
         }
-        let addr = format!("{}:{}", info.host, info.port);
+        let addr = live_endpoint(&info.host, info.port)?;
         let stream = TcpStream::connect_timeout(
-            &addr.parse().map_err(|_| classify_error("invalid live endpoint address"))?,
-            Duration::from_millis(400),
+            &addr,
+            Duration::from_millis(400).min(deadline_remaining(deadline)?),
         )
         .map_err(|e| classify_error(&format!("live IPC connect failed: {e}")))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(910)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        deadline_remaining(deadline)?;
         Ok(Self {
             stream,
             token: info.token,
+            deadline,
         })
     }
 
@@ -2334,24 +2426,34 @@ impl LiveConn {
             "payload": payload,
         });
         let encoded = serde_json::to_vec(&req).map_err(|e| classify_error(&format!("encode error: {e}")))?;
-        self.stream
-            .write_all(&encoded)
-            .and_then(|_| self.stream.write_all(b"\n"))
-            .and_then(|_| self.stream.flush())
-            .map_err(|e| classify_error(&format!("socket write failed: {e}")))?;
-
-        let mut reader = BufReader::new(&self.stream);
+        let mut framed = encoded;
+        framed.push(b'\n');
+        let mut remaining = framed.as_slice();
+        while !remaining.is_empty() {
+            self.stream.set_write_timeout(Some(deadline_remaining(self.deadline)?))
+                .map_err(|e| classify_error(&format!("socket timeout failed: {e}")))?;
+            let result = self.stream.write(remaining);
+            deadline_remaining(self.deadline)?;
+            let count = result.map_err(|e| live_socket_error("write", e))?;
+            if count == 0 { return Err(classify_error("socket closed during write")); }
+            remaining = &remaining[count..];
+        }
+        let mut reader = BufReader::new(DeadlineReader { stream: &self.stream, deadline: self.deadline });
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| classify_error(&format!("socket read failed: {e}")))?;
+        let result = reader.by_ref().take(1024 * 1024 + 1).read_line(&mut line);
+        deadline_remaining(self.deadline)?;
+        result.map_err(|e| live_socket_error("read", e))?;
+        if line.len() > 1024 * 1024 { return Err(classify_error("oversized live response")); }
         if line.trim().is_empty() {
             return Err(classify_error("empty response from DataForge Live IPC"));
         }
         let resp: Value =
             serde_json::from_str(line.trim()).map_err(|e| classify_error(&format!("invalid JSON response: {e}")))?;
+        deadline_remaining(self.deadline)?;
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
-            Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+            let result = resp.get("result").cloned().unwrap_or(Value::Null);
+            deadline_remaining(self.deadline)?;
+            Ok(result)
         } else {
             if let Some(detail_val) = resp.get("errorDetail") {
                 if let Ok(detail) = serde_json::from_value::<ErrorDetail>(detail_val.clone()) {
@@ -2539,8 +2641,8 @@ pub fn cli_install_status_sync(custom_dir: Option<&Path>) -> Result<CliInstallSt
         .or_else(default_cli_install_dir)
         .ok_or_else(|| "cannot resolve ~/.local/bin directory".to_owned())?;
 
-    let df_bin = install_dir.join("dataforge");
-    let df_alias = install_dir.join("dforge");
+    let df_bin = install_dir.join(cli_launcher_name("dataforge"));
+    let df_alias = install_dir.join(cli_launcher_name("dforge"));
     let dataforge_installed = link_points_to(&df_bin, &target);
     let dforge_installed = link_points_to(&df_alias, &target);
 
@@ -2570,7 +2672,7 @@ pub fn cli_install_link_sync(custom_dir: Option<&Path>) -> Result<CliInstallStat
         .map_err(|e| format!("failed creating {}: {e}", install_dir.display()))?;
 
     for name in ["dataforge", "dforge"] {
-        let link_path = install_dir.join(name);
+        let link_path = install_dir.join(cli_launcher_name(name));
         if let Some(c) = check_conflict(&link_path, &target) {
             return Err(c);
         }
@@ -2580,11 +2682,38 @@ pub fn cli_install_link_sync(custom_dir: Option<&Path>) -> Result<CliInstallStat
     cli_install_status_sync(Some(&install_dir))
 }
 
+fn cli_launcher_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.cmd")
+    } else {
+        name.to_owned()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_launcher(target: &Path) -> Result<String, String> {
+    let path = target.to_str().ok_or("executable path is not Unicode")?;
+    if path.contains(['"', '\r', '\n']) {
+        return Err("invalid launcher target".to_owned());
+    }
+    Ok(format!(
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"{}\" --cli %*\r\n",
+        path.replace('%', "%%")
+    ))
+}
+
 fn link_points_to(link_path: &Path, target: &Path) -> bool {
-    let Ok(resolved) = fs::canonicalize(link_path) else {
-        return false;
-    };
-    resolved == *target
+    #[cfg(windows)]
+    {
+        if !fs::symlink_metadata(link_path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+            return false;
+        }
+        return windows_launcher(target).ok().is_some_and(|expected| fs::read(link_path).is_ok_and(|bytes| bytes == expected.as_bytes()));
+    }
+    #[cfg(not(windows))]
+    {
+        fs::canonicalize(link_path).is_ok_and(|resolved| resolved == target)
+    }
 }
 
 fn check_conflict(link_path: &Path, target: &Path) -> Option<String> {
@@ -2614,8 +2743,12 @@ fn create_or_replace_link(target: &Path, link_path: &Path) -> Result<(), String>
     }
     #[cfg(windows)]
     {
-        fs::hard_link(target, link_path)
-            .map_err(|e| format!("failed linking {}: {e}", link_path.display()))
+        let contents = windows_launcher(target)?;
+        if link_points_to(link_path, target) { return Ok(()); }
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(link_path)
+            .map_err(|e| format!("failed creating launcher {}: {e}", link_path.display()))?;
+        file.write_all(contents.as_bytes()).and_then(|_| file.sync_all())
+            .map_err(|e| format!("failed writing launcher {}: {e}", link_path.display()))
     }
 }
 
@@ -2637,7 +2770,7 @@ fn handle_install_cli(args: &[String], opts: &CliGlobalOpts) -> i32 {
                 emit_json(&serde_json::to_value(&status).unwrap_or(Value::Null), opts.compact);
             } else {
                 println!(
-                    "Installed CLI symlinks in {} -> {}\n  dataforge: {}\n  dforge: {}\n  in PATH: {}",
+                    "Installed CLI launchers in {} -> {}\n  dataforge: {}\n  dforge: {}\n  in PATH: {}",
                     status.install_dir,
                     status.target_executable,
                     status.dataforge_installed,
@@ -2706,7 +2839,7 @@ _dataforge() {
     'watch:Stream real-time agent sync events as NDJSON'
     'schema:Print machine-readable commands and RPC schema JSON'
     'agent-brief:Print compact AI agent quick-reference'
-    'install-cli:Install dataforge and dforge symlinks into ~/.local/bin'
+    'install-cli:Install dataforge and dforge launchers into ~/.local/bin'
     'completions:Print shell completion script (zsh|bash|fish)'
   )
   _arguments -C \
@@ -3244,7 +3377,7 @@ DATA, STUDIO, EVAL & PLUGIN SHORTCUTS:
   plugin ls|dev|invoke|repo-inspect|repo-install|cap-install|install-status|install-wait|cap-path|trust|enable|disable|rm
   rpc <METHOD> [JSON|-] Execute any of 77 sidecar methods directly
   batch | b [--file F]  Execute multiple ops/RPCs in 1 round-trip (JSON array or NDJSON)
-  install-cli           Create dataforge & dforge symlinks in ~/.local/bin
+  install-cli           Create dataforge & dforge launchers in ~/.local/bin
   completions <SHELL>   Print zsh | bash | fish completions"
     )
 }
@@ -3978,7 +4111,80 @@ fn run_embedded_single(
     }
 }
 
+fn sensitive_command(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "password",
+        "passphrase",
+        "credential",
+        "private_key",
+        "hf-auth",
+        "hf.auth",
+        "colab-login",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+}
+
+fn redact_embedded_value(value: &mut Value, sensitive: bool) {
+    match value {
+        Value::Object(obj) => {
+            for (key, value) in obj {
+                if sensitive_command(key)
+                    || (sensitive
+                        && [
+                            "value", "command", "method", "error", "message", "hint", "summary",
+                            "output",
+                        ]
+                        .contains(&key.as_str()))
+                {
+                    *value = Value::String("[REDACTED]".to_owned());
+                } else {
+                    redact_embedded_value(value, sensitive);
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|v| redact_embedded_value(v, sensitive)),
+        _ => {}
+    }
+}
+
 pub(crate) fn run_embedded_cli_command(
+    command_line: &str,
+    mode: &str,
+    actor: &str,
+    follow: bool,
+    live: &LiveState,
+    target: &RpcTarget<'_>,
+) -> CliCommandRunResult {
+    let mut result =
+        run_embedded_cli_command_inner(command_line, mode, actor, follow, live, target);
+    let sensitive = sensitive_command(command_line);
+    if sensitive {
+        result.command = "[REDACTED sensitive command]".to_owned();
+        if find_method_spec(&result.method).is_none() && result.method != "live.batch" {
+            result.method = "[REDACTED]".to_owned();
+        }
+    }
+    redact_embedded_value(&mut result.data, sensitive);
+    if sensitive {
+        result.output = if result.data.is_null() {
+            format!(
+                "Sensitive command finished with exit code {} (command details redacted).",
+                result.exit_code
+            )
+        } else {
+            format_embedded_json(&result.data, false)
+        };
+    }
+    result
+}
+
+fn run_embedded_cli_command_inner(
     command_line: &str,
     mode: &str,
     actor: &str,
@@ -4096,7 +4302,7 @@ pub(crate) fn run_embedded_cli_command(
     let mut first_err_code: Option<i32> = None;
 
     for (idx, line) in lines.iter().enumerate() {
-        let step = run_embedded_single(line, actor, follow, live, target);
+        let step = run_embedded_cli_command(line, "single", actor, follow, live, target);
         if !step.ok {
             all_ok = false;
             if first_err_code.is_none() {
@@ -4134,6 +4340,191 @@ pub(crate) fn run_embedded_cli_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_launchers_quote_the_installed_executable_and_force_cli_mode() {
+        assert_eq!(windows_launcher(Path::new(r"C:\Program Files\DataForge\dataforge.exe")).unwrap(),
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"C:\\Program Files\\DataForge\\dataforge.exe\" --cli %*\r\n");
+        assert!(windows_launcher(Path::new("bad\npath")).is_err());
+        assert!(windows_launcher(Path::new(r"C:\100%\app.exe"))
+            .unwrap()
+            .contains("100%%"));
+    }
+
+    #[test]
+    fn cli_installation_is_idempotent_and_rejects_tampered_launchers() {
+        let root = std::env::temp_dir().join(format!("df-cli-install-{}", Uuid::new_v4()));
+        let first = cli_install_link_sync(Some(&root)).unwrap();
+        assert!(first.dataforge_installed && first.dforge_installed && first.conflict.is_none());
+        let second = cli_install_link_sync(Some(&root)).unwrap();
+        assert!(second.dataforge_installed && second.dforge_installed);
+        let launcher = root.join(cli_launcher_name("dforge"));
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(&launcher)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_file(&launcher).unwrap();
+        fs::write(&launcher, "unrelated executable").unwrap();
+        let tampered = cli_install_status_sync(Some(&root)).unwrap();
+        assert!(!tampered.dforge_installed && tampered.conflict.is_some());
+        assert!(cli_install_link_sync(Some(&root)).is_err());
+        assert_eq!(
+            fs::read_to_string(&launcher).unwrap(),
+            "unrelated executable"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn endpoints_are_loopback_only_and_expired_requests_never_poll_or_connect() {
+        for host in ["127.0.0.1", "127.1.2.3", "::1"] {
+            assert!(live_endpoint(host, 1234).is_ok());
+        }
+        for host in [
+            "0.0.0.0",
+            "192.168.1.1",
+            "8.8.8.8",
+            "example.com",
+            "::",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(live_endpoint(host, 1234).is_err());
+        }
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let opts = CliGlobalOpts::default();
+        assert_eq!(
+            LiveConn::connect_until(&opts, true, deadline)
+                .err()
+                .unwrap()
+                .exit_code,
+            5
+        );
+        assert_eq!(
+            call_rpc_value_until(
+                &opts,
+                "job.status",
+                serde_json::json!({}),
+                None,
+                true,
+                deadline
+            )
+            .unwrap_err()
+            .code,
+            "DF_WAIT_TIMEOUT"
+        );
+    }
+
+    #[test]
+    fn live_deadline_covers_blocked_writes_trickled_bytes_and_late_success() {
+        for trickle in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            let peer = thread::spawn(move || {
+                let mut request = String::new();
+                BufReader::new(server.try_clone().unwrap())
+                    .read_line(&mut request)
+                    .unwrap();
+                if !trickle {
+                    thread::sleep(Duration::from_millis(120));
+                }
+                for byte in b"{\"ok\":true,\"result\":{\"state\":\"COMPLETE\"}}\n" {
+                    if server.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                    if trickle {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+            let start = Instant::now();
+            let mut conn = LiveConn {
+                stream,
+                token: "test".to_owned(),
+                deadline: start + Duration::from_millis(60),
+            };
+            assert_eq!(
+                conn.request("live.rpc", serde_json::json!({}))
+                    .unwrap_err()
+                    .exit_code,
+                5
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+            drop(conn);
+            peer.join().unwrap();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let peer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(800));
+            drop(server);
+        });
+        let start = Instant::now();
+        let mut conn = LiveConn {
+            stream,
+            token: "test".to_owned(),
+            deadline: start + Duration::from_millis(500),
+        };
+        assert_eq!(
+            conn.request(
+                "live.rpc",
+                serde_json::json!({"large":"x".repeat(4 * 1024 * 1024)})
+            )
+            .unwrap_err()
+            .exit_code,
+            5
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn embedded_secret_commands_are_redacted_in_single_batch_dry_run_and_errors() {
+        let live = LiveState::default();
+        let prefs = std::sync::Mutex::new(crate::WorkspacePreference::default());
+        let handler = |_: &str, payload: &Value| -> Result<Value, String> {
+            Err(format!("backend echoed {payload}"))
+        };
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+        for (mode, command) in [
+            (
+                "single",
+                r#"--dry-run rpc secrets.set '{"slot":"hf","value":"UNIQUE_CREDENTIAL"}'"#,
+            ),
+            (
+                "single",
+                r#"rpc studio.hf.auth '{"token":"UNIQUE_CREDENTIAL"}'"#,
+            ),
+            ("single", r#"--invalid-token UNIQUE_CREDENTIAL"#),
+            ("single", r#"rpc secrets.set 'UNIQUE_CREDENTIAL"#),
+            (
+                "single",
+                r#"--dry-run batch '[{"method":"secrets.set","payload":{"slot":"hf","value":"UNIQUE_CREDENTIAL"}}]'"#,
+            ),
+            (
+                "batch",
+                r#"[{"method":"studio.hf.auth","payload":{"token":"UNIQUE_CREDENTIAL"}}]"#,
+            ),
+            (
+                "batch",
+                "rpc studio.hf.auth '{\"token\":\"UNIQUE_CREDENTIAL\"}'\nhelp",
+            ),
+        ] {
+            let result = run_embedded_cli_command(command, mode, "test", false, &live, &target);
+            assert!(
+                !serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("UNIQUE_CREDENTIAL"),
+                "leaked via {mode}: {command}"
+            );
+            assert!(result.command.contains("REDACTED"));
+        }
+    }
 
     #[test]
     fn hf_search_uses_global_limit_after_cli_parsing() {

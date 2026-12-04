@@ -1,5 +1,6 @@
 pub mod cli_fast;
 mod live_ipc;
+mod discovery;
 pub mod secrets;
 
 use serde::de::DeserializeOwned;
@@ -975,8 +976,177 @@ enum SidecarResponse {
 type FrameMessage = Result<Option<Vec<u8>>, &'static str>;
 type SidecarWrite = (Vec<u8>, SyncSender<Result<(), &'static str>>);
 
+struct ManagedChild {
+    process: Child,
+    terminated: bool,
+    #[cfg(windows)]
+    job: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+fn resume_sidecar(process_id: u32) -> Result<(), BridgeFault> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::{Diagnostics::ToolHelp::*, Threading::*},
+    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(BridgeFault("DF621"));
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of_val(&entry) as u32;
+    let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+    while found != 0 {
+        if entry.th32OwnerProcessID == process_id {
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                return Err(BridgeFault("DF621"));
+            }
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+            return if unsafe { ResumeThread(thread.as_raw_handle()) } == 1 {
+                Ok(())
+            } else {
+                Err(BridgeFault("DF621"))
+            };
+        }
+        found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+    }
+    Err(BridgeFault("DF621"))
+}
+
+impl ManagedChild {
+    fn new(process: Child) -> Result<Self, BridgeFault> {
+        #[cfg(windows)]
+        let mut process = process;
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::System::JobObjects::*;
+            let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if raw.is_null() {
+                terminate_child(&mut process);
+                return Err(BridgeFault("DF621"));
+            }
+            let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if unsafe {
+                SetInformationJobObject(
+                    raw,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of_val(&info) as u32,
+                )
+            } == 0
+                || unsafe { AssignProcessToJobObject(raw, process.as_raw_handle()) } == 0
+            {
+                terminate_child(&mut process);
+                return Err(BridgeFault("DF621"));
+            }
+            // Assign the suspended process before it can create descendants outside the job.
+            if let Err(error) = resume_sidecar(process.id()) {
+                unsafe {
+                    TerminateJobObject(raw, 1);
+                }
+                terminate_child(&mut process);
+                return Err(error);
+            }
+            job
+        };
+        Ok(Self {
+            process,
+            terminated: false,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.process.try_wait()
+    }
+
+    fn terminate(&mut self) {
+        if self.terminated {
+            return;
+        }
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.process.id() as i32), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                    self.job.as_raw_handle(),
+                    1,
+                );
+            }
+        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        self.terminated = true;
+    }
+}
+
+#[derive(Default)]
+struct SidecarControl {
+    stopping: AtomicBool,
+    process: Mutex<Option<(Arc<Mutex<ManagedChild>>, SyncSender<SidecarWrite>)>>,
+}
+
+impl SidecarControl {
+    fn shutdown_until(&self, deadline: Instant) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let process = self
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((child, writes)) = process {
+            let json = serde_json::json!({"protocol": PROTOCOL, "type": "request", "id": Uuid::new_v4().to_string(), "method": "shutdown", "payload": {}});
+            let bytes = serde_json::to_vec(&json).expect("shutdown JSON");
+            let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+            frame.extend(bytes);
+            let (done, _) = mpsc::sync_channel(1);
+            let _ = writes.try_send((frame, done));
+            while Instant::now() < deadline {
+                if child
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    break;
+                }
+                thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            child.lock().unwrap_or_else(|e| e.into_inner()).terminate();
+        }
+    }
+
+    fn terminate(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some((child, _)) = self
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            child.lock().unwrap_or_else(|e| e.into_inner()).terminate();
+        }
+    }
+}
+
 struct Sidecar {
-    child: Child,
+    child: Arc<Mutex<ManagedChild>>,
     writes: SyncSender<SidecarWrite>,
     frames: Receiver<FrameMessage>,
 }
@@ -1056,6 +1226,13 @@ impl Sidecar {
     }
 
     fn spawn_until(executable: &Path, deadline: Instant) -> Result<Self, BridgeFault> {
+        Self::spawn_controlled(executable, deadline, None)
+    }
+
+    fn spawn_controlled(executable: &Path, deadline: Instant, control: Option<&SidecarControl>) -> Result<Self, BridgeFault> {
+        // Keep creation and registration atomic with respect to close, without holding the RPC lock.
+        let mut registration = control.map(|control| control.process.lock().unwrap_or_else(|e| e.into_inner()));
+        if control.is_some_and(|control| control.stopping.load(Ordering::SeqCst)) { return Err(BridgeFault("DF628")); }
         if Instant::now() >= deadline {
             return Err(BridgeFault("DF623"));
         }
@@ -1075,7 +1252,12 @@ impl Sidecar {
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
+            command.creation_flags(0x0800_0000 | windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -1130,11 +1312,20 @@ impl Sidecar {
             terminate_child(&mut child);
             return Err(BridgeFault("DF621"));
         }
+        let child = Arc::new(Mutex::new(ManagedChild::new(child)?));
         let mut sidecar = Self {
             child,
             writes,
             frames,
         };
+        if let Some(registration) = registration.as_mut() {
+            if control.is_some_and(|control| control.stopping.load(Ordering::SeqCst)) {
+                sidecar.force_reap();
+                return Err(BridgeFault("DF628"));
+            }
+            **registration = Some((Arc::clone(&sidecar.child), sidecar.writes.clone()));
+        }
+        drop(registration);
         sidecar.write_json_until(
             &serde_json::json!({"protocol": PROTOCOL, "type": "hello"}),
             deadline,
@@ -1227,6 +1418,7 @@ impl Sidecar {
     ) -> Result<SidecarResponse, BridgeFault> {
         if self
             .child
+            .lock().unwrap_or_else(|e| e.into_inner())
             .try_wait()
             .map_err(|_| BridgeFault("DF624"))?
             .is_some()
@@ -1266,7 +1458,7 @@ impl Sidecar {
     }
 
     fn closed_code(&mut self) -> BridgeFault {
-        match self.child.try_wait() {
+        match self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
             Ok(Some(_)) => BridgeFault("DF624"),
             _ => BridgeFault("DF625"),
         }
@@ -1314,7 +1506,7 @@ impl Sidecar {
             if Instant::now() >= deadline {
                 return Err(BridgeFault("DF628"));
             }
-            match self.child.try_wait() {
+            match self.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait() {
                 Ok(Some(_)) => return Ok(()),
                 Ok(None) if Instant::now() < deadline => {
                     thread::sleep(
@@ -1328,11 +1520,19 @@ impl Sidecar {
     }
 
     fn force_reap(&mut self) {
-        terminate_child(&mut self.child);
+        self.child.lock().unwrap_or_else(|e| e.into_inner()).terminate();
     }
 }
 
 fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill.exe").args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1700,6 +1900,7 @@ fn sidecar_path(resource_dir: &Path) -> PathBuf {
 
 struct Bridge {
     child: Option<Sidecar>,
+    control: Arc<SidecarControl>,
     status: BackendStatus,
     initial_attempted: bool,
     ever_connected: bool,
@@ -1711,6 +1912,7 @@ impl Default for Bridge {
     fn default() -> Self {
         Self {
             child: None,
+            control: Arc::new(SidecarControl::default()),
             status: BackendStatus::default(),
             initial_attempted: false,
             ever_connected: false,
@@ -1722,6 +1924,7 @@ impl Default for Bridge {
 
 impl Bridge {
     fn start(&mut self, executable: &Path) -> Result<(), BridgeFault> {
+        if self.control.stopping.load(Ordering::SeqCst) { return Err(BridgeFault("DF628")); }
         if self.child.is_some() {
             return Ok(());
         }
@@ -1737,7 +1940,7 @@ impl Bridge {
             state: "starting".to_owned(),
             diagnostic: None,
         };
-        match Sidecar::spawn(executable) {
+        match Sidecar::spawn_controlled(executable, Instant::now() + HANDSHAKE_TIMEOUT, Some(&self.control)) {
             Ok(child) => {
                 self.child = Some(child);
                 self.ever_connected = true;
@@ -1788,6 +1991,7 @@ impl Bridge {
         retry_start: bool,
         timeout: Duration,
     ) -> Result<Value, BridgeFault> {
+        if self.control.stopping.load(Ordering::SeqCst) { return Err(BridgeFault("DF628")); }
         if method == "plugin.invoke" {
             self.last_plugin_invocation_diagnostic = None;
         }
@@ -1851,7 +2055,7 @@ impl Bridge {
         let exited = self
             .child
             .as_mut()
-            .and_then(|sidecar| sidecar.child.try_wait().ok().flatten())
+            .and_then(|sidecar| sidecar.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().ok().flatten())
             .is_some();
         if exited {
             self.child.take();
@@ -4786,12 +4990,6 @@ async fn secrets_delete(
     .await
 }
 
-fn shutdown_bridge_if_idle(bridge: &Mutex<Bridge>) {
-    if let Ok(mut bridge) = bridge.try_lock() {
-        let _ = bridge.shutdown();
-    };
-}
-
 fn schedule_bounded_shutdown(
     timeout: Duration,
     cleanup: impl FnOnce() + Send + 'static,
@@ -4921,6 +5119,7 @@ fn select_release_asset(
                 return false;
             };
             let stem = stem.strip_suffix("-setup").unwrap_or(stem);
+            let stem = if *extension == ".msi" { stem.strip_suffix("_en-US").unwrap_or(stem) } else { stem };
             arch_suffixes.iter().any(|suffix| {
                 stem.ends_with(&format!("_{suffix}")) || stem.ends_with(&format!("-{suffix}"))
             })
@@ -4974,6 +5173,7 @@ fn find_release_asset_url(assets: &[Value], exact_name: &str) -> Option<String> 
     None
 }
 
+#[cfg(test)]
 fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
     for line in sums_text.lines() {
         let trimmed = line.trim();
@@ -5040,6 +5240,56 @@ fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), DesktopDiag
         return Err(DesktopDiagnostic::new("DF632"));
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedRelease {
+    version: String,
+    assets: Vec<SignedReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedReleaseAsset {
+    platform: String,
+    arch: String,
+    filename: String,
+    sha256: String,
+}
+
+fn release_metadata_digest(
+    bytes: &[u8],
+    selected_version: &str,
+    installed_version: &str,
+    platform: &str,
+    arch: &str,
+    filename: &str,
+) -> Result<String, DesktopDiagnostic> {
+    let invalid = || DesktopDiagnostic::new("DF632");
+    let value = parse_strict_json(bytes).map_err(|_| invalid())?;
+    let release: SignedRelease = serde_json::from_value(value).map_err(|_| invalid())?;
+    if release.version != selected_version || !is_newer_version(&release.version, installed_version)
+    {
+        return Err(invalid());
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut digest = None;
+    for asset in release.assets {
+        if asset.filename.is_empty()
+            || asset.filename.contains(['/', '\\'])
+            || asset.filename.contains("..")
+            || !names.insert(asset.filename.to_ascii_lowercase())
+            || asset.sha256.len() != 64
+            || !asset.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
+        if asset.platform == platform && asset.arch == arch && asset.filename == filename {
+            digest = Some(asset.sha256.to_ascii_lowercase());
+        }
+    }
+    digest.ok_or_else(invalid)
 }
 
 fn copy_installer_exclusively(
@@ -5269,8 +5519,8 @@ fn check_app_update_sync() -> Result<AppUpdateInfo, DesktopDiagnostic> {
         published_at,
         can_install_in_app: selected.is_some()
             && required_update_public_key(DATAFORGE_MINISIGN_PUBKEY).is_ok()
-            && find_release_asset_url(assets, "SHA256SUMS.txt").is_some()
-            && find_release_asset_url(assets, "SHA256SUMS.txt.minisig").is_some(),
+            && find_release_asset_url(assets, "RELEASE.json").is_some()
+            && find_release_asset_url(assets, "RELEASE.json.minisig").is_some(),
     })
 }
 
@@ -5327,12 +5577,12 @@ fn install_app_update_with_key(
         return Err(DesktopDiagnostic::new("DF631"));
     }
 
-    let sums_url = find_release_asset_url(assets, "SHA256SUMS.txt")
+    let sums_url = find_release_asset_url(assets, "RELEASE.json")
         .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
-    let sig_url = find_release_asset_url(assets, "SHA256SUMS.txt.minisig")
+    let sig_url = find_release_asset_url(assets, "RELEASE.json.minisig")
         .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
-    let sums_path = temp_dir.0.join("SHA256SUMS.txt");
-    let sig_path = temp_dir.0.join("SHA256SUMS.txt.minisig");
+    let sums_path = temp_dir.0.join("RELEASE.json");
+    let sig_path = temp_dir.0.join("RELEASE.json.minisig");
     for (url, out_path) in [(&sums_url, &sums_path), (&sig_url, &sig_path)] {
         let st = Command::new("curl")
             .args(["-fL", "--max-time", "30", "-o"])
@@ -5349,9 +5599,9 @@ fn install_app_update_with_key(
     let sums_bytes = fs::read(&sums_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
     let sig_text = fs::read_to_string(&sig_path).map_err(|_| DesktopDiagnostic::new("DF632"))?;
     verify_minisign_bytes(pubkey, &sums_bytes, &sig_text)?;
-    let sums_text = String::from_utf8_lossy(&sums_bytes);
-    let signed_hex = parse_sha256sums_for_asset(&sums_text, &asset_name)
-        .ok_or_else(|| DesktopDiagnostic::new("DF632"))?;
+    let signed_hex = release_metadata_digest(
+        &sums_bytes, &latest, &current, std::env::consts::OS, std::env::consts::ARCH, &asset_name,
+    )?;
     if let Some(api_hex) = expected_sha256.as_deref() {
         if api_hex != signed_hex {
             return Err(DesktopDiagnostic::new("DF632"));
@@ -5485,9 +5735,12 @@ fn cli_install_link(dir: Option<String>) -> Result<cli_fast::CliInstallStatus, D
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let bridge = Bridge::default();
+    let control = Arc::clone(&bridge.control);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Arc::new(Mutex::new(Bridge::default())))
+        .manage(Arc::new(Mutex::new(bridge)))
+        .manage(control)
         .manage(Arc::new(AtomicBool::new(false)))
         .manage(Arc::new(Mutex::new(WorkspacePreference::default())))
         .manage(Arc::new(live_ipc::LiveState::default()))
@@ -5606,14 +5859,15 @@ pub fn run() {
                     api.prevent_close();
                     let closing = window.state::<Arc<AtomicBool>>();
                     if !closing.swap(true, Ordering::SeqCst) {
-                        let bridge = Arc::clone(window.state::<Arc<Mutex<Bridge>>>().inner());
+                        let control = Arc::clone(window.state::<Arc<SidecarControl>>().inner());
+                        control.stopping.store(true, Ordering::SeqCst);
+                        let force = Arc::clone(&control);
                         let live = Arc::clone(window.state::<Arc<live_ipc::LiveState>>().inner());
                         let app = window.app_handle().clone();
                         schedule_bounded_shutdown(SHUTDOWN_TIMEOUT, move || {
                             live_ipc::shutdown_live_server(&live);
-                            // An in-flight RPC may own the bridge; closing must never wait for it.
-                            shutdown_bridge_if_idle(&bridge);
-                        }, move || app.exit(0));
+                            control.shutdown_until(Instant::now() + SHUTDOWN_TIMEOUT);
+                        }, move || { force.terminate(); app.exit(0); });
                     }
                 }
                 tauri::WindowEvent::DragDrop(drag_event) => match drag_event {
@@ -5670,16 +5924,18 @@ pub fn run() {
                 let closing = app_handle.state::<Arc<AtomicBool>>();
                 if !closing.swap(true, Ordering::SeqCst) {
                     api.prevent_exit();
-                    let bridge = Arc::clone(app_handle.state::<Arc<Mutex<Bridge>>>().inner());
+                    let control = Arc::clone(app_handle.state::<Arc<SidecarControl>>().inner());
+                    control.stopping.store(true, Ordering::SeqCst);
+                    let force = Arc::clone(&control);
                     let live = Arc::clone(app_handle.state::<Arc<live_ipc::LiveState>>().inner());
                     let app = app_handle.clone();
                     schedule_bounded_shutdown(
                         SHUTDOWN_TIMEOUT,
                         move || {
                             live_ipc::shutdown_live_server(&live);
-                            shutdown_bridge_if_idle(&bridge);
+                            control.shutdown_until(Instant::now() + SHUTDOWN_TIMEOUT);
                         },
-                        move || app.exit(code.unwrap_or(0)),
+                        move || { force.terminate(); app.exit(code.unwrap_or(0)); },
                     );
                 }
             }
@@ -5753,6 +6009,8 @@ mod tests {
             select_release_asset(&[asset("DataForge_arm64.deb")], "linux", "aarch64").is_some()
         );
         assert!(select_release_asset(&[asset("DataForge_x64.msi")], "windows", "x86").is_none());
+        assert!(select_release_asset(&[asset("DataForge_0.3.0_x64_en-US.msi")], "windows", "x86_64").is_some());
+        assert!(select_release_asset(&[asset("DataForge_0.3.0_arm64_en-US.msi")], "windows", "x86_64").is_none());
     }
 
     #[test]
@@ -5810,7 +6068,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("dataforge-d2-peer-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
         let source = directory.join("peer.rs");
-        let executable = directory.join("fixed-peer");
+        let executable = directory.join(if cfg!(windows) { "fixed-peer.exe" } else { "fixed-peer" });
         fs::write(
             &source,
             include_str!("../tests/fixtures/sidecar_peer.rs.in").replace("__MODE__", mode),
@@ -6082,16 +6340,52 @@ mod tests {
     }
 
     #[test]
-    fn close_shutdown_returns_without_waiting_for_a_busy_bridge() {
-        let bridge = Arc::new(Mutex::new(Bridge::default()));
-        let _rpc = bridge.lock().unwrap();
-        let worker_bridge = Arc::clone(&bridge);
-        let (finished, result) = mpsc::channel();
-        thread::spawn(move || {
-            shutdown_bridge_if_idle(&worker_bridge);
-            let _ = finished.send(());
+    fn close_during_active_rpc_reaps_the_process_tree_and_prevents_restart() {
+        let peer = compile_peer("busy_close");
+        let mut bridge = Bridge::default();
+        let control = Arc::clone(&bridge.control);
+        bridge.start(&peer.executable).unwrap();
+        let child = Arc::clone(&bridge.child.as_ref().unwrap().child);
+        let executable = peer.executable.clone();
+        let bridge = Arc::new(Mutex::new(bridge));
+        let busy = Arc::clone(&bridge);
+        let rpc = thread::spawn(move || {
+            busy.lock().unwrap().request_payload_with_timeout(
+                &executable,
+                "health.ping",
+                &serde_json::json!({}),
+                false,
+                Duration::from_secs(900),
+            )
         });
-        result.recv_timeout(Duration::from_secs(1)).unwrap();
+        let heartbeat = peer.executable.with_extension("heartbeat");
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !heartbeat.exists() && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(heartbeat.exists(), "descendant never started");
+        let start = Instant::now();
+        control.shutdown_until(start + Duration::from_millis(80));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(child.lock().unwrap().try_wait().unwrap().is_some());
+        assert!(rpc.join().unwrap().is_err());
+        thread::sleep(Duration::from_millis(100));
+        let stopped = fs::read(&heartbeat).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            fs::read(&heartbeat).unwrap(),
+            stopped,
+            "descendant survived close"
+        );
+        let mut bridge = bridge.lock().unwrap();
+        assert_eq!(bridge.start(&peer.executable).unwrap_err().0, "DF628");
+        assert_eq!(
+            bridge
+                .request(&peer.executable, "health.ping", true)
+                .unwrap_err()
+                .0,
+            "DF628"
+        );
     }
 
     #[test]
@@ -6364,7 +6658,7 @@ mod tests {
             assert_eq!(result.unwrap_err().0, "DF626", "{mode}");
             assert!(start.elapsed() < Duration::from_secs(1));
             assert!(
-                sidecar.child.try_wait().unwrap().is_some(),
+                sidecar.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().unwrap().is_some(),
                 "timed-out child must be reaped"
             );
         }
@@ -6383,7 +6677,7 @@ mod tests {
             "DF628"
         );
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(sidecar.child.try_wait().unwrap().is_some());
+        assert!(sidecar.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().unwrap().is_some());
     }
 
     #[test]
@@ -6564,7 +6858,7 @@ mod tests {
             "not_selected"
         );
         sidecar.graceful_shutdown().unwrap();
-        assert!(sidecar.child.try_wait().unwrap().is_some());
+        assert!(sidecar.child.lock().unwrap_or_else(|e| e.into_inner()).try_wait().unwrap().is_some());
     }
 
     #[test]
@@ -6882,6 +7176,113 @@ mod tests {
         assert!(changed_kept); // dropped non-existent recent entry, kept active workspace for explicit recovery UI
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn signed_release_metadata_binds_version_platform_arch_name_and_digest() {
+        let asset = serde_json::json!({"platform":"macos", "arch":"aarch64", "filename":"DataForge_0.4.0_aarch64.dmg", "sha256":"a".repeat(64)});
+        let manifest = serde_json::json!({"version":"0.4.0", "assets":[asset.clone()]});
+        let signed_bytes = serde_json::to_vec(&manifest).unwrap();
+        let public_key = "RWTsxPlnt6ZrQuM9BVI2/VejXvjiTZdgNN9WZp6esubZgUAYFRk1BXI2";
+        let signature = r#"untrusted comment: signature from minisign secret key
+RUTsxPlnt6ZrQn6tluiAAjQ0q4oDAiLQH2ZJIvFwfs3ZFt13uzT6taMnRVXJaU2uQmgRtTuLyrRFzfINqA7XgJYRmTORg0D+LAw=
+trusted comment: timestamp:1796367773	file:release.json	hashed
+V+aCoorc8cp2qzAQMPbFoUV9TBZ76be4TEdF7vcfQAPKjVfgAG1pEDnP+el8Oq+9+EsvfAorzKvjIx+B/JUTDg==
+"#;
+        verify_minisign_bytes(public_key, &signed_bytes, signature).unwrap();
+        let mut tampered = signed_bytes.clone();
+        tampered.push(b' ');
+        assert!(verify_minisign_bytes(public_key, &tampered, signature).is_err());
+        let check =
+            |m: &Value, selected: &str, installed: &str, os: &str, arch: &str, name: &str| {
+                release_metadata_digest(
+                    &serde_json::to_vec(m).unwrap(),
+                    selected,
+                    installed,
+                    os,
+                    arch,
+                    name,
+                )
+            };
+        assert_eq!(
+            check(
+                &manifest,
+                "0.4.0",
+                "0.3.0",
+                "macos",
+                "aarch64",
+                "DataForge_0.4.0_aarch64.dmg"
+            )
+            .unwrap(),
+            "a".repeat(64)
+        );
+        for (selected, installed, os, arch, name) in [
+            (
+                "0.5.0",
+                "0.3.0",
+                "macos",
+                "aarch64",
+                "DataForge_0.4.0_aarch64.dmg",
+            ),
+            (
+                "0.4.0",
+                "0.4.0",
+                "macos",
+                "aarch64",
+                "DataForge_0.4.0_aarch64.dmg",
+            ),
+            (
+                "0.4.0",
+                "0.5.0",
+                "macos",
+                "aarch64",
+                "DataForge_0.4.0_aarch64.dmg",
+            ),
+            (
+                "0.4.0",
+                "0.3.0",
+                "linux",
+                "aarch64",
+                "DataForge_0.4.0_aarch64.dmg",
+            ),
+            (
+                "0.4.0",
+                "0.3.0",
+                "macos",
+                "x86_64",
+                "DataForge_0.4.0_aarch64.dmg",
+            ),
+            ("0.4.0", "0.3.0", "macos", "aarch64", "other.dmg"),
+        ] {
+            assert!(check(&manifest, selected, installed, os, arch, name).is_err());
+        }
+        let mut invalid_asset = asset.clone();
+        invalid_asset["sha256"] = serde_json::json!("broken");
+        for assets in [
+            serde_json::json!([asset.clone(), asset.clone()]),
+            serde_json::json!([invalid_asset]),
+        ] {
+            let mut bad = manifest.clone();
+            bad["assets"] = assets;
+            assert!(check(
+                &bad,
+                "0.4.0",
+                "0.3.0",
+                "macos",
+                "aarch64",
+                "DataForge_0.4.0_aarch64.dmg"
+            )
+            .is_err());
+        }
+        assert!(release_metadata_digest(
+            br#"{"version":"0.4.0","version":"0.5.0","assets":[]}"#,
+            "0.5.0",
+            "0.3.0",
+            "macos",
+            "aarch64",
+            "file.dmg"
+        )
+        .is_err());
     }
 
     #[test]

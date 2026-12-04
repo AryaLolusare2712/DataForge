@@ -935,7 +935,7 @@ impl LiveState {
     fn verify_token(&self, candidate: &str) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let expected = guard.token.expose_secret();
-        !expected.is_empty() && constant_time_eq(expected.as_bytes(), candidate.as_bytes())
+        guard.enabled && !expected.is_empty() && constant_time_eq(expected.as_bytes(), candidate.as_bytes())
     }
 
     fn subscribe(&self) -> mpsc::Receiver<String> {
@@ -1170,7 +1170,7 @@ pub fn start_live_server(app: tauri::AppHandle) {
             app_version: app_version.clone(),
             started_at_ms: now_ms(),
         };
-        let _ = write_discovery_file(path, &info);
+        if write_discovery_file(path, &info).is_err() { return; }
     }
 
     {
@@ -1191,6 +1191,7 @@ pub fn start_live_server(app: tauri::AppHandle) {
                     break;
                 };
                 let live_state = Arc::clone(app.state::<Arc<LiveState>>().inner());
+                if !live_state.inner.lock().unwrap_or_else(|e| e.into_inner()).enabled { break; }
                 let Some(pending_guard) = ClientGuard::acquire(&live_state.pending_clients, MAX_PENDING_CLIENTS) else {
                     drop(stream);
                     continue;
@@ -1214,7 +1215,9 @@ pub fn shutdown_live_server(live: &LiveState) {
         guard.discovery_path.clone()
     };
     if let Some(path) = discovery_path {
-        if let Ok(raw) = fs::read(&path) {
+        if let Ok(file) = crate::discovery::open_private(&path, false) {
+            let mut raw = Vec::new();
+            if file.take(65537).read_to_end(&mut raw).is_err() || raw.len() > 65536 { return; }
             if let Ok(parsed) = serde_json::from_slice::<LiveDiscoveryFile>(&raw) {
                 if parsed.pid == std::process::id() {
                     let _ = fs::remove_file(&path);
@@ -1228,21 +1231,21 @@ fn write_discovery_file(path: &Path, info: &LiveDiscoveryFile) -> std::io::Resul
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid discovery path"))?;
-    fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    crate::discovery::prepare_directory(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(_) => crate::discovery::validate(path, false)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+        Err(err) => return Err(err),
     }
-    let tmp = parent.join(format!("live.{}.tmp", std::process::id()));
+    let tmp = parent.join(format!("live.{}.tmp", Uuid::new_v4()));
     let bytes = serde_json::to_vec_pretty(info)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    fs::write(&tmp, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    let mut file = crate::discovery::open_private(&tmp, true)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
+    drop(file);
     #[cfg(target_os = "windows")]
     if let Err(err) = fs::remove_file(path) {
         if err.kind() != std::io::ErrorKind::NotFound {
@@ -2791,6 +2794,23 @@ fn derive_target_query(method: &str, payload: &Value, result: Option<&Value>) ->
 
 pub(crate) fn redact_rpc_payload_for_preview(method: &str, payload: &Value) -> Value {
     let mut cloned = payload.clone();
+    fn redact(value: &mut Value) {
+        match value {
+            Value::Object(obj) => {
+                for (key, value) in obj {
+                    let lower = key.to_ascii_lowercase();
+                    if ["token", "secret", "password", "passphrase", "credential", "private_key"]
+                        .iter().any(|word| lower.contains(word))
+                    {
+                        *value = Value::String("[REDACTED]".to_owned());
+                    } else { redact(value); }
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(redact),
+            _ => {}
+        }
+    }
+    redact(&mut cloned);
     if let Some(obj) = cloned.as_object_mut() {
         if method == "secrets.set" && obj.contains_key("value") {
             obj.insert("value".to_owned(), Value::String("[REDACTED]".to_owned()));

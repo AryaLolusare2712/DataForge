@@ -929,24 +929,14 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
     expect(await screen.findByText("CausalLM Decoder")).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith("studio_weights_inspect", { runId: "ft-run-2" });
 
-    // Typing an uninspected custom path afterwards must not redirect saving away from inspected ft-run-2
+    // Changing source invalidates the old inspection and pending edits.
     fireEvent.change(screen.getByLabelText("Or local .safetensors / .zip path"), {
       target: { value: "/tmp/uninspected-other.zip" },
     });
 
-    fireEvent.mouseDown(screen.getByRole("button", { name: "L0" }));
-    fireEvent.mouseUp(window);
-    fireEvent.click(screen.getByRole("button", { name: "1.5×" }));
-    expect(screen.getByRole("button", { name: "Reset edits" })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Save Edited Adapter" }));
-    expect(await screen.findByText(/Before vs After: L2 norm 1\.0000 → 1\.5000/)).toBeInTheDocument();
-    expect(invokeMock).toHaveBeenCalledWith(
-      "studio_weights_edit",
-      expect.objectContaining({ runId: "ft-run-2" }),
-    );
-    // After save, pending overrides reset automatically
+    expect(screen.queryByRole("button", { name: "Save Edited Adapter" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Reset edits" })).not.toBeInTheDocument();
+    expect(invokeMock.mock.calls.some(([command]) => command === "studio_weights_edit")).toBe(false);
   });
 
   it("renders live telemetry monitor, ?vector= handoff, batch eval table, and model export", async () => {

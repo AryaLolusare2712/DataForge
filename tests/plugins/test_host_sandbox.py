@@ -48,7 +48,7 @@ def test_python_plugin_grants_only_private_temp_directory(tmp_path, monkeypatch,
     assert policy.workspace_dir == storage
     assert policy.read_workspace is False
     assert policy.allow_network == ("network" in permissions)
-    assert policy.mode == "auto"
+    assert policy.mode == "enforce"
     assert captured["extra_env"] == {name: str(private_tmp) for name in ("TMPDIR", "TEMP", "TMP")}
     if sys.platform != "win32":
         profile = build_macos_seatbelt_profile(policy, executable_paths=(Path(sys.executable),))
@@ -95,3 +95,18 @@ def test_plugin_spawn_fails_closed_when_containment_is_unavailable(tmp_path, mon
     with pytest.raises(PluginError) as exc:
         PluginHost._spawn_process([sys.executable], cwd=tmp_path, sandbox_policy=object())
     assert exc.value.kind == "process_start_failed"
+
+
+def test_community_plugin_refuses_windows_environment_only_isolation(tmp_path, monkeypatch):
+    from dataforge.security import sandbox
+    monkeypatch.setattr(sandbox.sys, "platform", "win32")
+    monkeypatch.setenv("DATAFORGE_SANDBOX_MODE", "off")
+    monkeypatch.setattr(host_module.subprocess, "Popen", lambda *a, **kw: pytest.fail("uncontained plugin must never launch"))
+    runtime = tmp_path / "installed" / "fixture"
+    environment = tmp_path / "environments" / "fixture"
+    runtime.mkdir(parents=True)
+    environment.mkdir(parents=True)
+    manifest = SimpleNamespace(plugin_id="fixture", entrypoint="example:handle", capabilities=(), permissions=("network",))
+    with pytest.raises(PluginError) as caught:
+        PluginHost._spawn_python(manifest, None, runtime, environment)
+    assert caught.value.kind == "process_start_failed"

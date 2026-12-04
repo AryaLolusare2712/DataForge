@@ -110,8 +110,8 @@ class DesktopAdapter:
     def __init__(self, *, start_workers: bool = True) -> None:
         self._start_workers_enabled = start_workers
         self._worker_lock = threading.Lock()
-        self._workers: dict[str, threading.Thread] = {}
-        self._worker_processes: dict[str, subprocess.Popen[bytes]] = {}
+        self._workers: dict[tuple[str, str], threading.Thread] = {}
+        self._worker_processes: dict[tuple[str, str], subprocess.Popen[bytes]] = {}
         self._plugin_registry = None
         self._plugin_host = None
         self._plugin_install_lock = threading.Lock()
@@ -1424,8 +1424,9 @@ class DesktopAdapter:
                 workspace, state_path, artifact_path, job_id
             )
             return
+        worker_key = (str(workspace.resolve()), job_id)
         with self._worker_lock:
-            current = self._workers.get(job_id)
+            current = self._workers.get(worker_key)
             if current is not None and current.is_alive():
                 return
 
@@ -1444,13 +1445,13 @@ class DesktopAdapter:
                     )
                 finally:
                     with self._worker_lock:
-                        if self._workers.get(job_id) is threading.current_thread():
-                            self._workers.pop(job_id, None)
+                        if self._workers.get(worker_key) is threading.current_thread():
+                            self._workers.pop(worker_key, None)
 
             thread = threading.Thread(
                 target=run, name="dataforge-m8-job", daemon=False
             )
-            self._workers[job_id] = thread
+            self._workers[worker_key] = thread
             thread.start()
 
     def _persisted_profile(self, workspace: Path, job_id: str) -> str | None:
@@ -1534,7 +1535,7 @@ class DesktopAdapter:
             job_id = response.get("job_id")
             if not isinstance(job_id, str) or len(job_id) > 256:
                 raise ProtocolFault("DF027")
-            self._finish_isolated_submission(process, job_id)
+            self._finish_isolated_submission(process, workspace, job_id)
             return response
         except Exception:
             if process.poll() is None:
@@ -1543,15 +1544,16 @@ class DesktopAdapter:
             raise
 
     def _finish_isolated_submission(
-        self, process: subprocess.Popen[bytes], job_id: str
+        self, process: subprocess.Popen[bytes], workspace: Path, job_id: str
     ) -> None:
         if not self._start_workers_enabled:
             process.stdin.write(b"NOOP\n")
             process.stdin.close()
             process.wait(timeout=5)
             return
+        worker_key = (str(workspace.resolve()), job_id)
         with self._worker_lock:
-            current = self._workers.get(job_id)
+            current = self._workers.get(worker_key)
             active = current is not None and current.is_alive()
             if active:
                 process.stdin.write(b"NOOP\n")
@@ -1568,18 +1570,18 @@ class DesktopAdapter:
                     process.wait()
                 finally:
                     with self._worker_lock:
-                        if self._worker_processes.get(job_id) is process:
-                            self._worker_processes.pop(job_id, None)
-                        if self._workers.get(job_id) is threading.current_thread():
-                            self._workers.pop(job_id, None)
+                        if self._worker_processes.get(worker_key) is process:
+                            self._worker_processes.pop(worker_key, None)
+                        if self._workers.get(worker_key) is threading.current_thread():
+                            self._workers.pop(worker_key, None)
 
             worker = threading.Thread(
                 target=wait_for_worker,
                 name="dataforge-capability-worker",
                 daemon=True,
             )
-            self._workers[job_id] = worker
-            self._worker_processes[job_id] = process
+            self._workers[worker_key] = worker
+            self._worker_processes[worker_key] = process
             worker.start()
             process.stdin.write(b"RUN\n")
             process.stdin.close()
@@ -1593,8 +1595,9 @@ class DesktopAdapter:
     ) -> None:
         from dataforge.desktop.errors import ProtocolFault
 
+        worker_key = (str(workspace.resolve()), job_id)
         with self._worker_lock:
-            current = self._workers.get(job_id)
+            current = self._workers.get(worker_key)
             if current is not None and current.is_alive():
                 return
 
@@ -1611,7 +1614,7 @@ class DesktopAdapter:
                 try:
                     process = self._spawn_capability_process(capture_stdout=False)
                     with self._worker_lock:
-                        self._worker_processes[job_id] = process
+                        self._worker_processes[worker_key] = process
                     process.communicate(
                         json.dumps(request, separators=(",", ":")).encode() + b"\n",
                         timeout=None,
@@ -1623,15 +1626,15 @@ class DesktopAdapter:
                         process.wait()
                 finally:
                     with self._worker_lock:
-                        if self._worker_processes.get(job_id) is process:
-                            self._worker_processes.pop(job_id, None)
-                        if self._workers.get(job_id) is threading.current_thread():
-                            self._workers.pop(job_id, None)
+                        if self._worker_processes.get(worker_key) is process:
+                            self._worker_processes.pop(worker_key, None)
+                        if self._workers.get(worker_key) is threading.current_thread():
+                            self._workers.pop(worker_key, None)
 
             worker = threading.Thread(
                 target=run, name="dataforge-capability-worker", daemon=False
             )
-            self._workers[job_id] = worker
+            self._workers[worker_key] = worker
             worker.start()
 
     @staticmethod
@@ -1695,7 +1698,7 @@ class DesktopAdapter:
         except Exception as exc:  # noqa: BLE001 - expose only registered safe errors.
             code = getattr(exc, "diagnostic_code", None)
             raise ProtocolFault(code if isinstance(code, str) and code in {"DF021", "DF026", "DF027"} else "DF021") from None
-        active = self._worker_is_active(job_id)
+        active = self._worker_is_active(workspace, job_id)
         state = result["state"]
         result["can_cancel"] = state in {"QUEUED", "RUNNING"}
         result["can_resume"] = state in {"QUEUED", "RUNNING"} and not active
@@ -1712,15 +1715,16 @@ class DesktopAdapter:
         except Exception:  # noqa: BLE001 - redact internal state and filesystem details at IPC.
             raise ProtocolFault("DF027") from None
         for job in jobs:
-            active = self._worker_is_active(job["job_id"])
+            active = self._worker_is_active(workspace, job["job_id"])
             job["can_cancel"] = job["state"] in {"QUEUED", "RUNNING"}
             job["can_resume"] = job["state"] in {"QUEUED", "RUNNING"} and not active
             job["can_retry"] = job["metrics"].get("task_retryable", 0) > 0 and not active
         return jobs
 
-    def _worker_is_active(self, job_id: str) -> bool:
+    def _worker_is_active(self, workspace: Path, job_id: str) -> bool:
+        worker_key = (str(workspace.resolve()), job_id)
         with self._worker_lock:
-            worker = self._workers.get(job_id)
+            worker = self._workers.get(worker_key)
             return worker is not None and worker.is_alive()
 
     def _cancel_job(self, workspace: Path, job_id: str) -> dict[str, Any]:
@@ -1744,7 +1748,7 @@ class DesktopAdapter:
         from dataforge.desktop.errors import ProtocolFault
 
         current = self._job_status(workspace, job_id)
-        if self._worker_is_active(job_id):
+        if self._worker_is_active(workspace, job_id):
             return current
         if current["state"] not in {"QUEUED", "RUNNING"}:
             raise ProtocolFault("DF021")

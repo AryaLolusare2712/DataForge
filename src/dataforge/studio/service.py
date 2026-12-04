@@ -23,9 +23,11 @@ from pathlib import Path
 from typing import Any
 
 from dataforge.desktop.data_pages import DatasetReviewService, DesktopDataError
+from dataforge.security.paths import contained_destination
 from dataforge.security.secrets import (
     SECRET_GOOGLE_OAUTH_CLIENT,
     SECRET_HF_TOKEN,
+    FileFallbackSecretBackend,
     WorkspaceSecretVault,
     redact_secret_text,
     secure_wipe_file,
@@ -269,7 +271,13 @@ class StudioService:
         self.exports_dir = self.studio_dir / "exports"
         self.hf_dir = self.studio_dir / "hf"
         self.config_path = self.studio_dir / "config.json"
-        self.active_runtime_path = self.studio_dir / "active_colab_runtime.json"
+        self._runtime_store = FileFallbackSecretBackend(self.workspace)
+        self.active_runtime_path = self._runtime_store.slot_path("active_colab_runtime")
+        legacy_runtime = self.studio_dir / "active_colab_runtime.json"
+        if legacy_runtime.is_file() and not legacy_runtime.is_symlink():
+            if not self.active_runtime_path.exists():
+                self._runtime_store.set("dataforge", "active_colab_runtime", legacy_runtime.read_text(encoding="utf-8"))
+            secure_wipe_file(legacy_runtime)
         self.scratchpad_dir = self.studio_dir / "scratchpad"
         self.secret_vault = WorkspaceSecretVault(self.workspace)
         self.token_store = ColabTokenStore(self.workspace, vault=self.secret_vault)
@@ -297,6 +305,7 @@ class StudioService:
             get_config=self.get_config,
             token_store=self.token_store,
             client_factory_getter=lambda: self._colab_client_factory,
+            save_runtime=self._save_active_runtime,
         )
         self._ssh_runner = ssh_runner or run_ssh_script
         self._ssh_prober = ssh_prober or probe_ssh_remote
@@ -369,26 +378,20 @@ class StudioService:
         return StudioRunRecord.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
     def _load_active_runtime(self) -> dict[str, Any] | None:
-        if not self.active_runtime_path.is_file():
+        raw_text = self._runtime_store.get("dataforge", "active_colab_runtime")
+        if not raw_text:
             return None
         try:
-            raw = json.loads(self.active_runtime_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw = json.loads(raw_text)
+        except json.JSONDecodeError:
             return None
         return dict(raw) if isinstance(raw, Mapping) else None
 
     def _save_active_runtime(self, payload: Mapping[str, Any] | None) -> None:
         if payload is None:
-            with contextlib.suppress(OSError):
-                self.active_runtime_path.unlink(missing_ok=True)
+            self._runtime_store.delete("dataforge", "active_colab_runtime")
             return
-        atomic_write_text(
-            self.active_runtime_path,
-            json.dumps(dict(payload), indent=2, ensure_ascii=False) + "\n",
-        )
-        with contextlib.suppress(OSError):
-            os.chmod(self.studio_dir, 0o700)
-            os.chmod(self.active_runtime_path, 0o600)
+        self._runtime_store.set("dataforge", "active_colab_runtime", json.dumps(dict(payload)))
 
     def _redacted_active_runtime(self, cfg: ColabConfig | None = None) -> dict[str, Any]:
         resolved_cfg = cfg or self.get_config()
@@ -763,6 +766,8 @@ class StudioService:
             )
         effective_mode = mode_clean or cfg.execution_mode
         resolved_spec = (runtime_spec or "").strip() or cfg.default_spec
+        if effective_mode == "notebook_fallback":
+            raise StudioError("DF618", "Notebook fallback cannot execute cells. Export a notebook or explicitly select local mode.")
 
         redacted = self._redacted_active_runtime(cfg)
         if (
@@ -818,7 +823,7 @@ class StudioService:
                 "active_runtime": self._redacted_active_runtime(cfg),
             }
 
-        res = self._exec_scratchpad_local(cfg=cfg, code=code, timeout_s=timeout_s)
+        res = self._exec_scratchpad_local(cfg=cfg, code=code, timeout_s=timeout_s, execution_mode=effective_mode)
         elapsed_ms = max(1, int((time.monotonic() - started_ms) * 1000))
         return {
             "ok": bool(res["ok"]),
@@ -953,6 +958,7 @@ class StudioService:
         cfg: ColabConfig,
         code: str,
         timeout_s: int,
+        execution_mode: str = "local",
     ) -> dict[str, Any]:
         python_exe = resolve_local_python(cfg.local_python)
         if not python_exe and not getattr(sys, "frozen", False) and sys.executable:
@@ -962,37 +968,24 @@ class StudioService:
                 "DF618",
                 "No local Python interpreter found. Configure Local Python or select Colab API mode.",
             )
-        self.scratchpad_dir.mkdir(parents=True, exist_ok=True)
-        script_path = self.scratchpad_dir / "scratchpad_cell.py"
-        atomic_write_text(script_path, code.rstrip() + "\n")
         try:
-            completed = subprocess.run(
-                [python_exe, str(script_path)],
-                cwd=str(self.workspace),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                check=False,
+            result = self._local_runner(
+                script=code.rstrip() + "\n",
+                work_dir=self.scratchpad_dir,
+                uploads=(),
+                python_executable=python_exe,
+                job_tag="scratchpad_cell",
+                device_preference=cfg.local_device,
+                execution_mode=execution_mode,
+                workspace_dir=self.workspace,
+                timeout_s=timeout_s,
             )
-        except subprocess.TimeoutExpired as exc:
-            out_s = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            return {
-                "ok": False,
-                "stdout": out_s.replace("\x00", "")[:65536],
-                "stderr": f"Scratchpad execution timed out after {timeout_s}s.",
-                "events": parse_dataforge_events(out_s),
-            }
-        except OSError as exc:
-            raise StudioError("DF099", f"Local scratchpad launch failed: {exc}") from None
-        stdout = (completed.stdout or "").replace("\x00", "")[:65536]
-        stderr = (completed.stderr or "").replace("\x00", "")[:65536]
+        except StudioError as exc:
+            return {"ok": False, "stdout": "", "stderr": exc.message, "events": []}
+        stdout = str(result.get("stdout") or result.get("stdout_tail") or "").replace("\x00", "")[:65536]
         return {
-            "ok": completed.returncode == 0,
-            "stdout": stdout,
-            "stderr": stderr,
-            "events": parse_dataforge_events(stdout),
+            "ok": True, "stdout": stdout, "stderr": "",
+            "events": result.get("events") or parse_dataforge_events(stdout),
         }
 
     def export_colab_notebook(
@@ -1305,7 +1298,7 @@ class StudioService:
         self,
         *,
         mode: str,
-        uploads: Sequence[tuple[str, bytes]],
+        uploads: Sequence[tuple[str, bytes | Path]],
         script: str,
         job_tag: str,
         token: str | None = None,
@@ -1342,7 +1335,7 @@ class StudioService:
     def _run_local_compute(
         self,
         *,
-        uploads: Sequence[tuple[str, bytes]],
+        uploads: Sequence[tuple[str, bytes | Path]],
         script: str,
         job_tag: str,
         download_dir: Path | None = None,
@@ -1368,7 +1361,7 @@ class StudioService:
         *,
         token: str,
         spec_id: str,
-        uploads: Sequence[tuple[str, bytes]],
+        uploads: Sequence[tuple[str, bytes | Path]],
         script: str,
         job_tag: str,
         download_dir: Path | None = None,
@@ -1607,14 +1600,14 @@ class StudioService:
             or is_ssh_mode
         )
         if can_execute_live:
-            uploads: list[tuple[str, bytes]] = [
+            uploads: list[tuple[str, bytes | Path]] = [
                 (
                     Path(sft_bundle.sft_jsonl_path).name,
-                    Path(sft_bundle.sft_jsonl_path).read_bytes(),
+                    Path(sft_bundle.sft_jsonl_path),
                 )
             ]
             if vaccine_vec_path and Path(vaccine_vec_path).is_file():
-                uploads.append((Path(vaccine_vec_path).name, Path(vaccine_vec_path).read_bytes()))
+                uploads.append((Path(vaccine_vec_path).name, Path(vaccine_vec_path)))
             download_dir = self.studio_dir / "adapters" / run_id
 
             def _execute_live(
@@ -1889,7 +1882,7 @@ class StudioService:
         }
 
         if live_execution:
-            uploads = [(pairs_path.name, pairs_path.read_bytes())]
+            uploads = [(pairs_path.name, pairs_path)]
             try:
                 remote_res = self._launch_compute(
                     mode=resolved_mode,
@@ -2145,7 +2138,7 @@ class StudioService:
                 "notebook_path": str(nb_path),
                 "script_path": str(script_path),
             }
-            uploads = [(Path(vec.vector_path).name, Path(vec.vector_path).read_bytes())]
+            uploads = [(Path(vec.vector_path).name, Path(vec.vector_path))]
             try:
                 remote_res = self._launch_compute(
                     mode=resolved_mode,
@@ -2381,7 +2374,7 @@ class StudioService:
             or resolved_mode in LOCAL_EXECUTION_MODES
             or resolved_mode == "ssh_remote"
         ):
-            uploads = [(adapter_path.name, adapter_path.read_bytes())]
+            uploads = [(adapter_path.name, adapter_path)]
             try:
                 remote_res = self._launch_compute(
                     mode=resolved_mode,
@@ -2754,12 +2747,12 @@ class StudioService:
             or resolved_mode in LOCAL_EXECUTION_MODES
             or resolved_mode == "ssh_remote"
         ):
-            uploads: list[tuple[str, bytes]] = []
+            uploads: list[tuple[str, bytes | Path]] = []
             if adapter_path is not None:
-                uploads.append((adapter_path.name, adapter_path.read_bytes()))
+                uploads.append((adapter_path.name, adapter_path))
             if vec is not None:
                 vec_path = Path(vec.vector_path)
-                uploads.append((vec_path.name, vec_path.read_bytes()))
+                uploads.append((vec_path.name, vec_path))
             try:
                 remote_res = self._launch_compute(
                     mode=resolved_mode,
@@ -2803,6 +2796,9 @@ class StudioService:
             if exported_ev.get("local_run_hint"):
                 hint = str(exported_ev["local_run_hint"])
                 export_summary["local_run_hint"] = hint
+            if remote_res.get("runtime_preserved"):
+                export_summary["runtime_preserved"] = True
+                export_summary["runtime_name"] = str(remote_res.get("runtime_name") or "")
             if remote_res.get("download_skipped_reason"):
                 export_summary["download_skipped_reason"] = str(remote_res["download_skipped_reason"])
             if remote_res.get("remote_artifact_path"):
@@ -2869,6 +2865,8 @@ class StudioService:
                 "script_path": str(script_path),
                 "local_run_hint": hint,
                 "size_bytes": export_summary.get("size_bytes"),
+                "runtime_preserved": bool(export_summary.get("runtime_preserved")),
+                "runtime_name": export_summary.get("runtime_name"),
                 "download_skipped_reason": export_summary.get("download_skipped_reason"),
                 "remote_artifact_path": export_summary.get("remote_artifact_path"),
                 "artifact_sha256": export_summary.get("artifact_sha256"),
@@ -3092,10 +3090,10 @@ class StudioService:
                 for member in zf.infolist():
                     if member.is_dir():
                         continue
-                    rel_name = member.filename.replace("\\", "/").lstrip("/")
-                    if not rel_name or ".." in rel_name.split("/"):
-                        raise StudioError("DF618", f"Unsafe path in adapter archive: {member.filename}")
-                    dest = extract_dir / rel_name
+                    try:
+                        dest = contained_destination(extract_dir, member.filename)
+                    except ValueError:
+                        raise StudioError("DF618", f"Unsafe path in adapter archive: {member.filename}") from None
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(member, "r") as src_fh, dest.open("wb") as out_fh:
                         shutil.copyfileobj(src_fh, out_fh)

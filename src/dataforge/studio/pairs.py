@@ -17,6 +17,7 @@ from typing import Any
 
 from dataforge.desktop.data_pages import DatasetReviewService, DesktopDataError
 from dataforge.domain.artifact import ArtifactRef
+from dataforge.state.locks import LocalFileLock
 
 from .models import (
     ContrastivePair,
@@ -35,6 +36,7 @@ class StudioPairStore:
     def __init__(self, workspace: str | Path) -> None:
         self.workspace = Path(workspace)
         self.path = self.workspace / "studio" / "contrastive_pairs.jsonl"
+        self.lock_path = self.workspace / "state" / "locks" / "studio-pairs.lock"
 
     def list_pairs(self, *, trait: str | None = None) -> list[ContrastivePair]:
         if not self.path.is_file():
@@ -86,32 +88,38 @@ class StudioPairStore:
                 "negative_response": clean_neg,
             },
         )
-        existing = self.list_pairs()
-        for item in existing:
-            if item.pair_id == pair_id:
-                return item, False
         created = ContrastivePair(
-            pair_id=pair_id,
-            trait=clean_trait,
-            prompt=clean_prompt,
-            positive_response=clean_pos,
-            negative_response=clean_neg,
-            source_dataset_id=source_dataset_id,
-            source_record_id=source_record_id,
+            pair_id=pair_id, trait=clean_trait, prompt=clean_prompt,
+            positive_response=clean_pos, negative_response=clean_neg,
+            source_dataset_id=source_dataset_id, source_record_id=source_record_id,
             tags=filter_tags(tags),
         )
-        existing.append(created)
-        self._save_all(existing)
-        return created, True
+        return self.add_pairs((created,))[0]
+
+    def add_pairs(self, pairs: Sequence[ContrastivePair]) -> list[tuple[ContrastivePair, bool]]:
+        with LocalFileLock(self.lock_path, timeout=30):
+            existing = self.list_pairs()
+            by_id = {pair.pair_id: pair for pair in existing}
+            result = []
+            for pair in pairs:
+                prior = by_id.get(pair.pair_id)
+                result.append((prior or pair, prior is None))
+                if prior is None:
+                    by_id[pair.pair_id] = pair
+                    existing.append(pair)
+            if any(created for _, created in result):
+                self._save_all(existing)
+            return result
 
     def delete_pair(self, pair_id: str) -> bool:
         clean_id = require_text(pair_id, "pair_id", max_chars=128)
-        existing = self.list_pairs()
-        remaining = [item for item in existing if item.pair_id != clean_id]
-        if len(remaining) == len(existing):
-            return False
-        self._save_all(remaining)
-        return True
+        with LocalFileLock(self.lock_path, timeout=30):
+            existing = self.list_pairs()
+            remaining = [item for item in existing if item.pair_id != clean_id]
+            if len(remaining) == len(existing):
+                return False
+            self._save_all(remaining)
+            return True
 
     def export_contrastive_jsonl(
         self,
@@ -236,8 +244,10 @@ def import_pairs_from_dataset(
     added: list[ContrastivePair] = []
     skipped_missing_target = 0
     duplicates = 0
+    pending: list[ContrastivePair] = []
+    existing_ids = {pair.pair_id for pair in store.list_pairs()}
     for row in rows:
-        if len(added) >= limit:
+        if len(pending) >= limit:
             break
         prompt_val = row.get("input")
         target_val = row.get("output")
@@ -249,15 +259,24 @@ def import_pairs_from_dataset(
         negative = f"{negative_prefix} {prompt_val.strip()[:240]}"
         if negative == target_val.strip():
             negative = f"{negative_prefix} [baseline]"
-        pair, created = store.add_pair(
-            trait=clean_trait,
-            prompt=prompt_val.strip(),
-            positive_response=target_val.strip(),
-            negative_response=negative,
-            source_dataset_id=dataset_id,
-            source_record_id=str(row.get("record_id") or ""),
+        clean_prompt = require_text(prompt_val.strip(), "prompt", max_chars=16384)
+        clean_pos = require_text(target_val.strip(), "positive_response", max_chars=16384)
+        clean_neg = require_text(negative, "negative_response", max_chars=16384)
+        if clean_pos == clean_neg:
+            raise StudioError("DF618", "positive_response and negative_response must differ for contrastive steering")
+        pair_id = stable_digest("pair", {"trait": clean_trait, "prompt": clean_prompt,
+            "positive_response": clean_pos, "negative_response": clean_neg})
+        if pair_id in existing_ids:
+            duplicates += 1
+            continue
+        existing_ids.add(pair_id)
+        pending.append(ContrastivePair(
+            pair_id=pair_id, trait=clean_trait, prompt=clean_prompt,
+            positive_response=clean_pos, negative_response=clean_neg,
+            source_dataset_id=dataset_id, source_record_id=str(row.get("record_id") or ""),
             tags=("imported_dataset", str(row.get("split") or "train")),
-        )
+        ))
+    for pair, created in store.add_pairs(pending):
         if created:
             added.append(pair)
         else:
@@ -306,7 +325,7 @@ def export_unsloth_sft_jsonl(
         with source as (resolved_dataset_id, source_rows):
             resolved_name = dataset_name or resolved_dataset_id
             safe_slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in resolved_name)[:64]
-            out_path = target_dir / f"sft_{safe_slug}.jsonl"
+            safe_slug = safe_slug.encode("utf-8")[:160].decode("utf-8", errors="ignore")
             with tempfile.NamedTemporaryFile(mode="wb", dir=target_dir, delete=False) as handle:
                 temp_path = Path(handle.name)
                 for row in source_rows:
@@ -336,6 +355,7 @@ def export_unsloth_sft_jsonl(
                     "DF812",
                     "No records with both non-empty input and output were found for Unsloth SFT export. Import an SFT pairs file (.jsonl/.csv/.tsv) or paired dataset.",
                 )
+            out_path = target_dir / f"sft_{safe_slug}_{digest.hexdigest()}.jsonl"
             temp_path.replace(out_path)
     finally:
         if temp_path is not None:

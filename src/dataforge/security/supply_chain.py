@@ -10,8 +10,10 @@ import re
 import struct
 import zipfile
 from dataclasses import asdict, dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
+
+from .paths import external_relative_path
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 UNSAFE_WEIGHT_EXTENSIONS = frozenset(
@@ -489,8 +491,9 @@ def _check_zip_archive(path: Path, policy: ModelSecurityPolicy) -> list[Security
             has_safetensors = False
             for info in zf.infolist():
                 norm = info.filename.replace("\\", "/")
-                posix = PurePosixPath(norm)
-                if posix.is_absolute() or ".." in posix.parts:
+                try:
+                    posix = external_relative_path(info.filename)
+                except ValueError:
                     findings.append(
                         SecurityFinding(
                             severity="CRITICAL",

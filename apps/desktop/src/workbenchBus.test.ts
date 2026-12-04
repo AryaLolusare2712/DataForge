@@ -26,6 +26,8 @@ describe("CLI feed redaction at the recording boundary", () => {
     'rpc plugin.invoke {"nested":{"password":"sentinel"}}',
     'rpc plugin.invoke {"nested":{"passphrase":"sentinel"}}',
     'rpc plugin.invoke {"nested":{"clientSecret":"sentinel"}}',
+    'src url-inspect https://user:sentinel@example.org/file',
+    'src url-inspect https://example.org/file?X-Amz-Signature=sentinel',
     String.raw`rpc plugin.invoke '{"\u0074oken":"sentinel"}'`,
     String.raw`rpc se''crets.s''et '{"value":"sentinel"}'`,
     'studio hf-auth set --token=sentinel',
@@ -33,6 +35,12 @@ describe("CLI feed redaction at the recording boundary", () => {
     'sec set hf --value sentinel',
   ])("withholds escaped, nested and invalid sensitive command: %s", (command) => {
     appendCliFeed({ source: "user", actor: "terminal", command, ok: false, output: "sentinel" });
+    expect(JSON.stringify(getCliFeed())).not.toContain("sentinel");
+  });
+
+  it.each([true, false])("redacts credential URLs appearing only in backend output (ok=%s)", (ok) => {
+    appendCliFeed({ source: "agent", actor: "agent", command: "st", ok, output: "Rejected https://example.org/file?token=sentinel" });
+    expect(getCliFeed()[0]).toMatchObject({ command: "[REDACTED]", output: "[REDACTED]", ok });
     expect(JSON.stringify(getCliFeed())).not.toContain("sentinel");
   });
 

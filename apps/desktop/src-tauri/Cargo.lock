@@ -693,6 +693,7 @@ name = "dataforge-desktop"
 version = "0.3.0"
 dependencies = [
  "keyring",
+ "libc",
  "minisign-verify",
  "secrecy",
  "serde",
@@ -702,6 +703,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

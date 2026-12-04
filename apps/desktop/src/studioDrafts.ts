@@ -13,6 +13,7 @@ export type StudioDraft = {
   preferredGpuTarget?: string;
   collapsedCells?: string[];
   baseModel?: string;
+  manifestId?: string;
   customModelSelected?: boolean;
   epochs?: string;
   loraR?: string;
@@ -27,6 +28,11 @@ export type StudioDraft = {
 };
 
 export type EvalDraft = {
+  selectedRunId?: string;
+  selectedVectorId?: string;
+  exportRunId?: string;
+  exportVectorId?: string;
+  streamVectorId?: string;
   activeCell?: EvalCellTab;
   collapsedCells?: string[];
   adapterPrompt?: string;

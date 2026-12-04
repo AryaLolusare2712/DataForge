@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from dataforge.security.paths import contained_destination, external_relative_path
 from dataforge.security.secrets import redact_secret_text
 from dataforge.state import LocalFileLock
 from dataforge.security.supply_chain import (
@@ -136,13 +137,10 @@ def _validate_hf_branch(branch: str) -> str:
 
 
 def _validate_rfilename(rfilename: str) -> PurePosixPath:
-    raw = str(rfilename or "").strip()
-    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
-        raise StudioError("DF618", f"Unsafe Hugging Face repository file path: {rfilename!r}")
-    posix = PurePosixPath(raw)
-    if posix.is_absolute() or any(part in {"", ".", ".."} for part in posix.parts):
-        raise StudioError("DF618", f"Path traversal blocked in repository path: {rfilename!r}")
-    return posix
+    try:
+        return external_relative_path(str(rfilename or ""))
+    except ValueError:
+        raise StudioError("DF618", f"Unsafe Hugging Face repository file path: {rfilename!r}") from None
 
 
 def classify_hf_repo_file(rfilename: str, *, kind: str = "model") -> tuple[bool, str]:
@@ -741,7 +739,7 @@ class HuggingFaceHubClient:
         try:
             for rf, _, lfs_oid in chosen:
                 rel_posix = _validate_rfilename(rf)
-                dest_file = staging_dir.joinpath(*rel_posix.parts)
+                dest_file = contained_destination(staging_dir, rel_posix.as_posix())
                 info = self._download_one_file(
                     repo_id=clean_repo,
                     revision=pinned_rev,

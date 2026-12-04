@@ -1275,8 +1275,30 @@ class ColabApiClient:
         self,
         connection_info: Mapping[str, Any],
         remote_path: str,
-        content: bytes,
+        content: bytes | Path,
     ) -> dict[str, Any]:
+        if isinstance(content, Path):
+            total = content.stat().st_size
+            with content.open("rb") as stream:
+                if total <= _JUPYTER_UPLOAD_CHUNK_BYTES:
+                    return self.upload_file_to_jupyter(connection_info, remote_path, stream.read(_JUPYTER_UPLOAD_CHUNK_BYTES))
+                base_url, j_headers = self._jupyter_base_and_headers(connection_info)
+                offset = 0
+                chunk_idx = 1
+                last_resp: dict[str, Any] = {}
+                while part := stream.read(_JUPYTER_UPLOAD_CHUNK_BYTES):
+                    offset += len(part)
+                    last_resp = self._request_json(
+                        "PUT", f"{base_url}/api/contents/{remote_path.lstrip('/')}",
+                        payload={"type": "file", "format": "base64",
+                                 "content": base64.b64encode(part).decode("ascii"),
+                                 "chunk": -1 if offset >= total else chunk_idx},
+                        extra_headers=j_headers, include_oauth_bearer=False,
+                    )
+                    chunk_idx += 1
+                if offset != total:
+                    raise StudioError("DF617", "Upload source changed while streaming")
+                return last_resp
         base_url, j_headers = self._jupyter_base_and_headers(connection_info)
         clean_path = remote_path.lstrip("/")
         if len(content) <= _JUPYTER_UPLOAD_CHUNK_BYTES:
@@ -1644,6 +1666,15 @@ class ColabApiClient:
             tmp_path.unlink(missing_ok=True)
             raise
 
+    def interrupt_jupyter(self, connection_info: Mapping[str, Any]) -> None:
+        base_url, headers = self._jupyter_base_and_headers(connection_info)
+        kernel_id = getattr(self, "_active_kernel_id", "")
+        if kernel_id:
+            self._request_json(
+                "POST", f"{base_url}/api/kernels/{kernel_id}/interrupt",
+                extra_headers=headers, include_oauth_bearer=False,
+            )
+
     def execute_code_on_jupyter(
         self,
         connection_info: Mapping[str, Any],
@@ -1678,6 +1709,7 @@ class ColabApiClient:
         session_id = str(session.get("id") or uuid.uuid4().hex)
         kernel = session.get("kernel") if isinstance(session.get("kernel"), Mapping) else {}
         kernel_id = str(kernel.get("id") or "")
+        self._active_kernel_id = kernel_id
         executor = self._ws_executor or (_execute_via_jupyter_ws if self._is_default_transport else None)
         if executor is not None:
             if not kernel_id:

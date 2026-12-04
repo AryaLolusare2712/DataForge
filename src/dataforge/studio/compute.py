@@ -19,8 +19,8 @@ from .colab import (
     ColabTokenStore,
     to_colab_runtime_key,
 )
-from .local import probe_local_compute, terminate_local_process_tree
-from .models import ColabConfig, StudioError
+from .local import StudioRunCancelled, probe_local_compute, terminate_local_process_tree
+from .models import ColabConfig, StudioError, utc_now_iso
 from .telemetry import (
     DATAFORGE_EVENT_PREFIX,
     EXPORT_DIRECT_DOWNLOAD_CAP_BYTES,
@@ -80,7 +80,7 @@ class ComputeLaunchRequest:
     """Normalized execution payload passed to any registered ``ComputeBackend``."""
 
     script: str
-    uploads: tuple[tuple[str, bytes], ...] = ()
+    uploads: tuple[tuple[str, bytes | Path], ...] = ()
     job_tag: str = "studio_job"
     download_dir: Path | None = None
     runtime_spec: str = ""
@@ -266,10 +266,12 @@ class ColabComputeBackend:
         get_config: Callable[[], ColabConfig],
         token_store: ColabTokenStore,
         client_factory_getter: Callable[[], Callable[[str], ColabApiClient]],
+        save_runtime: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> None:
         self._get_config = get_config
         self._token_store = token_store
         self._client_factory_getter = client_factory_getter
+        self._save_runtime = save_runtime
 
     def probe(self) -> dict[str, Any]:
         cfg = self._get_config()
@@ -282,6 +284,11 @@ class ColabComputeBackend:
         }
 
     def launch(self, request: ComputeLaunchRequest) -> dict[str, Any]:
+        def check_cancelled() -> None:
+            if request.cancel_event is not None and request.cancel_event.is_set():
+                raise StudioRunCancelled("Cancelled by user")
+
+        check_cancelled()
         cfg = self._get_config()
         token = str(request.extra.get("token") or "")
         if not token:
@@ -364,22 +371,40 @@ class ColabComputeBackend:
             raise StudioError("DF099", "Colab runtime missing connectionInfo")
 
         had_error = False
+        preserve_runtime = False
         try:
+            check_cancelled()
             base_url = str(connection_info.get("url") or connection_info.get("baseUrl") or "").lower()
             in_colab = "colab.dev" in base_url
             if request.on_stage is not None:
                 request.on_stage("uploading_dataset")
             for remote_name, content in request.uploads:
+                check_cancelled()
                 target_path = to_jupyter_contents_path(remote_name, in_colab=in_colab)
                 client.upload_file_to_jupyter(connection_info, target_path, content)
             if request.on_stage is not None:
                 request.on_stage("running_training")
-            res = client.execute_code_on_jupyter(
-                connection_info,
-                request.script,
-                job_tag=request.job_tag,
-                on_event=request.on_event,
-            )
+            check_cancelled()
+            execution_done = threading.Event()
+
+            def interrupt_on_cancel() -> None:
+                while not execution_done.wait(0.1):
+                    if request.cancel_event is not None and request.cancel_event.is_set():
+                        with contextlib.suppress(Exception):
+                            client.interrupt_jupyter(connection_info)
+
+            watcher = threading.Thread(target=interrupt_on_cancel, daemon=True)
+            if request.cancel_event is not None:
+                watcher.start()
+            try:
+                res = client.execute_code_on_jupyter(
+                    connection_info, request.script, job_tag=request.job_tag, on_event=request.on_event,
+                )
+            finally:
+                execution_done.set()
+                if watcher.ident is not None:
+                    watcher.join(timeout=1)
+            check_cancelled()
             downloaded: dict[str, str] = {}
             download_metadata: dict[str, dict[str, Any]] = {}
             persisted_dl_events: list[dict[str, Any]] = []
@@ -406,6 +431,7 @@ class ColabComputeBackend:
                             request.on_stage("downloading_artifacts")
                     request.download_dir.mkdir(parents=True, exist_ok=True)
                     for local_key, remote_p in targets:
+                        check_cancelled()
                         safe_name = Path(remote_p).name
                         if not safe_name or safe_name in {".", ".."}:
                             raise StudioError("DF618", f"Invalid emitted artifact filename: {remote_p}")
@@ -484,13 +510,25 @@ class ColabComputeBackend:
             if downloaded:
                 res["downloaded_artifacts"] = downloaded
             res["resolved_runtime_spec"] = resolved_spec_id
-            res["gpu_auto_shutdown"] = True
+            check_cancelled()
+            preserve_runtime = bool(res.get("download_skipped_reason"))
+            if preserve_runtime:
+                res["runtime_name"] = runtime_name
+                res["runtime_preserved"] = True
+                if self._save_runtime is not None:
+                    now = utc_now_iso()
+                    self._save_runtime({
+                        "runtime_name": runtime_name, "spec_id": resolved_spec_id,
+                        "started_at": now, "last_used_at": now,
+                        "connection_info": dict(connection_info),
+                    })
+            res["gpu_auto_shutdown"] = not preserve_runtime
             return res
         except Exception:
             had_error = True
             raise
         finally:
-            if runtime_name:
+            if runtime_name and not preserve_runtime:
                 self.release_runtime(
                     client=client,
                     token=token,

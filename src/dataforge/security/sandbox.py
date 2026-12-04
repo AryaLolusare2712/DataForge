@@ -164,6 +164,11 @@ class SandboxPolicy:
         home = Path.home()
         items: list[Path] = [home / sub for sub in DEFAULT_DENIED_HOME_SUBPATHS]
         items.append(self.workspace_dir / ".secrets")
+        hf_home = Path(os.environ.get("HF_HOME") or Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache") / "huggingface")
+        items.extend((hf_home / "token", hf_home / "stored_tokens", home / ".huggingface"))
+        token_path = os.environ.get("HF_TOKEN_PATH")
+        if token_path:
+            items.append(Path(token_path))
         items.extend(self.denied_paths)
         return _expand_unique_paths(items)
 
@@ -363,10 +368,10 @@ def apply_linux_landlock(
             ctypes.c_uint32(_LANDLOCK_CREATE_RULESET_VERSION),
         )
     )
-    if abi < 1:
+    if abi < 3:
         return False
 
-    truncate_bit = _LANDLOCK_ACCESS_FS_TRUNCATE if abi >= 3 else 0
+    truncate_bit = _LANDLOCK_ACCESS_FS_TRUNCATE
     handled_fs = _LANDLOCK_HANDLED_FS_V1 | truncate_bit
     write_dir_mask = _LANDLOCK_WRITE_MASK | truncate_bit
     write_file_mask = _LANDLOCK_FILE_WRITE_MASK | truncate_bit
@@ -532,7 +537,7 @@ def prepare_sandboxed_command(
             if not policy.allow_network:
                 net_ok = _isolate_linux_network()
                 status["network_isolated"] = net_ok
-                if not net_ok and mode == "enforce":
+                if not net_ok:
                     raise RuntimeError("Linux network isolation enforcement failed")
             ok = apply_linux_landlock(policy, executable_paths=exe_paths)
             if not ok:
@@ -545,9 +550,9 @@ def prepare_sandboxed_command(
             status=status,
         )
 
-    if mode == "enforce":
+    if mode == "enforce" or not policy.allow_network:
         raise RuntimeError(
-            "DATAFORGE_SANDBOX_MODE=enforce: OS kernel filesystem sandbox is unavailable on this platform"
+            "Required OS kernel filesystem/network sandbox is unavailable on this platform"
         )
 
     if os.name == "nt":

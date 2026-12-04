@@ -409,11 +409,17 @@ function ModelStudioContent({
   const [sshKeyWarning, setSshKeyWarning] = useState<string | null>(null);
   const [sshProbe, setSshProbe] = useState<StudioSshProbeResult | null>(null);
   const [probingSsh, setProbingSsh] = useState(false);
+  const sshConfigKey = JSON.stringify([sshHostId, sshHostname, sshPort, sshUsername, sshWorkDir, sshPython, sshHostKeyPolicy, sshKnownHosts]);
+  const sshConfigKeyRef = useRef(sshConfigKey);
+  sshConfigKeyRef.current = sshConfigKey;
+  const [savedSshConfigKey, setSavedSshConfigKey] = useState("");
+  useEffect(() => { setSshProbe(null); }, [sshConfigKey]);
+
 
   // Unsloth fine-tune form
   const [baseModel, setBaseModel] = useState<string>(() => initialDraftRef.current.baseModel ?? MODEL_PRESETS[0].id);
   const [customModelSelected, setCustomModelSelected] = useState(() => initialDraftRef.current.customModelSelected ?? false);
-  const [manifestId, setManifestId] = useState("");
+  const [manifestId, setManifestId] = useState(() => initialDraftRef.current.manifestId ?? "");
   const [epochs, setEpochs] = useState(() => initialDraftRef.current.epochs ?? "1");
   const [loraR, setLoraR] = useState(() => initialDraftRef.current.loraR ?? "16");
   const [learningRate, setLearningRate] = useState(() => initialDraftRef.current.learningRate ?? "0.0002");
@@ -434,6 +440,7 @@ function ModelStudioContent({
       preferredGpuTarget,
       collapsedCells,
       baseModel,
+      manifestId,
       customModelSelected,
       epochs,
       loraR,
@@ -453,6 +460,7 @@ function ModelStudioContent({
     preferredGpuTarget,
     collapsedCells,
     baseModel,
+    manifestId,
     customModelSelected,
     epochs,
     loraR,
@@ -547,6 +555,7 @@ function ModelStudioContent({
               setSshPython(ssh?.remote_python || "python3");
               setSshHostKeyPolicy(ssh?.host_key_policy || "strict");
               setSshKnownHosts(ssh?.known_hosts_path || "");
+              setSavedSshConfigKey(JSON.stringify([ssh?.host_id || "default", ssh?.hostname || "", String(ssh?.port ?? 22), ssh?.username || "root", ssh?.remote_work_dir || "~/dataforge_studio", ssh?.remote_python || "python3", ssh?.host_key_policy || "strict", ssh?.known_hosts_path || ""]));
             }
             const hashDataset = readDatasetParamFromHash();
             setManifestId((prev) => {
@@ -831,11 +840,13 @@ function ModelStudioContent({
   }
 
   function probeSshHardware() {
+    if (sshConfigKey !== savedSshConfigKey) return;
+    const probedConfigKey = sshConfigKey;
     setProbingSsh(true);
     setErrorMsg(null);
     void desktopIpc
       .studioSshProbe(sshHostId.trim() || undefined)
-      .then((res) => setSshProbe(res))
+      .then((res) => { if (sshConfigKeyRef.current === probedConfigKey) setSshProbe(res); })
       .catch((err) => setErrorMsg(formatStudioError(err, t)))
       .finally(() => setProbingSsh(false));
   }
@@ -844,7 +855,7 @@ function ModelStudioContent({
     if (busy || gpuPowerChangingRef.current) return;
     gpuPowerChangingRef.current = true;
     setBusy(true);
-    const options = buildGpuTargetOptions(localProbe, specs);
+    const options = buildGpuTargetOptions(localProbe, specs, executionMode);
     const desiredKey = overrideTargetKey || preferredGpuTarget;
     const targetKey =
       desiredKey && options.some((opt) => opt.key === desiredKey)
@@ -856,54 +867,61 @@ function ModelStudioContent({
     setNotice(null);
     try {
       if (!nextOn) {
-        const runningJob = (overview?.runs ?? []).find((run) => isActiveStudioStatus(run.status));
-        if (runningJob) {
-          await desktopIpc.studioRunCancel(runningJob.run_id);
-          if (!mounted.current) return;
-        }
-        if (overview?.colab.active_runtime?.active) {
+        const cancellations = await Promise.allSettled((overview?.runs ?? [])
+          .filter((run) => isActiveStudioStatus(run.status))
+          .map((run) => desktopIpc.studioRunCancel(run.run_id)));
+        const failed = cancellations.find((result) => result.status === "rejected");
+        if (failed?.status === "rejected") throw failed.reason;
+        if (!mounted.current) return;
+        if (executionMode !== "ssh_remote" && overview?.colab.active_runtime?.active) {
           await desktopIpc.studioColabDisconnect(false);
           if (!mounted.current) return;
         }
-        const offMode: StudioExecutionMode = isLocalExecutionMode(executionMode) ? "local" : "notebook_fallback";
+        const offMode: StudioExecutionMode = isLocalExecutionMode(executionMode) ? "local" : executionMode === "ssh_remote" ? "ssh_remote" : "notebook_fallback";
         const offDev: StudioLocalDevicePreference = isLocalExecutionMode(executionMode) ? "cpu" : localDevice;
         await desktopIpc
           .studioColabConfigure(clientId.trim(), defaultSpec, offMode, allowGpuFallback, localPython.trim(), offDev, idleTimeoutMinutes);
         if (!mounted.current) return;
+        setExecutionMode(offMode);
+        setLocalDevice(offDev);
+        setPreferredGpuTarget(targetKey);
         setGpuPowerOn(false);
         const msg = t("studio.gpuTurnedOffToast");
         setNotice(msg);
         pushToast({ kind: "info", title: msg });
         appendOutput({ level: "info", source: "studio", message: msg });
       } else {
-        if (target?.mode === "local_mlx") {
-          setExecutionMode("local_mlx");
-          setLocalDevice("mps");
+        if (executionMode === "ssh_remote") {
+          await desktopIpc.studioColabConfigure(clientId.trim(), defaultSpec, "ssh_remote", allowGpuFallback, localPython.trim(), localDevice, idleTimeoutMinutes);
+          if (!mounted.current) return;
+        } else if (target?.mode === "local_mlx") {
           await desktopIpc
             .studioColabConfigure(clientId.trim(), defaultSpec, "local_mlx", allowGpuFallback, localPython.trim(), "mps");
           if (!mounted.current) return;
+          setExecutionMode("local_mlx");
+          setLocalDevice("mps");
           void desktopIpc
             .studioLocalProbe(localPython.trim() || undefined)
             .then((res) => setLocalProbe(res))
             .catch(() => undefined);
         } else if (target?.mode === "local") {
           const nextDev = target.localDevice ?? "mps";
-          setExecutionMode("local");
-          setLocalDevice(nextDev);
           await desktopIpc
             .studioColabConfigure(clientId.trim(), defaultSpec, "local", allowGpuFallback, localPython.trim(), nextDev);
           if (!mounted.current) return;
+          setExecutionMode("local");
+          setLocalDevice(nextDev);
           void desktopIpc
             .studioLocalProbe(localPython.trim() || undefined)
             .then((res) => setLocalProbe(res))
             .catch(() => undefined);
         } else {
           const nextSpec = target?.specId ?? defaultSpec;
-          setExecutionMode("colab_api");
-          setDefaultSpec(nextSpec);
           await desktopIpc
             .studioColabConfigure(clientId.trim(), nextSpec, "colab_api", allowGpuFallback);
           if (!mounted.current) return;
+          setExecutionMode("colab_api");
+          setDefaultSpec(nextSpec);
         }
         setGpuPowerOn(true);
         const msg = t("studio.gpuTurnedOnToast", { target: target?.label ?? defaultSpec });
@@ -936,7 +954,7 @@ function ModelStudioContent({
   };
 
   function launchFinetune() {
-    if (busy || !manifestId || !baseModel.trim()) return;
+    if (busy || !gpuPowerOn || gpuPowerChangingRef.current || !manifestId || !baseModel.trim()) return;
     void runBusy(async () => {
       const res = await desktopIpc.studioFinetuneLaunch({
         baseModel: baseModel.trim(),
@@ -959,7 +977,7 @@ function ModelStudioContent({
   }
 
   function extractSteeringVector() {
-    if (busy || pairs.length === 0 || !traitName.trim()) return;
+    if (busy || !gpuPowerOn || gpuPowerChangingRef.current || pairs.length === 0 || !traitName.trim()) return;
     void runBusy(async () => {
       const res = await desktopIpc.studioSteeringExtract({
         baseModel: baseModel.trim(),
@@ -998,6 +1016,7 @@ function ModelStudioContent({
   }
 
   async function handleRunScratchpadCell(code: string, resetRuntime: boolean) {
+    if (!gpuPowerOn || gpuPowerChangingRef.current) throw new Error("GPU OFF");
     const res = await desktopIpc.studioColabExecCell({
       code,
       executionMode,
@@ -1601,6 +1620,7 @@ function ModelStudioContent({
                     knownHostsPath: sshKnownHosts.trim(),
                     setAsDefaultMode: true,
                   });
+                  setSavedSshConfigKey(sshConfigKey);
                   colabInitRef.current = false;
                   setNotice(t("studio.sshSaved"));
                 })}
@@ -1610,7 +1630,8 @@ function ModelStudioContent({
               <button
                 type="button"
                 className="secondary-action"
-                disabled={busy || probingSsh || !sshHostname.trim()}
+                disabled={busy || probingSsh || !sshHostname.trim() || sshConfigKey !== savedSshConfigKey}
+                title={sshConfigKey !== savedSshConfigKey ? t("studio.sshSaveConfig") : undefined}
                 onClick={probeSshHardware}
               >
                 {probingSsh ? t("studio.sshProbing") : t("studio.sshProbeBtn")}
@@ -1695,7 +1716,7 @@ function ModelStudioContent({
         onRun={launchFinetune}
         onStop={activeFinetuneRun ? () => void cancelActiveRun(activeFinetuneRun.run_id) : undefined}
         running={Boolean(activeFinetuneRun)}
-        runDisabled={busy || !manifestId || !baseModel.trim()}
+        runDisabled={busy || !gpuPowerOn || !manifestId || !baseModel.trim()}
         runLabel={`${t("studio.cellRun")}: ${t("studio.finetuneTitle")}`}
         stopLabel={t("studio.cellStop")}
         collapsed={collapsedCells.includes("finetune")}
@@ -1878,7 +1899,7 @@ function ModelStudioContent({
               <button
                 type="button"
                 className="primary-action"
-                disabled={busy || !manifestId || !baseModel.trim()}
+                disabled={busy || !gpuPowerOn || !manifestId || !baseModel.trim()}
                 onClick={launchFinetune}
               >
                 {t("studio.launchFinetune")}
@@ -1898,7 +1919,7 @@ function ModelStudioContent({
         status={(overview?.vectors.length ?? 0) > 0 ? "done" : pairs.length > 0 ? "active" : "idle"}
         ariaLabelledBy="steering-extract-title"
         onRun={extractSteeringVector}
-        runDisabled={busy || pairs.length === 0 || !traitName.trim()}
+        runDisabled={busy || !gpuPowerOn || pairs.length === 0 || !traitName.trim()}
         runLabel={`${t("studio.cellRun")}: ${t("studio.steeringTitle")}`}
         collapsed={collapsedCells.includes("steering")}
         onToggleCollapse={() => toggleStudioCell("steering")}
@@ -1978,7 +1999,7 @@ function ModelStudioContent({
           <button
             type="button"
             className="primary-action"
-            disabled={busy || pairs.length === 0 || !traitName.trim()}
+            disabled={busy || !gpuPowerOn || pairs.length === 0 || !traitName.trim()}
             onClick={extractSteeringVector}
           >
             {t("studio.extractVector")}
@@ -2164,26 +2185,26 @@ function EvalLabContent({
   const [vectors, setVectors] = useState<StudioVector[]>([]);
   const [studioRuns, setStudioRuns] = useState<StudioRun[]>([]);
   const [finetuneRuns, setFinetuneRuns] = useState<StudioRun[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState("");
+  const [selectedRunId, setSelectedRunId] = useState(() => initialDraftRef.current.selectedRunId ?? "");
   const [adapterPrompt, setAdapterPrompt] = useState(() => initialDraftRef.current.adapterPrompt ?? "");
   const [adapterBatchMode, setAdapterBatchMode] = useState(() => initialDraftRef.current.adapterBatchMode ?? false);
   const [adapterComparison, setAdapterComparison] = useState<StudioAdapterComparison | null>(null);
-  const [selectedVectorId, setSelectedVectorId] = useState("");
+  const [selectedVectorId, setSelectedVectorId] = useState(() => initialDraftRef.current.selectedVectorId ?? "");
   const [prompt, setPrompt] = useState(() => initialDraftRef.current.prompt ?? "");
   const [steeringBatchMode, setSteeringBatchMode] = useState(() => initialDraftRef.current.steeringBatchMode ?? false);
   const [alpha, setAlpha] = useState(() => initialDraftRef.current.alpha ?? "1.0");
   const [bakeMode, setBakeMode] = useState<StudioBakeMode>(() => initialDraftRef.current.bakeMode ?? "none");
   const [executionMode, setExecutionMode] = useState<StudioExecutionMode>("notebook_fallback");
   const [comparison, setComparison] = useState<StudioComparison | null>(null);
-  const [exportRunId, setExportRunId] = useState("");
-  const [exportVectorId, setExportVectorId] = useState("");
+  const [exportRunId, setExportRunId] = useState(() => initialDraftRef.current.exportRunId ?? "");
+  const [exportVectorId, setExportVectorId] = useState(() => initialDraftRef.current.exportVectorId ?? "");
   const [exportFormat, setExportFormat] = useState<StudioExportFormat>(() => initialDraftRef.current.exportFormat ?? "gguf_q4_k_m");
   const [exportBakeMode, setExportBakeMode] = useState<StudioBakeMode>(() => initialDraftRef.current.exportBakeMode ?? "none");
   const [exportOutputName, setExportOutputName] = useState(() => initialDraftRef.current.exportOutputName ?? "");
   const [exportResult, setExportResult] = useState<StudioModelExportResult | null>(null);
   const [streamSourcePath, setStreamSourcePath] = useState(() => initialDraftRef.current.streamSourcePath ?? "");
   const [streamMode, setStreamMode] = useState<StudioStreamSurgeryMode>(() => initialDraftRef.current.streamMode ?? "orthogonalize");
-  const [streamVectorId, setStreamVectorId] = useState("");
+  const [streamVectorId, setStreamVectorId] = useState(() => initialDraftRef.current.streamVectorId ?? "");
   const [streamAlpha, setStreamAlpha] = useState(() => initialDraftRef.current.streamAlpha ?? "1.0");
   const [streamLayerScale, setStreamLayerScale] = useState(() => initialDraftRef.current.streamLayerScale ?? "1.0");
   const [streamLayersText, setStreamLayersText] = useState(() => initialDraftRef.current.streamLayersText ?? "");
@@ -2205,6 +2226,7 @@ function EvalLabContent({
     saveEvalDraft(draftWsKey, {
       activeCell,
       collapsedCells,
+      selectedRunId, selectedVectorId, exportRunId, exportVectorId, streamVectorId,
       adapterPrompt,
       adapterBatchMode,
       prompt,
@@ -2225,6 +2247,7 @@ function EvalLabContent({
     draftWsKey,
     activeCell,
     collapsedCells,
+    selectedRunId, selectedVectorId, exportRunId, exportVectorId, streamVectorId,
     adapterPrompt,
     adapterBatchMode,
     prompt,
@@ -2258,6 +2281,7 @@ function EvalLabContent({
         if (prev && ov.vectors.some((v) => v.vector_id === prev)) return prev;
         return ov.vectors[0]?.vector_id ?? "";
       });
+      setExportVectorId((prev) => ov.vectors.some((v) => v.vector_id === prev) ? prev : "");
       setStreamVectorId((prev) => {
         if (prev && ov.vectors.some((v) => v.vector_id === prev)) return prev;
         return ov.vectors[0]?.vector_id ?? "";

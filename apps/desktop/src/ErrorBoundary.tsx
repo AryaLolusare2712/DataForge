@@ -97,14 +97,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     );
   };
 
-  private handleCopy = () => {
+  private handleCopy = async () => {
     const details = this.formattedDetails();
     try {
-      void navigator.clipboard?.writeText(details);
+      if (!navigator.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(details);
+      this.setState({ copied: true });
     } catch {
       // Clipboard access is optional inside constrained webviews/tests.
     }
-    this.setState({ copied: true });
   };
 
   private formattedDetails(): string {

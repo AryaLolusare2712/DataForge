@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import struct
 import tempfile
 import zipfile
@@ -430,6 +431,26 @@ def _aggregate_layers(tensors: Sequence[dict[str, Any]]) -> tuple[list[dict[str,
     return layers_out, submodules, arch
 
 
+class _TensorView:
+    """Read only the bounded samples requested by the inspector."""
+
+    def __init__(self, stream: BinaryIO, offset: int, size: int):
+        self.stream, self.offset, self.size = stream, offset, size
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __getitem__(self, key: slice) -> bytes:
+        start, end, step = key.indices(self.size)
+        if step != 1:
+            raise ValueError("Tensor samples must be contiguous")
+        self.stream.seek(self.offset + start)
+        raw = self.stream.read(end - start)
+        if len(raw) != end - start:
+            raise StudioError("DF618", "Truncated tensor sample")
+        return raw
+
+
 def _inspect_safetensors_stream(
     stream: BinaryIO,
     *,
@@ -438,22 +459,32 @@ def _inspect_safetensors_stream(
     inner_name: str,
     adapter_config: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    if isinstance(stream, zipfile.ZipExtFile):
+        # Decompress once; random sampling a deflated stream repeatedly is quadratic.
+        with tempfile.TemporaryFile() as spool:
+            shutil.copyfileobj(stream, spool, length=1024 * 1024)
+            spool.seek(0)
+            return _inspect_safetensors_stream(
+                spool, total_bytes=total_bytes, source_path=source_path,
+                inner_name=inner_name, adapter_config=adapter_config,
+            )
     header, data_start = _parse_safetensors_header(stream, total_bytes=total_bytes)
     metadata = header.get("__metadata__") if isinstance(header.get("__metadata__"), dict) else {}
     parsed_entries = _parse_tensor_entries(header)
 
     # Read tensors in ascending byte-offset order so deflated ZipExtFile never seeks backwards.
     summaries_by_idx: dict[int, dict[str, Any]] = {}
-    cur_pos = data_start
     for orig_idx, name, entry, off0, off1 in sorted(parsed_entries, key=lambda item: (item[3], item[0])):
-        target_pos = data_start + off0
-        if target_pos != cur_pos:
-            stream.seek(target_pos)
-            cur_pos = target_pos
-        raw = stream.read(off1 - off0)
-        cur_pos += len(raw)
-        if len(raw) != off1 - off0:
+        size = off1 - off0
+        if total_bytes is not None and data_start + off1 > total_bytes:
             raise StudioError("DF618", f"Truncated tensor payload for {name}")
+        if size <= _FULL_DECODE_NUMEL * 8:
+            stream.seek(data_start + off0)
+            raw = stream.read(size)
+            if len(raw) != size:
+                raise StudioError("DF618", f"Truncated tensor payload for {name}")
+        else:
+            raw = _TensorView(stream, data_start + off0, size)
         summaries_by_idx[orig_idx] = _summarize_tensor(name, entry, raw)
 
     tensors: list[dict[str, Any]] = [summaries_by_idx[orig_idx] for orig_idx, *_rest in parsed_entries]
@@ -559,15 +590,16 @@ def _resolve_layer_scale(
     return 1.0
 
 
-def _rewrite_safetensors_bytes(
+def _rewrite_safetensors_stream(
     stream: BinaryIO,
+    output: BinaryIO,
     *,
     total_bytes: int | None,
     global_scale: float,
     layer_scales: Mapping[str, float],
     zero_modules: frozenset[str],
     edit_record: Mapping[str, Any],
-) -> tuple[bytes, int, int]:
+) -> tuple[int, int]:
     header, data_start = _parse_safetensors_header(stream, total_bytes=total_bytes)
     parsed_items = _parse_tensor_entries(header)
 
@@ -582,62 +614,44 @@ def _rewrite_safetensors_bytes(
     meta_copy["dataforge_weight_edits"] = json.dumps(edit_record, ensure_ascii=False)
     new_header["__metadata__"] = meta_copy
 
-    blobs_by_idx: dict[int, bytes] = {}
-    modified_tensors = 0
-    zeroed_tensors = 0
-    cur_pos = data_start
-
-    for orig_idx, name, entry, off0, off1 in sorted(parsed_items, key=lambda item: (item[3], item[0])):
+    ordered = sorted(parsed_items, key=lambda item: (item[3], item[0]))
+    cursor = 0
+    offsets = {}
+    for _idx, name, entry, off0, off1 in ordered:
+        size = off1 - off0
+        offsets[name] = [cursor, cursor + size]
+        cursor += size
+    for _idx, name, entry, _off0, _off1 in parsed_items:
+        new_header[name] = {"dtype": entry["dtype"], "shape": entry["shape"], "data_offsets": offsets[name]}
+    header_bytes = json.dumps(new_header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    header_bytes += b" " * ((-len(header_bytes)) % 8)
+    output.write(struct.pack("<Q", len(header_bytes)))
+    output.write(header_bytes)
+    modified_tensors = zeroed_tensors = 0
+    for _idx, name, entry, off0, off1 in ordered:
         dtype = str(entry.get("dtype") or "")
-        target_pos = data_start + off0
-        if target_pos != cur_pos:
-            stream.seek(target_pos)
-            cur_pos = target_pos
-        raw = stream.read(off1 - off0)
-        cur_pos += len(raw)
-        if len(raw) != off1 - off0:
-            raise StudioError("DF618", f"Truncated tensor payload for {name}")
-
         block_group, layer_idx, layer_key, submodule, lora_side = parse_tensor_location(name)
         is_zeroed = bool(zero_modules) and _submodule_matches(submodule, zero_modules)
         target_for_scale = (lora_side == "lora_B") if has_lora_b else (lora_side == "weight")
-        layer_factor = _resolve_layer_scale(
-            layer_scales,
-            layer_key=layer_key,
-            layer_idx=layer_idx,
-            block_group=block_group,
-        )
-        effective_scale = 0.0 if is_zeroed else (global_scale * layer_factor if target_for_scale else 1.0)
-
-        out_bytes = raw
-        if dtype in _EDITABLE_FLOAT_DTYPES and len(raw) > 0 and not math.isclose(effective_scale, 1.0, rel_tol=1e-9, abs_tol=1e-9):
-            if math.isclose(effective_scale, 0.0, abs_tol=1e-12):
-                out_bytes = bytes(len(raw))
-                zeroed_tensors += 1
-            else:
-                vals = _decode_float_slice(raw, dtype)
-                out_bytes = _encode_float_slice([v * effective_scale for v in vals], dtype)
-            modified_tensors += 1
-        blobs_by_idx[orig_idx] = out_bytes
-
-    payload_chunks: list[bytes] = []
-    cursor = 0
-    for orig_idx, name, entry, _off0, _off1 in parsed_items:
-        out_bytes = blobs_by_idx[orig_idx]
-        next_cursor = cursor + len(out_bytes)
-        new_header[name] = {
-            "dtype": str(entry.get("dtype") or ""),
-            "shape": list(entry.get("shape") or []),
-            "data_offsets": [cursor, next_cursor],
-        }
-        payload_chunks.append(out_bytes)
-        cursor = next_cursor
-
-    header_bytes = json.dumps(new_header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    pad = (8 - (len(header_bytes) % 8)) % 8
-    header_bytes += b" " * pad
-    full_blob = struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(payload_chunks)
-    return full_blob, modified_tensors, zeroed_tensors
+        layer_factor = _resolve_layer_scale(layer_scales, layer_key=layer_key, layer_idx=layer_idx, block_group=block_group)
+        scale = 0.0 if is_zeroed else (global_scale * layer_factor if target_for_scale else 1.0)
+        editable = dtype in _EDITABLE_FLOAT_DTYPES and off1 > off0 and not math.isclose(scale, 1.0, rel_tol=1e-9, abs_tol=1e-9)
+        zeroed = editable and math.isclose(scale, 0.0, abs_tol=1e-12)
+        if editable and not zeroed:
+            _stream_scale_tensor(stream, output, tensor_offset=data_start + off0,
+                                 nbytes=off1 - off0, dtype=dtype, scale=scale, np_mod=None)
+        else:
+            stream.seek(data_start + off0)
+            remaining = off1 - off0
+            while remaining:
+                chunk = stream.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise StudioError("DF618", f"Truncated tensor payload for {name}")
+                output.write(bytes(len(chunk)) if zeroed else chunk)
+                remaining -= len(chunk)
+        modified_tensors += int(editable)
+        zeroed_tensors += int(zeroed)
+    return modified_tensors, zeroed_tensors
 
 
 def edit_adapter_weights(
@@ -682,38 +696,33 @@ def edit_adapter_weights(
             try:
                 with zipfile.ZipFile(src, "r") as z_in:
                     tensor_member = _find_safetensors_in_zip(z_in)
-                    info = z_in.getinfo(tensor_member)
-                    with z_in.open(info, "r") as handle:
-                        new_blob, modified_count, zeroed_count = _rewrite_safetensors_bytes(
-                            handle,
-                            total_bytes=info.file_size,
-                            global_scale=g_scale,
-                            layer_scales=clean_layer_scales,
-                            zero_modules=zero_set,
-                            edit_record=edit_record,
-                        )
                     with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as z_out:
                         for member in z_in.infolist():
                             if member.is_dir():
                                 continue
                             clean_member = _validate_zip_member(member)
-                            if clean_member == tensor_member:
-                                z_out.writestr(clean_member, new_blob, compress_type=zipfile.ZIP_STORED)
-                            else:
-                                z_out.writestr(clean_member, z_in.read(member))
+                            out_info = zipfile.ZipInfo(clean_member)
+                            out_info.compress_type = zipfile.ZIP_STORED if clean_member == tensor_member else zipfile.ZIP_DEFLATED
+                            with z_in.open(member) as handle, z_out.open(out_info, "w", force_zip64=True) as output:
+                                if clean_member == tensor_member:
+                                    modified_count, zeroed_count = _rewrite_safetensors_stream(
+                                        handle, output, total_bytes=member.file_size, global_scale=g_scale,
+                                        layer_scales=clean_layer_scales, zero_modules=zero_set, edit_record=edit_record,
+                                    )
+                                else:
+                                    shutil.copyfileobj(handle, output, length=1024 * 1024)
             except zipfile.BadZipFile as exc:
                 raise StudioError("DF618", f"Corrupt adapter zip archive: {exc}") from exc
         elif src_suffix == ".safetensors":
-            with src.open("rb") as handle:
-                new_blob, modified_count, zeroed_count = _rewrite_safetensors_bytes(
-                    handle,
+            with src.open("rb") as handle, tmp_path.open("wb") as output:
+                modified_count, zeroed_count = _rewrite_safetensors_stream(
+                    handle, output,
                     total_bytes=src.stat().st_size,
                     global_scale=g_scale,
                     layer_scales=clean_layer_scales,
                     zero_modules=zero_set,
                     edit_record=edit_record,
                 )
-            tmp_path.write_bytes(new_blob)
         else:
             raise StudioError("DF618", f"Unsupported weights file format: {src.suffix or src.name}")
 

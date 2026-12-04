@@ -260,37 +260,46 @@ class SQLiteMultiworkerRepository(SQLiteSourceStateRepository):
 
     def get_task_status(self, job_id: str, task_id: str) -> dict[str, Any]:
         """Return bounded task accounting without exposing the raw persisted row."""
-        row = self._connection.execute(
-            "SELECT t.task_id, t.task_kind, t.state, t.state_version, t.result_artifact_id, a.content_hash AS result_artifact_hash FROM worker_tasks AS t LEFT JOIN artifacts AS a ON a.artifact_id=t.result_artifact_id WHERE t.job_id=? AND t.task_id=?",
-            (job_id, task_id),
-        ).fetchone()
-        if row is None:
+        return self.get_task_statuses(job_id, [task_id])[0]
+
+    def get_task_statuses(self, job_id: str, task_ids: list[str]) -> list[dict[str, Any]]:
+        if not task_ids:
+            return []
+        if len(task_ids) > 1001:
+            raise ValueError("task status batch exceeds fixed bound")
+        placeholders = ",".join("?" for _ in task_ids)
+        params = (job_id, *task_ids)
+        rows = self._connection.execute(
+            "SELECT t.*, a.content_hash AS result_artifact_hash FROM worker_tasks t "
+            "LEFT JOIN artifacts a ON a.artifact_id=t.result_artifact_id "
+            f"WHERE t.job_id=? AND t.task_id IN ({placeholders})", params,
+        ).fetchall()
+        by_id = {row["task_id"]: row for row in rows}
+        if any(task_id not in by_id for task_id in task_ids):
             raise StateError("unknown M8 task")
-        counts = {
-            item["outcome"]: item["n"]
-            for item in self._connection.execute(
-                "SELECT outcome, COUNT(*) AS n FROM worker_task_attempts WHERE job_id=? AND task_id=? GROUP BY outcome",
-                (job_id, task_id),
-            )
-        }
-        latest_attempt = self._connection.execute(
-            "SELECT run_id, diagnostic_code FROM worker_task_attempts "
-            "WHERE job_id=? AND task_id=? ORDER BY fencing_generation DESC LIMIT 1",
-            (job_id, task_id),
-        ).fetchone()
-        return {
-            "job_id": job_id,
-            "task_id": row["task_id"],
-            "task_kind": row["task_kind"],
-            "state": row["state"],
-            "state_version": row["state_version"],
-            "result_artifact_id": row["result_artifact_id"],
-            "result_artifact_hash": row["result_artifact_hash"],
-            "attempt_count": sum(counts.values()),
-            "attempt_outcomes": counts,
-            "run_id": latest_attempt["run_id"] if latest_attempt else None,
-            "diagnostic_code": latest_attempt["diagnostic_code"] if latest_attempt else None,
-        }
+        counts: dict[str, dict[str, int]] = {}
+        for item in self._connection.execute(
+            "SELECT task_id, outcome, COUNT(*) AS n FROM worker_task_attempts "
+            f"WHERE job_id=? AND task_id IN ({placeholders}) GROUP BY task_id, outcome", params,
+        ):
+            counts.setdefault(item["task_id"], {})[item["outcome"]] = item["n"]
+        latest = {item["task_id"]: item for item in self._connection.execute(
+            "SELECT task_id, run_id, diagnostic_code FROM ("
+            "SELECT task_id, run_id, diagnostic_code, ROW_NUMBER() OVER ("
+            "PARTITION BY task_id ORDER BY fencing_generation DESC) AS rank "
+            f"FROM worker_task_attempts WHERE job_id=? AND task_id IN ({placeholders})) WHERE rank=1", params,
+        )}
+        return [{
+            "job_id": job_id, "task_id": task_id,
+            "task_kind": by_id[task_id]["task_kind"], "state": by_id[task_id]["state"],
+            "state_version": by_id[task_id]["state_version"],
+            "result_artifact_id": by_id[task_id]["result_artifact_id"],
+            "result_artifact_hash": by_id[task_id]["result_artifact_hash"],
+            "attempt_count": sum(counts.get(task_id, {}).values()),
+            "attempt_outcomes": counts.get(task_id, {}),
+            "run_id": latest[task_id]["run_id"] if task_id in latest else None,
+            "diagnostic_code": latest[task_id]["diagnostic_code"] if task_id in latest else None,
+        } for task_id in task_ids]
 
     def claim_task(
         self,

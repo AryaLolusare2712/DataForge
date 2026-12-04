@@ -1,11 +1,23 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BottomPanel } from "./WorkbenchOverlays";
+import { BottomPanel, CommandPalette } from "./WorkbenchOverlays";
 import type { CliCommandRunResult } from "./desktopIpc";
 import { getCliFeed, resetWorkbenchBus } from "./workbenchBus";
 
 const secret = "terminal-secret-sentinel";
 const cases = [
+  ...[
+    `https://alice:${secret}@example.org/file`,
+    `https://example.org/file?access_token=${secret}`,
+    `https://example.org/file?token=${secret}`,
+    `https://example.org/file?key=${secret}`,
+    `https://example.org/file?sig=${secret}`,
+    `https://example.org/file?X-Amz-Signature=${secret}`,
+    `https://example.org/file?%61ccess_token=${secret}`,
+    `https://example.org/file?X-Amz-Security-Token=${secret}`,
+    `https://example.org:invalid-port/file?%61ccess_token=${secret}`,
+    `https://alice:${secret}@example.org:invalid-port/file`,
+  ].map((url) => ({ name: url, mode: "single" as const, command: `src url-inspect '${url}'` })),
   { name: "secret RPC", mode: "single", command: `rpc secrets.set '{"slot":"ssh_key:test","value":"${secret}"}'` },
   { name: "nested sensitive fields", mode: "single", command: `rpc plugin.invoke '{"payload":{"headers":{"Authorization":"Bearer ${secret}"}}}'` },
   { name: "malformed payload", mode: "single", command: `rpc studio.colab.configure '{"client_secret":"${secret}` },
@@ -69,4 +81,28 @@ describe("embedded terminal secret retention", () => {
       expect(recallInput).toHaveValue("");
     });
   }
+});
+
+
+describe("Command Palette keyboard focus", () => {
+  afterEach(cleanup);
+  it("wraps Tab in both directions and restores the opener on close", async () => {
+    const opener = document.createElement("button");
+    document.body.append(opener);
+    opener.focus();
+    const commands = ["First", "Last"].map((label) => ({ id: label, label, group: "Test", run: vi.fn() }));
+    const close = vi.fn();
+    const { rerender } = render(<CommandPalette open onClose={close} commands={commands} />);
+    const input = screen.getByRole("textbox");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.keyDown(input, { key: "Tab", shiftKey: true });
+    expect(screen.getByRole("option", { name: "Test Last" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(screen.getByRole("option", { name: "Test First" }), { key: "Escape" });
+    expect(close).toHaveBeenCalledTimes(1);
+    rerender(<CommandPalette open={false} onClose={close} commands={commands} />);
+    expect(opener).toHaveFocus();
+    opener.remove();
+  });
 });

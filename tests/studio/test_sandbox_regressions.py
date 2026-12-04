@@ -174,7 +174,7 @@ def test_linux_launch_requires_network_isolation_unless_permitted(
         assert launch.status["enforced"] is True
 
 
-def test_linux_auto_mode_enforces_landlock_when_network_namespace_unavailable(tmp_path, monkeypatch):
+def test_linux_auto_mode_refuses_execution_when_network_namespace_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox.sys, "platform", "linux")
     monkeypatch.delenv("DATAFORGE_SANDBOX_MODE", raising=False)
     monkeypatch.setattr(sandbox, "_isolate_linux_network", lambda: False)
@@ -182,8 +182,9 @@ def test_linux_auto_mode_enforces_landlock_when_network_namespace_unavailable(tm
     launch = prepare_sandboxed_command(
         [sys.executable], SandboxPolicy(workspace_dir=tmp_path, allow_network=False, mode="auto")
     )
-    launch.preexec_fn()
-    assert launch.status["enforced"] is True
+    with pytest.raises(RuntimeError, match="network isolation"):
+        launch.preexec_fn()
+    assert launch.status["enforced"] is False
     assert launch.status["network_isolated"] is False
 
 

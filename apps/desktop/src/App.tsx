@@ -383,6 +383,8 @@ function AppShell() {
   const [onboardingStep, setOnboardingStep] = useState<OnboardingStep>(null);
   const [workspaceIntent, setWorkspaceIntent] = useState<"open" | "create" | null>(null);
   const [jobs, setJobs] = useState<JobDetail[]>([]);
+  const jobsFlight = useRef<{ generation: number; promise: Promise<void> } | null>(null);
+  const pluginInstallation = usePluginInstallation();
   const [selectedFile, setSelectedFile] = useState<SelectedFile | null>(null);
   const [profiles, setProfiles] = useState<ProfileCapability[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<string>("");
@@ -436,12 +438,25 @@ function AppShell() {
   const helpRoute = (route.id === "home" ? "overview" : route.id === "sources" ? "import" : route.id) as HelpRoute;
   const closeHelp = useCallback(() => setHelpOpen(false), []);
 
-  const refreshJobs = useCallback(async () => {
+  const refreshJobs = useCallback(async function refreshJobs(): Promise<void> {
     if (workspaceRef.current.state !== "valid") return;
     const generation = workspaceGeneration.current;
-    const result = await desktopIpc.listRecentJobs();
-    if (generation !== workspaceGeneration.current) return;
-    setJobs(Array.isArray(result?.jobs) ? result.jobs : []);
+    if (jobsFlight.current) {
+      const flight = jobsFlight.current;
+      try { await flight.promise; }
+      catch (error) { if (flight.generation === workspaceGeneration.current) throw error; }
+      if (flight.generation !== workspaceGeneration.current) await refreshJobs();
+      return;
+    }
+    const promise = (async () => {
+      const result = await desktopIpc.listRecentJobs();
+      if (generation !== workspaceGeneration.current) return;
+      const next = Array.isArray(result?.jobs) ? result.jobs : [];
+      setJobs((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+    })();
+    jobsFlight.current = { generation, promise };
+    try { await promise; }
+    finally { if (jobsFlight.current?.promise === promise) jobsFlight.current = null; }
   }, []);
 
   // Resolve identity before publishing; generations invalidate parent-owned async results.
@@ -449,24 +464,23 @@ function AppShell() {
     action: () => Promise<WorkspaceResult>,
     switching = false,
     knownId?: string,
+    picker = false,
   ) => {
     if (!switching && workspaceSwitching.current) return null;
     const request = ++workspaceRequest.current;
     if (switching) {
       workspaceSwitching.current = true;
-      workspaceGeneration.current += 1;
-      workspaceRef.current = { state: "not_selected" };
-      setWorkspace(workspaceRef.current);
-      resetWorkspaceSessionState();
     }
     try {
       const result = await action();
+      if (request !== workspaceRequest.current) return null;
+      if (picker && result.state === "not_selected") return null;
       const recent = await desktopIpc.workspaceRecent().catch(() => ({ workspaces: [] }));
       if (request !== workspaceRequest.current) return null;
       const items = Array.isArray(recent?.workspaces) ? recent.workspaces : [];
       const workspaceId = knownId ?? result.workspaceId ?? items.find((item) => item.active)?.id
         ?? workspaceRef.current.workspaceId ?? `session-${workspaceGeneration.current}`;
-      if (workspaceId !== workspaceRef.current.workspaceId) {
+      if (workspaceId !== workspaceRef.current.workspaceId || result.state !== workspaceRef.current.state) {
         workspaceGeneration.current += 1;
         resetWorkspaceSessionState();
       }
@@ -490,7 +504,7 @@ function AppShell() {
   useEffect(() => {
     let active = true;
     const update = (status: BackendStatus) => {
-      if (active) setBackend(status);
+      if (active) setBackend((current) => JSON.stringify(current) === JSON.stringify(status) ? current : status);
     };
     const connect = async () => {
       try {
@@ -534,25 +548,30 @@ function AppShell() {
         });
       }
     };
-    void connect();
-
-    const timer = window.setInterval(() => {
-      void desktopIpc.healthPing()
-        .then(() => update({ state: "connected", diagnostic: null }))
-        .catch((error: unknown) => update({ state: stateForError(error), diagnostic: error instanceof DesktopIpcError ? error.diagnostic : null }));
-    }, 5000);
+    let timer: number | undefined;
+    const pollHealth = async () => {
+      try { await desktopIpc.healthPing(); update({ state: "connected", diagnostic: null }); }
+      catch (error) { update({ state: stateForError(error), diagnostic: error instanceof DesktopIpcError ? error.diagnostic : null }); }
+      finally { if (active) timer = window.setTimeout(pollHealth, 5000); }
+    };
+    void connect().finally(() => { if (active) timer = window.setTimeout(pollHealth, 5000); });
     return () => {
       active = false;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, []);
 
   useEffect(() => {
     if (backend.state !== "connected" || workspace.state !== "valid") return;
-    const timer = window.setInterval(() => {
-      void refreshJobs().catch(() => undefined);
-    }, 2500);
-    return () => window.clearInterval(timer);
+    let active = true;
+    let timer: number | undefined;
+    const pollJobs = async () => {
+      try { await refreshJobs(); }
+      catch { /* Keep the last successful snapshot. */ }
+      finally { if (active) timer = window.setTimeout(pollJobs, 2500); }
+    };
+    timer = window.setTimeout(pollJobs, 2500);
+    return () => { active = false; window.clearTimeout(timer); };
   }, [backend.state, workspace.state, refreshJobs]);
 
   useEffect(() => {
@@ -1064,7 +1083,7 @@ function AppShell() {
     setRecentMenuOpen(false);
     setWorkspaceIntent(intent ?? null);
     await runAction(async () => {
-      const result = await loadWorkspace(desktopIpc.selectWorkspace, true);
+      const result = await loadWorkspace(desktopIpc.selectWorkspace, true, undefined, true);
       if (!result) return;
       if (result.state === "valid") {
         if (onboardingStep) setOnboardingStep("readiness");
@@ -1498,6 +1517,7 @@ function AppShell() {
     if (targetRouteId === "settings") {
       return (
         <SettingsPage
+          pluginInstallation={pluginInstallation}
           theme={theme}
           setTheme={setTheme}
           language={language}
@@ -2525,6 +2545,7 @@ function EmptyPage({ route }: { route: Route }) {
 }
 
 function SettingsPage({
+  pluginInstallation,
   theme,
   setTheme,
   language,
@@ -2533,6 +2554,7 @@ function SettingsPage({
   agentAutoFollow,
   onToggleAutoFollow,
 }: {
+  pluginInstallation: ReturnType<typeof usePluginInstallation>;
   theme: Theme;
   setTheme: (value: Theme) => void;
   language: "en" | "vi";
@@ -2703,7 +2725,7 @@ function SettingsPage({
           ))}
         </div>
       </article>
-      <PluginManagerSection />
+      <PluginManagerSection installation={pluginInstallation} />
       <article className="settings-card settings-cli-card" aria-labelledby="cli-sync-title">
         <div className="settings-section-heading">
           <div>
@@ -2769,19 +2791,51 @@ function SettingsPage({
   );
 }
 
-function PluginManagerSection() {
+function usePluginInstallation() {
+  const [busy, setBusy] = useState(false);
+  const [installOperationId, setOperationId] = useState<string | null>(null);
+  const [installState, setInstallState] = useState("PREPARING");
+  const [completed, setCompleted] = useState<Awaited<ReturnType<typeof desktopIpc.pluginInstallStatus>> | null>(null);
+  const [failed, setFailed] = useState(false);
+  const setInstallOperationId = useCallback((id: string | null) => {
+    setCompleted(null);
+    setFailed(false);
+    setOperationId(id);
+  }, []);
+  useEffect(() => {
+    if (!installOperationId) return;
+    let active = true;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const operation = await desktopIpc.pluginInstallStatus(installOperationId);
+        if (!active) return;
+        setInstallState(operation.state);
+        if (operation.state === "READY" || operation.state === "FAILED") {
+          setCompleted(operation);
+          setOperationId(null);
+        } else timer = window.setTimeout(poll, 500);
+      } catch {
+        if (active) { setOperationId(null); setFailed(true); }
+      }
+    };
+    void poll();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [installOperationId]);
+  return { busy, setBusy, installOperationId, setInstallOperationId, installState, setInstallState, completed, failed };
+}
+
+function PluginManagerSection({ installation }: { installation: ReturnType<typeof usePluginInstallation> }) {
   const { t } = useI18n();
   const [manager, setManager] = useState<PluginManagerResult | null>(null);
   const [repositoryUrl, setRepositoryUrl] = useState("");
   const [inspection, setInspection] = useState<PluginInspection | null>(null);
   const [installConfirmed, setInstallConfirmed] = useState(false);
-  const [installOperationId, setInstallOperationId] = useState<string | null>(null);
-  const [installState, setInstallState] = useState("PREPARING");
+  const { busy, setBusy, installOperationId, setInstallOperationId, installState, setInstallState, completed, failed } = installation;
   const [capabilityWarning, setCapabilityWarning] = useState<"documents" | "asr" | null>(null);
   const [capabilityInstallConfirmed, setCapabilityInstallConfirmed] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [technicalDetail, setTechnicalDetail] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [developerWarning, setDeveloperWarning] = useState(false);
   const [developerConfirmed, setDeveloperConfirmed] = useState(false);
   const [trustingPlugin, setTrustingPlugin] = useState<string | null>(null);
@@ -2802,35 +2856,17 @@ function PluginManagerSection() {
   useEffect(() => { void refresh(); }, [refresh]);
 
   useEffect(() => {
-    if (!installOperationId) return;
-    let stopped = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      try {
-        const operation = await desktopIpc.pluginInstallStatus(installOperationId);
-        if (stopped) return;
-        setInstallState(operation.state);
-        if (operation.state === "READY" || operation.state === "FAILED") {
-          setInstallOperationId(null);
-          await refresh();
-          setMessage(operation.state === "READY"
-            ? operation.capability
-              ? t("plugins.capabilityInstallDone", { capability: t(`plugins.${operation.capability}` as TranslationKey) })
-              : t("plugins.installedBlocked")
-            : t("plugins.installFailed", { code: operation.error_code ?? "DF910" }));
-          setTechnicalDetail(operation.state === "FAILED" ? operation.technical_detail ?? null : null);
-        } else {
-          timer = window.setTimeout(poll, 500);
-        }
-      } catch {
-        if (stopped) return;
-        setInstallOperationId(null);
-        setMessage(t("plugins.actionFailed"));
-      }
-    };
-    void poll();
-    return () => { stopped = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, [installOperationId, refresh, t]);
+    if (failed) { setMessage(t("plugins.actionFailed")); return; }
+    if (!completed) return;
+    void refresh().then(() => {
+      setMessage(completed.state === "READY"
+        ? completed.capability
+          ? t("plugins.capabilityInstallDone", { capability: t(`plugins.${completed.capability}` as TranslationKey) })
+          : t("plugins.installedBlocked")
+        : t("plugins.installFailed", { code: completed.error_code ?? "DF910" }));
+      setTechnicalDetail(completed.state === "FAILED" ? completed.technical_detail ?? null : null);
+    });
+  }, [completed, failed, refresh, t]);
 
   const run = async (action: () => Promise<unknown>, success: string) => {
     setBusy(true);
@@ -3027,7 +3063,11 @@ function PluginManagerSection() {
           <strong>{t("plugins.developerWarningTitle")}</strong>
           <p>{t("plugins.developerWarningBody")}</p>
           <label className="plugin-confirm"><input type="checkbox" checked={developerConfirmed} onChange={(event) => setDeveloperConfirmed(event.target.checked)} />{t("plugins.developerWarningConfirm")}</label>
-          <button className="primary-action" type="button" disabled={busy || !developerConfirmed} onClick={() => void run(() => desktopIpc.setDeveloperMode(true), t("plugins.developerModeEnabled"))}>{t("plugins.enableDeveloperMode")}</button>
+          <button className="primary-action" type="button" disabled={busy || !developerConfirmed} onClick={() => void run(async () => {
+            await desktopIpc.setDeveloperMode(true);
+            setDeveloperWarning(false);
+            setDeveloperConfirmed(false);
+          }, t("plugins.developerModeEnabled"))}>{t("plugins.enableDeveloperMode")}</button>
           <button className="secondary-action" type="button" onClick={() => setDeveloperWarning(false)}>{t("plugins.cancel")}</button>
         </div> : <button className="secondary-action" type="button" disabled={busy || manager === null} onClick={() => manager?.developer_mode ? void run(() => desktopIpc.setDeveloperMode(false), t("plugins.developerModeDisabled")) : (setDeveloperWarning(true), setDeveloperConfirmed(false))}>{manager?.developer_mode ? t("plugins.turnOffDeveloperMode") : t("plugins.turnOnDeveloperMode")}</button>}
       </section>

@@ -791,3 +791,26 @@ def test_dataset_verification_cache_reused_across_requests_and_invalidated_by_ar
     path.unlink()
     with pytest.raises(DesktopDataError):
         service.dataset_get(manifest_artifact_id=manifest_id)
+
+
+def test_dataset_pages_reuse_bounded_byte_offset_cache_across_service_instances(tmp_path, monkeypatch):
+    import dataforge.desktop.data_pages as module
+    ws, store = _workspace(tmp_path)
+    *_, exported = _dataset_fixture(ws, store, [f"Dataset sentence number {i} has enough words for validation." for i in range(30)])
+    manifest = exported[-1].artifact.artifact_id
+    service = DatasetReviewService(ws / "state" / "dataforge.sqlite", ws / "artifacts")
+    first = service.dataset_page(manifest_artifact_id=manifest, split="train", limit="10", cursor="")
+    assert len(first["rows"]) == 10
+    reads = []
+    original = module._read_bounded_line
+    def read(stream):
+        reads.append(True)
+        return original(stream)
+    monkeypatch.setattr(module, "_read_bounded_line", read)
+    monkeypatch.setattr(module, "_MAX_PAGE_OFFSETS", 2)
+    fresh = DatasetReviewService(ws / "state" / "dataforge.sqlite", ws / "artifacts")
+    second = fresh.dataset_page(manifest_artifact_id=manifest, split="train", limit="10", cursor=first["next_cursor"])
+    assert len(reads) == 10
+    assert {row["record_id"] for row in first["rows"]}.isdisjoint(row["record_id"] for row in second["rows"])
+    fresh.dataset_page(manifest_artifact_id=manifest, split="train", limit="10", cursor=second["next_cursor"])
+    assert len(module._PAGE_OFFSETS) <= 2

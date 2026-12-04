@@ -684,7 +684,7 @@ def test_directory_export_preserves_previous_output_when_copy_fails(tmp_path, mo
         (Path(dst) / "partial").write_bytes(b"partial copy")
         raise OSError("copy interrupted")
 
-    monkeypatch.setattr(local.shutil, "copytree", fail)
+    monkeypatch.setattr(local, "_copy_artifact_tree", fail)
     with pytest.raises(OSError, match="copy interrupted"):
         local._move_or_copy_dir_atomic(source, destination)
     assert (destination / "model").read_bytes() == b"previous model"
@@ -765,7 +765,7 @@ def test_new_directory_export_keeps_fast_move_without_copying_weights(tmp_path, 
     def forbidden(*args, **kwargs):
         raise AssertionError("A same-filesystem move must not copy the whole checkpoint")
 
-    monkeypatch.setattr(local.shutil, "copytree", forbidden)
+    monkeypatch.setattr(local, "_copy_artifact_tree", forbidden)
     local._move_or_copy_dir_atomic(source, destination)
     assert (destination / "model").read_bytes() == b"weights"
 

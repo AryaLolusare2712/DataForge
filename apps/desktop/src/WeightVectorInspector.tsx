@@ -511,6 +511,21 @@ export function WeightInspectorSection({
   const [outputName, setOutputName] = useState("");
   const [showFullMatrix, setShowFullMatrix] = useState(false);
   const [activePreset, setActivePreset] = useState<BehaviorPresetId | null>(null);
+  const sourceKey = JSON.stringify([inspectRunId || selectableRuns[0]?.run_id || "", customPath]);
+  const sourceKeyRef = useRef(sourceKey);
+  sourceKeyRef.current = sourceKey;
+  const [inspectedSourceKey, setInspectedSourceKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (inspectedSourceKey === sourceKey) return;
+    setInspection(null);
+    setInspectedSourceKey(null);
+    setSelectedCell(null);
+    setOutputName("");
+    setLastEditDelta(null);
+    setStatusMsg(null);
+    setErrorMsg(null);
+    handleResetEdits();
+  }, [sourceKey]);
 
   useEffect(() => {
     const propChanged = selectedAdapterRunId !== lastPropRunIdRef.current;
@@ -521,9 +536,7 @@ export function WeightInspectorSection({
       selectableRuns.some((r) => r.run_id === selectedAdapterRunId)
     ) {
       setInspectRunId(selectedAdapterRunId);
-    } else if (!inspectRunId && selectableRuns[0]) {
-      setInspectRunId(selectableRuns[0].run_id);
-    } else if (inspectRunId && !selectableRuns.some((r) => r.run_id === inspectRunId)) {
+    } else if (!inspectRunId || !selectableRuns.some((r) => r.run_id === inspectRunId)) {
       const fallback =
         selectedAdapterRunId && selectableRuns.some((r) => r.run_id === selectedAdapterRunId)
           ? selectedAdapterRunId
@@ -585,7 +598,9 @@ export function WeightInspectorSection({
       const res = await desktopIpc.studioWeightsInspect(
         trimmedPath ? { path: trimmedPath } : { runId: targetRunId },
       );
+      if (sourceKeyRef.current !== sourceKey) return;
       setInspection(res);
+      setInspectedSourceKey(sourceKey);
       setSelectedCell(isCheckpointDirectoryInspection(res) ? null : findFirstPopulatedCell(res));
       setSelectedLayers([]);
       setLayerScales({});
@@ -656,7 +671,7 @@ export function WeightInspectorSection({
   }
 
   async function handleSaveEdit() {
-    if (!fileInspection || !outputName.trim() || loading || saving || busy) return;
+    if (inspectedSourceKey !== sourceKey || !fileInspection || !outputName.trim() || loading || saving || busy) return;
     const trimmedGlobal = globalScale.trim();
     const parsedGlobal = Number(trimmedGlobal);
     if (!trimmedGlobal || !Number.isFinite(parsedGlobal) || parsedGlobal < -3 || parsedGlobal > 3) {
@@ -681,6 +696,7 @@ export function WeightInspectorSection({
         ...(Object.keys(layerScales).length > 0 ? { layerScales: JSON.stringify(layerScales) } : {}),
         ...(zeroModules.length > 0 ? { zeroModules: JSON.stringify(zeroModules) } : {}),
       });
+      if (sourceKeyRef.current !== sourceKey) return;
       const afterNorm = computeTotalEffectiveNorm(res.inspection);
       setInspection(res.inspection);
       setSelectedCell(findFirstPopulatedCell(res.inspection));
@@ -712,10 +728,12 @@ export function WeightInspectorSection({
         setCustomPath("");
         lastPropRunIdRef.current = res.run.run_id;
         setInspectRunId(res.run.run_id);
+        setInspectedSourceKey(JSON.stringify([res.run.run_id, ""]));
         await onOverviewChanged();
         onAdapterEdited?.(res.run.run_id);
       } else {
         setCustomPath(res.edit_summary.output_path);
+        setInspectedSourceKey(JSON.stringify([inspectRunId, res.edit_summary.output_path]));
         await onOverviewChanged();
       }
     } catch (err) {
@@ -1267,7 +1285,7 @@ export function WeightInspectorSection({
               <button
                 type="button"
                 className="primary-action"
-                disabled={busy || loading || saving || !outputName.trim()}
+                disabled={busy || loading || saving || inspectedSourceKey !== sourceKey || !outputName.trim()}
                 onClick={() => void handleSaveEdit()}
               >
                 {saving ? t("weights.saving") : t("weights.saveEditAction")}
