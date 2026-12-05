@@ -273,6 +273,12 @@ class SQLiteStateRepository:
                 ).fetchone()
                 if row is None or row["state"] != StageExecutionState.SUCCEEDED.value:
                     raise StateError(f"stage {stage_index} is not durably succeeded")
+            active_row = self._connection.execute(
+                "SELECT 1 FROM stage_executions WHERE run_id = ? AND state = ? LIMIT 1",
+                (run_id, StageExecutionState.RUNNING.value),
+            ).fetchone()
+            if active_row is not None:
+                raise StateError(f"run has active stage executions: {run_id}")
             cursor = self._connection.execute(
                 "UPDATE runs SET state = ?, updated_at = ? WHERE run_id = ? AND state = ?",
                 (
@@ -463,6 +469,14 @@ class SQLiteStateRepository:
             stage = self._stage_from_row(row)
             if stage.state != StageExecutionState.RUNNING:
                 raise StateError(f"stage execution is not running: {stage_execution_id}")
+            run_row = self._connection.execute(
+                "SELECT state FROM runs WHERE run_id = ?",
+                (stage.run_id,),
+            ).fetchone()
+            if run_row is None or run_row["state"] != RunState.RUNNING.value:
+                raise StateError(
+                    f"cannot commit stage execution for non-running run: {stage.run_id}"
+                )
             for artifact in artifacts:
                 self._register_artifact_in_transaction(artifact)
             self._insert_outputs(stage_execution_id, outputs)

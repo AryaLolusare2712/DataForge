@@ -567,11 +567,11 @@ class ColabComputeBackend:
         token: str,
         runtime_name: str,
         suppress_errors: bool,
-    ) -> None:
+    ) -> bool:
         """Delete the ephemeral Colab runtime right after execution, refreshing expired tokens if needed."""
         try:
             client.delete_runtime(runtime_name)
-            return
+            return True
         except StudioError:
             cfg_now = self._get_config()
             fresh_token: str | None = None
@@ -583,13 +583,14 @@ class ColabComputeBackend:
             if fresh_token and fresh_token != token:
                 try:
                     self._client_factory_getter()(fresh_token).delete_runtime(runtime_name)
-                    return
+                    return True
                 except StudioError:
                     if suppress_errors:
-                        return
+                        return False
                     raise
             if not suppress_errors:
                 raise
+            return False
 
     def cancel(self, handle: ComputeRunHandle) -> bool:
         handle.cancel_event.set()

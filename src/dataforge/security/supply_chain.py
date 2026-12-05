@@ -416,74 +416,109 @@ def scan_gguf_metadata(path: Path) -> list[SecurityFinding]:
     return findings
 
 
-def _check_safetensors_file(path: Path, max_header_bytes: int) -> list[SecurityFinding]:
+def _check_safetensors_stream(
+    fh: Any,
+    *,
+    file_size: int,
+    display_name: str,
+    max_header_bytes: int,
+) -> list[SecurityFinding]:
     findings: list[SecurityFinding] = []
+    try:
+        prefix = fh.read(8)
+        if len(prefix) < 8:
+            findings.append(
+                SecurityFinding(
+                    severity="CRITICAL",
+                    code="INVALID_SAFETENSORS_HEADER",
+                    file=display_name,
+                    message="File too small to be a valid .safetensors header",
+                )
+            )
+            return findings
+        if prefix.startswith(b"PK\x03\x04"):
+            findings.append(
+                SecurityFinding(
+                    severity="CRITICAL",
+                    code="DISGUISED_ZIP_IN_SAFETENSORS",
+                    file=display_name,
+                    message="ZIP/PyTorch archive disguised with .safetensors extension",
+                )
+            )
+            return findings
+        if prefix[0] == 0x80 and prefix[1] in {2, 3, 4, 5}:
+            findings.append(
+                SecurityFinding(
+                    severity="CRITICAL",
+                    code="DISGUISED_PICKLE_IN_SAFETENSORS",
+                    file=display_name,
+                    message="Pickle stream disguised with .safetensors extension",
+                )
+            )
+            return findings
+        header_len = int.from_bytes(prefix, "little", signed=False)
+        if header_len == 0 or header_len > max_header_bytes or header_len > max(0, file_size - 8):
+            findings.append(
+                SecurityFinding(
+                    severity="CRITICAL",
+                    code="INVALID_SAFETENSORS_HEADER",
+                    file=display_name,
+                    message=f"Invalid .safetensors header length ({header_len})",
+                )
+            )
+            return findings
+        raw_header = fh.read(header_len)
+        if len(raw_header) != header_len:
+            findings.append(
+                SecurityFinding(
+                    severity="CRITICAL",
+                    code="INVALID_SAFETENSORS_HEADER",
+                    file=display_name,
+                    message=f"Truncated .safetensors header ({len(raw_header)} < {header_len})",
+                )
+            )
+            return findings
+        parsed = json.loads(raw_header.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            findings.append(
+                SecurityFinding(
+                    severity="CRITICAL",
+                    code="INVALID_SAFETENSORS_HEADER",
+                    file=display_name,
+                    message="Malformed .safetensors header: header is not a JSON object",
+                )
+            )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        findings.append(
+            SecurityFinding(
+                severity="CRITICAL",
+                code="INVALID_SAFETENSORS_HEADER",
+                file=display_name,
+                message=f"Malformed .safetensors header: {exc}",
+            )
+        )
+    return findings
+
+
+def _check_safetensors_file(path: Path, max_header_bytes: int) -> list[SecurityFinding]:
     try:
         file_size = path.stat().st_size
         with path.open("rb") as fh:
-            prefix = fh.read(8)
-            if len(prefix) < 8:
-                findings.append(
-                    SecurityFinding(
-                        severity="CRITICAL",
-                        code="INVALID_SAFETENSORS_HEADER",
-                        file=path.name,
-                        message="File too small to be a valid .safetensors header",
-                    )
-                )
-                return findings
-            if prefix.startswith(b"PK\x03\x04"):
-                findings.append(
-                    SecurityFinding(
-                        severity="CRITICAL",
-                        code="DISGUISED_ZIP_IN_SAFETENSORS",
-                        file=path.name,
-                        message="ZIP/PyTorch archive disguised with .safetensors extension",
-                    )
-                )
-                return findings
-            if prefix[0] == 0x80 and prefix[1] in {2, 3, 4, 5}:
-                findings.append(
-                    SecurityFinding(
-                        severity="CRITICAL",
-                        code="DISGUISED_PICKLE_IN_SAFETENSORS",
-                        file=path.name,
-                        message="Pickle stream disguised with .safetensors extension",
-                    )
-                )
-                return findings
-            header_len = int.from_bytes(prefix, "little", signed=False)
-            if header_len == 0 or header_len > max_header_bytes or header_len > max(0, file_size - 8):
-                findings.append(
-                    SecurityFinding(
-                        severity="CRITICAL",
-                        code="INVALID_SAFETENSORS_HEADER",
-                        file=path.name,
-                        message=f"Invalid .safetensors header length ({header_len})",
-                    )
-                )
-                return findings
-            raw_header = fh.read(header_len)
-            parsed = json.loads(raw_header.decode("utf-8"))
-            if not isinstance(parsed, dict):
-                findings.append(
-                    SecurityFinding(
-                        severity="CRITICAL",
-                        code="INVALID_SAFETENSORS_HEADER",
-                        file=path.name,
-                        message="Malformed .safetensors header: header is not a JSON object",
-                    )
-                )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        findings.append(
+            return _check_safetensors_stream(
+                fh,
+                file_size=file_size,
+                display_name=path.name,
+                max_header_bytes=max_header_bytes,
+            )
+    except OSError as exc:
+        return [
             SecurityFinding(
                 severity="CRITICAL",
                 code="INVALID_SAFETENSORS_HEADER",
                 file=path.name,
                 message=f"Malformed .safetensors header: {exc}",
             )
-        )
-    return findings
+        ]
 
 
 def _scan_chat_template_json_obj(data: object, display_name: str) -> list[SecurityFinding]:
@@ -566,7 +601,17 @@ def _check_zip_archive(path: Path, policy: ModelSecurityPolicy) -> list[Security
                     continue
                 suffix = posix.suffix.lower()
                 if suffix == ".safetensors":
-                    has_safetensors = True
+                    with zf.open(info, "r") as member_fh:
+                        member_findings = _check_safetensors_stream(
+                            member_fh,
+                            file_size=info.file_size,
+                            display_name=norm,
+                            max_header_bytes=policy.max_safetensors_header_bytes,
+                        )
+                    if member_findings:
+                        findings.extend(member_findings)
+                    else:
+                        has_safetensors = True
                 elif suffix in UNSAFE_WEIGHT_EXTENSIONS:
                     findings.append(
                         SecurityFinding(

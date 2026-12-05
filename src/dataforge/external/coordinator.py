@@ -114,6 +114,18 @@ class ExternalJobCoordinator:
             current = self.prepare(request)
         else:
             current = self.repository.get_job(current.job_id)
+
+        if (
+            current.batch_identity != request.batch_identity
+            or current.request_artifact_id != request.artifact.artifact_id
+            or current.request_artifact_hash != request.ref.content_hash
+            or current.expected_records != request.expected_count
+        ):
+            raise ExternalJobError(
+                "DF324",
+                "ExternalJob does not match current teacher request",
+            )
+
         if current.status == ExternalJobState.READY:
             return self.response_for_job(current)
         if current.status == ExternalJobState.IMPORTED:

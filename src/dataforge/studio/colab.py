@@ -72,6 +72,7 @@ JUPYTER_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 _JUPYTER_STREAM_READ_BYTES = 1024 * 1024
 _TRANSIENT_DOWNLOAD_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_CONTENT_RANGE_UNSAT_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -1483,13 +1484,18 @@ class ColabApiClient:
                                 f"Colab streaming download endpoint unavailable (HTTP {status}) for {clean_path}",
                             )
                         if status == 416:
-                            cr_raw = resp_headers.get("content-range", "")
-                            if bytes_downloaded == 0 and "*/0" in cr_raw:
+                            cr_raw = str(resp_headers.get("content-range") or "").strip()
+                            unsat_match = _CONTENT_RANGE_UNSAT_RE.match(cr_raw)
+                            cr_416_total = int(unsat_match.group(1)) if unsat_match is not None else None
+                            if bytes_downloaded == 0 and cr_416_total == 0:
                                 total_bytes = 0
                                 chunk_index = 1
                                 _emit_progress(0, 0, 1, transfer_mode, True)
                                 break
-                            if bytes_downloaded > 0 and total_bytes is None:
+                            if bytes_downloaded > 0 and (
+                                (total_bytes is not None and bytes_downloaded == total_bytes)
+                                or (cr_416_total is not None and bytes_downloaded == cr_416_total)
+                            ):
                                 total_bytes = bytes_downloaded
                                 break
                             raise StudioError(
@@ -1501,22 +1507,25 @@ class ColabApiClient:
 
                         if status == 206:
                             parsed_range = _parse_content_range(resp_headers.get("content-range"))
-                            expected_chunk_len: int | None = None
-                            if parsed_range is not None:
-                                cr_start, cr_end, cr_total = parsed_range
-                                if cr_start != bytes_downloaded:
+                            if parsed_range is None:
+                                raise StudioError(
+                                    "DF617",
+                                    f"Colab HTTP 206 missing or invalid Content-Range at offset {bytes_downloaded}",
+                                )
+                            cr_start, cr_end, cr_total = parsed_range
+                            if cr_start != bytes_downloaded:
+                                raise StudioError(
+                                    "DF617",
+                                    f"Colab HTTP 206 offset mismatch: expected {bytes_downloaded}, got {cr_start}",
+                                )
+                            expected_chunk_len: int | None = cr_end - cr_start + 1
+                            if cr_total is not None:
+                                if total_bytes is not None and total_bytes != cr_total:
                                     raise StudioError(
                                         "DF617",
-                                        f"Colab HTTP 206 offset mismatch: expected {bytes_downloaded}, got {cr_start}",
+                                        f"Colab HTTP 206 total size mismatch: expected {total_bytes}, got {cr_total}",
                                     )
-                                expected_chunk_len = cr_end - cr_start + 1
-                                if cr_total is not None:
-                                    if total_bytes is not None and total_bytes != cr_total:
-                                        raise StudioError(
-                                            "DF617",
-                                            f"Colab HTTP 206 total size mismatch: expected {total_bytes}, got {cr_total}",
-                                        )
-                                    total_bytes = cr_total
+                                total_bytes = cr_total
                             chunk_written = 0
                             if stream_obj is not None:
                                 read_sz = min(_JUPYTER_STREAM_READ_BYTES, chunk_bytes)

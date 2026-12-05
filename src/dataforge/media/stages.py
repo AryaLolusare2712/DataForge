@@ -253,7 +253,7 @@ class ASRStage(ProcessingStage):
         with temp_directory() as directory:
             audio_path = Path(directory) / "audio.wav"
             copy_artifact_to_path(self.store, source.ref, audio_path)
-            validate_wav(audio_path)
+            audio_duration_ms = validate_wav(audio_path)
             try:
                 result = self.backend.transcribe(audio_path, config=self.decoding)
             except MediaFailure:
@@ -270,7 +270,7 @@ class ASRStage(ProcessingStage):
                         continue
                     start_ms = _timestamp(segment.start_seconds)
                     end_ms = _timestamp(segment.end_seconds)
-                    if end_ms < start_ms or start_ms < previous_start:
+                    if end_ms < start_ms or start_ms < previous_start or end_ms > audio_duration_ms + 50:
                         raise MediaFailure("DF213", {})
                     previous_start = start_ms
                     language = self.decoding.language or result.language

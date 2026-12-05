@@ -762,6 +762,7 @@ class StudioService:
         full_name = str(raw.get("runtime_name") or "").strip() if raw else ""
         short_name = full_name.rsplit("/", 1)[-1]
         had_active = bool(full_name)
+        released = False
         if full_name:
             token: str | None = None
             try:
@@ -771,15 +772,26 @@ class StudioService:
                     raise
             if token:
                 client = self._colab_client_factory(token)
-                self._release_colab_runtime(
+                released = self._release_colab_runtime(
                     client=client,
                     token=token,
                     runtime_name=full_name,
                     suppress_errors=suppress_errors,
                 )
+        if had_active and not released:
+            pending = dict(raw or {})
+            pending["cleanup_pending"] = True
+            self._save_active_runtime(pending)
+            return {
+                "disconnected": False,
+                "cleanup_pending": True,
+                "runtime_name": short_name,
+                "colab_status": self.colab_status(),
+            }
         self._save_active_runtime(None)
         return {
-            "disconnected": had_active,
+            "disconnected": had_active and released,
+            "cleanup_pending": False,
             "runtime_name": short_name,
             "colab_status": self.colab_status(),
         }
@@ -1486,9 +1498,9 @@ class StudioService:
         token: str,
         runtime_name: str,
         suppress_errors: bool,
-    ) -> None:
+    ) -> bool:
         """Delete the ephemeral Colab runtime right after execution, refreshing expired tokens if needed."""
-        self._colab_backend.release_runtime(
+        return self._colab_backend.release_runtime(
             client=client,
             token=token,
             runtime_name=runtime_name,

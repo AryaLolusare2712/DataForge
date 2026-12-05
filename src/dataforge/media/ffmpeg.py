@@ -226,20 +226,23 @@ def normalize_audio(source: Path, target: Path, stream_index: int, config: FFmpe
         raise MediaFailure("DF205", {})
 
 
-def validate_wav(path: Path) -> None:
+def validate_wav(path: Path) -> int:
     try:
         with wave.open(str(path), "rb") as stream:
+            framerate = stream.getframerate()
+            nframes = stream.getnframes()
             valid = (
                 stream.getnchannels() == 1
                 and stream.getsampwidth() == 2
-                and stream.getframerate() == 16000
+                and framerate == 16000
                 and stream.getcomptype() == "NONE"
-                and stream.getnframes() >= 0
+                and nframes >= 0
             )
     except (OSError, wave.Error) as exc:
         raise MediaFailure("DF206", {}) from exc
     if not valid:
         raise MediaFailure("DF206", {})
+    return int(round((nframes * 1000) / framerate))
 
 
 def publish_file(store: ArtifactStore, path: Path, *, artifact_id: str) -> ArtifactRef:
