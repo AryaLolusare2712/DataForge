@@ -1607,6 +1607,7 @@ def test_studio_service_local_compute_and_streaming_surgery_dispatch(tmp_path: P
         adapter.close()
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_colab_scratchpad_warm_reuse_idle_disconnect_and_notebook_export(tmp_path: Path) -> None:
     from datetime import UTC, datetime, timedelta
 

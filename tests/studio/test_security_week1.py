@@ -595,6 +595,7 @@ def test_linux_landlock_struct_packing_syscalls_file_mask_and_enforce(
 
     monkeypatch.setattr(sandbox_mod.sys, "platform", "linux")
     monkeypatch.setattr(sandbox_mod, "apply_linux_landlock", lambda *a, **kw: False)
+    monkeypatch.setattr(sandbox_mod, "_isolate_linux_network", lambda: True)
     monkeypatch.delenv("DATAFORGE_SANDBOX_MODE", raising=False)
     launch = prepare_sandboxed_command(
         [sys.executable, "-c", "pass"],
@@ -757,11 +758,20 @@ def test_live_linux_landlock_enforces_workspace_write_isolation(
     )
     script = f"""
 import json
+import os
 from pathlib import Path
+from dataforge.security.paths import open_artifact_file
 
 ok_path = Path({str(work / 'ok.txt')!r})
 ok_path.write_text("allowed_ok", encoding="utf-8")
-res = {{"work_write": ok_path.read_text(encoding="utf-8")}}
+with open_artifact_file(ok_path) as stream:
+    res = {{"work_write": stream.read().decode()}}
+
+try:
+    os.close(os.open("/", os.O_RDONLY | os.O_DIRECTORY))
+    res["root_listing"] = "ALLOWED_UNEXPECTED"
+except PermissionError:
+    res["root_listing"] = "DENIED"
 
 try:
     Path({str(blocked_out)!r}).write_text("blocked", encoding="utf-8")
@@ -806,6 +816,7 @@ print(json.dumps(res))
 
     payload = json.loads(proc.stdout.strip().splitlines()[-1])
     assert payload["work_write"] == "allowed_ok"
+    assert payload["root_listing"] == "DENIED"
     assert payload["outside_write"] == "DENIED"
     assert payload["outside_read"] == "DENIED"
     assert payload["workspace_secret"] == "DENIED"

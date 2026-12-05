@@ -23,6 +23,8 @@ from dataforge.security.paths import (
     external_relative_path,
     is_link_metadata,
     open_artifact,
+    pin_artifact_directory,
+    snapshot_artifact,
     snapshot_artifact_fd,
 )
 from dataforge.security.sandbox import (
@@ -511,7 +513,7 @@ def _resolve_emitted_artifact(work_dir_resolved: Path, raw_path: str) -> Path:
     for component in (lexical, *lexical.parents):
         if component == work_dir_resolved:
             break
-        if component.is_symlink():
+        if is_link_metadata(component.lstat()):
             raise StudioError("DF099", f"Symlinked emitted artifact: {raw_path!r}")
     _validate_artifact_tree(lexical)
     return lexical
@@ -533,20 +535,7 @@ def _artifact_entry_mode(metadata: os.stat_result) -> int:
 def _walk_artifact_directory(source: Path, destination: Path | None = None) -> None:
     """Retain ancestor handles throughout validation and snapshot copying."""
     try:
-        with open_artifact(source) as fd:
-            if not stat.S_ISDIR(_artifact_entry_mode(os.fstat(fd))):
-                raise StudioError("DF099", "Artifact tree root must be a directory")
-            if destination is not None:
-                snapshot_artifact_fd(fd, destination)
-            else:
-                # Validation is also descriptor-relative; no pathname reopen is trusted.
-                def validate(directory_fd):
-                    with os.scandir(directory_fd) as entries:
-                        for entry in entries:
-                            with open_artifact(Path(entry.name), root_fd=directory_fd) as child:
-                                if stat.S_ISDIR(_artifact_entry_mode(os.fstat(child))):
-                                    validate(child)
-                validate(fd)
+        snapshot_artifact(source, destination, directory=True)
     except ValueError as exc:
         raise StudioError("DF099", str(exc)) from exc
 
@@ -566,10 +555,7 @@ def _copy_file_atomic(src: Path, dst: Path, *, source_fd: int | None = None) -> 
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         if source_fd is None:
-            with open_artifact(src) as fd:
-                if not stat.S_ISREG(_artifact_entry_mode(os.fstat(fd))):
-                    raise StudioError("DF099", "Artifact source must be a regular file")
-                snapshot_artifact_fd(fd, tmp)
+            snapshot_artifact(src, tmp, directory=False)
         else:
             snapshot_artifact_fd(source_fd, tmp)
         tmp.replace(dst)
@@ -764,7 +750,9 @@ def run_local_script(
     if launch.preexec_fn is not None and os.name == "posix":
         popen_kwargs["preexec_fn"] = launch.preexec_fn
 
-    with open_artifact(work_dir_resolved) as work_fd:
+    with contextlib.ExitStack() as stack:
+        stack.callback(launch.cleanup)
+        work_fd = stack.enter_context(pin_artifact_directory(work_dir_resolved))
         proc = subprocess.Popen(launch.argv, **popen_kwargs)
         timed_out = threading.Event()
 
@@ -807,14 +795,11 @@ def run_local_script(
             returncode = proc.wait()
         finally:
             timer.cancel()
-            try:
-                terminate_local_process_tree(proc)
-                if proc.stdout is not None:
-                    with contextlib.suppress(OSError):
-                        proc.stdout.close()
-                proc.wait()
-            finally:
-                launch.cleanup()
+            terminate_local_process_tree(proc)
+            if proc.stdout is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+            proc.wait()
 
         if cancel_event is not None and cancel_event.is_set():
             raise StudioRunCancelled("Cancelled by user")
@@ -842,12 +827,16 @@ def run_local_script(
                             raise StudioError("DF099", "Emitted artifact path outside work dir") from None
                     try:
                         relative = external_relative_path(candidate.as_posix())
-                        with open_artifact(Path(relative), root_fd=work_fd) as source_fd:
-                            mode = _artifact_entry_mode(os.fstat(source_fd))
-                            src_entry = work_dir_resolved / relative
-                            dst_entry = download_dir / relative.name
-                            if src_entry == dst_entry:
-                                raise StudioError("DF099", "Artifact publication requires a separate snapshot destination")
+                        src_entry = work_dir_resolved / relative
+                        dst_entry = download_dir / relative.name
+                        if src_entry == dst_entry:
+                            raise StudioError("DF099", "Artifact publication requires a separate snapshot destination")
+                        source = (open_artifact(Path(relative), root_fd=work_fd) if work_fd is not None
+                                  else contextlib.nullcontext())
+                        with source as source_fd:
+                            # Windows snapshot copying rechecks the type and pins every component before use.
+                            metadata = os.fstat(source_fd) if source_fd is not None else src_entry.lstat()
+                            mode = _artifact_entry_mode(metadata)
                             if stat.S_ISREG(mode):
                                 _copy_file_atomic(src_entry, dst_entry, source_fd=source_fd)
                             else:

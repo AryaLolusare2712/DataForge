@@ -16,6 +16,8 @@ ASYNC_JOB_OPERATIONS = frozenset({"prepare_job", "start", "status", "cancel"})
 _FORBIDDEN_SECRET_KEYS = frozenset(
     {"value", "secret", "token", "api_key", "password", "resolved_value", "resolved_secrets"}
 )
+_ALLOWED_SECRET_HANDLE_KEYS = frozenset({"handle_id", "scope", "provider", "kind"})
+_MAX_SECRET_HANDLE_FIELD_LEN = 256
 
 
 def encode_frame(value: Mapping[str, object]) -> bytes:
@@ -87,16 +89,27 @@ def validate_secret_handles(value: object) -> list[dict[str, object]]:
     normalized: list[dict[str, object]] = []
     for item in value:
         if isinstance(item, str):
-            if not item or "\x00" in item:
+            if not item or "\x00" in item or len(item) > _MAX_SECRET_HANDLE_FIELD_LEN:
                 raise PluginError("protocol_invalid")
             normalized.append({"handle_id": item})
         elif isinstance(item, Mapping):
-            handle_id = item.get("handle_id")
-            if not isinstance(handle_id, str) or not handle_id or "\x00" in handle_id:
+            clean_item: dict[str, object] = {}
+            for key, field_value in item.items():
+                if not isinstance(key, str):
+                    raise PluginError("protocol_invalid")
+                if key.lower() in _FORBIDDEN_SECRET_KEYS or key not in _ALLOWED_SECRET_HANDLE_KEYS:
+                    raise PluginError("protocol_invalid")
+                if (
+                    not isinstance(field_value, str)
+                    or not field_value
+                    or "\x00" in field_value
+                    or len(field_value) > _MAX_SECRET_HANDLE_FIELD_LEN
+                ):
+                    raise PluginError("protocol_invalid")
+                clean_item[key] = field_value
+            if "handle_id" not in clean_item:
                 raise PluginError("protocol_invalid")
-            if any(str(key).lower() in _FORBIDDEN_SECRET_KEYS for key in item):
-                raise PluginError("protocol_invalid")
-            normalized.append({str(k): v for k, v in item.items()})
+            normalized.append(clean_item)
         else:
             raise PluginError("protocol_invalid")
     return normalized

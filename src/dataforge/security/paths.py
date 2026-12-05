@@ -71,25 +71,32 @@ def open_artifact(path: Path, *, root_fd: int | None = None):
         path = path.absolute()
         parts = path.parts[1:]
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    # Linux O_PATH pins ancestors without requiring permission to list them.
+    # Landlock still checks the real read open on the final artifact.
+    ancestor_flags = getattr(os, "O_PATH", flags) | os.O_NOFOLLOW | os.O_DIRECTORY
     with contextlib.ExitStack() as stack:
-        parent = os.dup(root_fd) if root_fd is not None else os.open(path.anchor, flags | os.O_DIRECTORY)
+        parent = (os.dup(root_fd) if root_fd is not None else
+                  os.open(path.anchor, ancestor_flags if parts else flags | os.O_DIRECTORY))
         stack.callback(os.close, parent)
+        regular_artifact_mode(os.fstat(parent))
         for index, part in enumerate(parts):
-            fd = os.open(part, flags | (os.O_DIRECTORY if index < len(parts) - 1 else 0), dir_fd=parent)
+            fd = os.open(part, ancestor_flags if index < len(parts) - 1 else flags, dir_fd=parent)
             stack.callback(os.close, fd)
             regular_artifact_mode(os.fstat(fd))
             parent = fd
         yield parent
 
 
-def snapshot_artifact_fd(fd: int, destination: Path) -> None:
+def snapshot_artifact_fd(fd: int, destination: Path | None) -> None:
     """Copy only from pinned handles into a caller-owned, private destination."""
     mode = regular_artifact_mode(os.fstat(fd))
     if stat.S_ISREG(mode):
-        with os.fdopen(os.dup(fd), "rb") as source, destination.open("xb") as output:
-            shutil.copyfileobj(source, output, length=1024 * 1024)
+        if destination is not None:
+            with os.fdopen(os.dup(fd), "rb") as source, destination.open("xb") as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
         return
-    destination.mkdir()
+    if destination is not None:
+        destination.mkdir()
     names = set()
     with os.scandir(fd) as entries:
         for entry in entries:
@@ -108,17 +115,37 @@ def snapshot_artifact_fd(fd: int, destination: Path) -> None:
                 regular_artifact_mode(after)
                 if (before.st_dev, before.st_ino, before.st_mode) != (after.st_dev, after.st_ino, after.st_mode):
                     raise ValueError("Artifact changed while opening")
-                snapshot_artifact_fd(child, destination / entry.name)
+                snapshot_artifact_fd(child, destination / entry.name if destination is not None else None)
             finally:
                 os.close(child)
 
 
-def snapshot_artifact(source: Path, destination: Path) -> None:
+def snapshot_artifact(source: Path, destination: Path | None, *, directory: bool | None = None) -> None:
+    """Validate a pinned artifact tree and, when requested, copy it to a private destination."""
     if os.name == "nt":
-        _snapshot_windows_artifact(source, destination)
+        _snapshot_windows_artifact(source, destination, directory=directory)
         return
     with open_artifact(source) as fd:
+        _require_artifact_type(stat.S_ISDIR(os.fstat(fd).st_mode), directory)
         snapshot_artifact_fd(fd, destination)
+
+
+def _require_artifact_type(is_directory: bool, expected: bool | None) -> None:
+    if expected is not None and is_directory != expected:
+        raise ValueError("Artifact must be a directory" if expected else "Artifact must be a regular file")
+
+
+@contextlib.contextmanager
+def pin_artifact_directory(path: Path):
+    """Keep a directory anchored during a worker run and subsequent artifact collection."""
+    if os.name == "nt":
+        with _pin_windows_path(path) as (_, directory, _, _):
+            _require_artifact_type(directory, True)
+            yield None  # Windows keeps the anchored pathname stable through Win32 sharing rules.
+        return
+    with open_artifact(path) as fd:
+        _require_artifact_type(stat.S_ISDIR(os.fstat(fd).st_mode), True)
+        yield fd
 
 
 @contextlib.contextmanager
@@ -156,12 +183,24 @@ def _windows_artifact_handles():
             if not info(handle, metadata) or file_type(handle) != 1:
                 raise OSError("Cannot inspect Windows artifact handle")
             if metadata[0] & 0x400:
-                raise ValueError("Reparse points are forbidden in artifact paths")
+                raise ValueError("Symlinks and reparse points are forbidden in artifact paths")
             yield handle, bool(metadata[0] & 0x10)
         finally:
             close(handle)
 
     yield pin, read
+
+
+@contextlib.contextmanager
+def _pin_windows_path(path: Path):
+    path = path.absolute()
+    with _windows_artifact_handles() as (pin, read), contextlib.ExitStack() as stack:
+        for ancestor in reversed(path.parents):
+            _, directory = stack.enter_context(pin(ancestor))
+            if not directory:
+                raise ValueError("Artifact ancestor must be a directory")
+        handle, directory = stack.enter_context(pin(path))
+        yield handle, directory, pin, read
 
 
 def open_artifact_file(path: Path):
@@ -171,15 +210,9 @@ def open_artifact_file(path: Path):
     if sys.platform == "darwin" and path.is_absolute() and len(path.parts) > 1 and path.parts[1] in {"var", "tmp", "etc"}:
         path = Path("/private").joinpath(*path.parts[1:])
     if os.name == "nt":
-        with _windows_artifact_handles() as (pin, _read), contextlib.ExitStack() as stack:
-            path = path.absolute()
-            for ancestor in reversed(path.parents):
-                _, directory = stack.enter_context(pin(ancestor))
-                if not directory:
-                    raise ValueError("Artifact ancestor must be a directory")
-            _, directory = stack.enter_context(pin(path))
-            if directory:
-                raise ValueError("Artifact must be a regular file")
+        path = path.absolute()
+        with _pin_windows_path(path) as (_, directory, _, _):
+            _require_artifact_type(directory, False)
             # The pinned ancestors and file cannot be renamed/replaced during open.
             return path.open("rb")
     with open_artifact(path) as fd:
@@ -188,13 +221,14 @@ def open_artifact_file(path: Path):
         return os.fdopen(os.dup(fd), "rb")
 
 
-def _snapshot_windows_artifact(source: Path, destination: Path) -> None:
+def _snapshot_windows_artifact(source: Path, destination: Path | None, *, directory: bool | None) -> None:
     """Pin Windows ancestors without delete/write sharing, then copy from handles."""
     from ctypes import wintypes
 
-    def copy(handle, directory, path, output):
-        if directory:
-            output.mkdir()
+    def copy(handle, is_directory, path, output):
+        if is_directory:
+            if output is not None:
+                output.mkdir()
             names = set()
             with os.scandir(path) as entries:
                 for entry in entries:
@@ -203,8 +237,8 @@ def _snapshot_windows_artifact(source: Path, destination: Path) -> None:
                         raise ValueError("Duplicate normalized artifact destination")
                     names.add(key)
                     with pin(path / entry.name) as (child, child_directory):
-                        copy(child, child_directory, path / entry.name, output / entry.name)
-        else:
+                        copy(child, child_directory, path / entry.name, output / entry.name if output is not None else None)
+        elif output is not None:
             buffer = ctypes.create_string_buffer(1024 * 1024)
             count = wintypes.DWORD()
             with output.open("xb") as target:
@@ -216,13 +250,9 @@ def _snapshot_windows_artifact(source: Path, destination: Path) -> None:
                     target.write(buffer.raw[:count.value])
 
     source = source.absolute()
-    with _windows_artifact_handles() as (pin, read), contextlib.ExitStack() as stack:
-        for ancestor in reversed(source.parents):
-            _, directory = stack.enter_context(pin(ancestor))
-            if not directory:
-                raise ValueError("Artifact ancestor must be a directory")
-        handle, directory = stack.enter_context(pin(source))
-        copy(handle, directory, source, destination)
+    with _pin_windows_path(source) as (handle, is_directory, pin, read):
+        _require_artifact_type(is_directory, directory)
+        copy(handle, is_directory, source, destination)
 
 
 def artifact_tree_entries(root):

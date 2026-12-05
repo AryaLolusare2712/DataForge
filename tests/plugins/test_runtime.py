@@ -103,6 +103,7 @@ def test_developer_mode_alone_does_not_execute_plugin(tmp_path: Path, monkeypatc
     assert registry.info("sample-test-plugin").state == "BLOCKED_BY_TRUST"
 
 
+@pytest.mark.usefixtures("community_plugin_worker_on_windows")
 def test_python_plugin_runs_only_after_exact_repository_revision_trust(tmp_path: Path) -> None:
     plugin_id = "python-fixture-plugin"
     revision = "a" * 40

@@ -189,7 +189,7 @@ class SQLiteStateRepository:
         try:
             yield self._connection
             self._connection.commit()
-        except Exception:
+        except BaseException:
             self._rollback_quietly()
             raise
 

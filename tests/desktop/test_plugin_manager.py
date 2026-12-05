@@ -127,6 +127,7 @@ def _serve_plugin_messages(
     return [json.loads(frame) for frame in iter(lambda: read_frame(output), None)]
 
 
+@pytest.mark.usefixtures("community_plugin_worker_on_windows")
 def test_plugin_invoke_uses_installed_revision_not_manifest_revision(tmp_path, monkeypatch) -> None:
     plugin_id = "sample-test-plugin"
     revision_a = "046f76a80243b67280e6b61cb8d0df45bcf24a3f"
@@ -527,6 +528,7 @@ def test_malformed_health_response_is_recorded_without_payload_details(tmp_path,
     assert "health response secret sentinel" not in json.dumps(host.invocation_diagnostic)
 
 
+@pytest.mark.usefixtures("community_plugin_worker_on_windows")
 def test_health_import_failure_keeps_sidecar_loop_alive_and_records_safe_details(tmp_path, monkeypatch) -> None:
     plugin_id = "health-failure-fixture"
     revision = "26034880e4d2359e0c2406ef40754f4ca28e82c4"
@@ -582,6 +584,7 @@ def test_health_import_failure_keeps_sidecar_loop_alive_and_records_safe_details
     assert registry.developer_mode is True
 
 
+@pytest.mark.usefixtures("community_plugin_worker_on_windows")
 def test_crashed_plugin_process_isolated_and_sidecar_loop_remains_usable(tmp_path, monkeypatch) -> None:
     plugin_id = "process-crash-fixture"
     revision = "26034880e4d2359e0c2406ef40754f4ca28e82c4"
@@ -637,6 +640,7 @@ def test_crashed_plugin_process_isolated_and_sidecar_loop_remains_usable(tmp_pat
     assert frames[5]["result"]["state"] == "stopping"
 
 
+@pytest.mark.usefixtures("community_plugin_worker_on_windows")
 def test_hung_plugin_returns_sanitized_df910_and_sidecar_handles_next_request(
     tmp_path, monkeypatch
 ) -> None:
@@ -785,6 +789,7 @@ def test_hung_enable_health_returns_df910_without_enabling_and_sidecar_survives(
     assert time.monotonic() - started < 6.0
 
 
+@pytest.mark.usefixtures("community_plugin_worker_on_windows")
 def test_process_failure_after_health_preflight_keeps_process_diagnostic_stage(tmp_path) -> None:
     plugin_id = "process-error-fixture"
     revision = "26034880e4d2359e0c2406ef40754f4ca28e82c4"
@@ -1155,6 +1160,7 @@ def test_capability_verification_failure_has_phase_and_cleanup_evidence(
     assert CapabilityRegistry(registry.storage_root).site_packages("documents") is None
 
 
+@pytest.mark.usefixtures("community_plugin_worker_on_windows")
 def test_clean_remote_url_error_does_not_poison_network_plugin_health(tmp_path) -> None:
     plugin_id = "network-url-resilience-fixture"
     revision = "26034880e4d2359e0c2406ef40754f4ca28e82c4"

@@ -1476,7 +1476,7 @@ function normalizeDatasetSummary(raw: DatasetSummary | Record<string, unknown>):
     displayName: (item.displayName ?? item.display_name ?? null) as string | null,
     manifestSchema: String(item.manifestSchema ?? item.manifest_schema ?? ""),
     publishedAt: String(item.publishedAt ?? item.published_at ?? ""),
-    verificationState: verification === "FAILED" ? "FAILED" : "VALID",
+    verificationState: verification === "VALID" ? "VALID" : "FAILED",
     diagnosticCode: (item.diagnosticCode ?? item.diagnostic_code ?? null) as string | null,
     counts: (item.counts ?? null) as Record<string, number> | null,
     splitCounts: (item.splitCounts ?? item.split_counts ?? null) as Record<string, number | null> | null,

@@ -129,6 +129,7 @@ def test_generic_repository_is_classified_as_adapter_required(tmp_path: Path, mo
         PluginInstaller(PluginRegistry(storage_root=tmp_path / "plugins")).inspect(REPOSITORY_URL)
 
 
+@pytest.mark.usefixtures("community_plugin_worker_on_windows")
 def test_local_git_repository_round_trips_exact_commit_through_install_and_trust(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

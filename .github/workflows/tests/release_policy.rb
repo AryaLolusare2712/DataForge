@@ -13,7 +13,7 @@ raise "publication must retain the success gate" unless publish.fetch("if").incl
 
 { "test-gate" => "ci-3os.yml", "security-gate" => "security-audit.yml" }.each do |job, file|
   raise "release must reuse the checked commit's gates" unless
-    release.fetch("jobs").fetch(job).fetch("uses") == "./.github/workflows/#{file}"
+    release.fetch("jobs").fetch(job).fetch("uses") == "$/.github/workflows/#{file}"
   workflow = YAML.load_file(File.join(workflows, file))
   events = workflow["on"] || workflow[true] # Psych uses YAML 1.1 booleans.
   raise "gate must be callable by the release workflow" unless events.key?("workflow_call")
@@ -30,7 +30,7 @@ download = steps.find { |step| step["name"] == "Download and verify exact instal
 raise "publication must verify exact build outputs" unless download.fetch("run") == "ruby .github/workflows/release_artifacts.rb collect"
 %w[macos windows linux].each do |platform|
   build = release.fetch("jobs").fetch("build-#{platform}")
-  raise "must build via the local reusable workflow" unless build.fetch("uses") == "./.github/workflows/desktop-build.yml"
+  raise "must build via the local reusable workflow" unless build.fetch("uses") == "$/.github/workflows/desktop-build.yml"
   raise "builds must not receive the release signing secret" if build.key?("secrets")
   %w[id digest].each do |field|
     raise "must bind each artifact to its build job output" unless

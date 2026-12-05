@@ -101,7 +101,7 @@ def test_run_summary_cache_reuses_files_across_services_without_sharing_mutable_
     first["runs"][0]["config_summary"]["nested"].append("mutated")
     first["runs"][0]["events"][0]["loss"] = 99
     assert StudioService(service.workspace).runs_list() == expected
-    assert reads == ["run-a.json"]
+    assert reads == ["run-a.json"] * (2 if os.name == "nt" else 1)
     assert expected["runs"][0]["event_count"] == 2
     assert len(service._load_run("run-a").events) == 2
 
@@ -141,12 +141,13 @@ def test_run_summary_cache_is_bounded_and_workspace_scoped(run_service, tmp_path
     for i in range(4):
         run_service._save_run(_run(f"run-{i}"))
     run_service.runs_list()
-    assert len(service_module._RUN_SUMMARIES) == 2
+    expected_cache_size = 0 if os.name == "nt" else 2
+    assert len(service_module._RUN_SUMMARIES) == expected_cache_size
     other = StudioService(tmp_path / "other")
     other._save_run(_run("run-3", status="failed"))
     assert other.runs_list()["runs"][0]["status"] == "failed"
     assert run_service.runs_list()["runs"][3]["status"] == "completed"
-    assert len(service_module._RUN_SUMMARIES) == 2
+    assert len(service_module._RUN_SUMMARIES) == expected_cache_size
 
 
 def test_run_changed_during_read_is_not_cached(run_service, monkeypatch):
@@ -224,8 +225,12 @@ def test_run_summary_cache_avoids_thrashing_beyond_capacity_and_bypasses_win32(r
     reads = 0
     second = service.runs_list()
     assert [item["run_id"] for item in second["runs"]] == [item["run_id"] for item in first["runs"]]
-    # At 129 runs with capacity 128, only 1 evicted entry should be re-read, not 129.
-    assert reads <= 1
+    if os.name == "nt":
+        assert reads == 129
+        assert not service_module._RUN_SUMMARIES
+    else:
+        # With capacity 128, the second scan needs only the evicted entry.
+        assert reads == 1
 
     monkeypatch.setattr(service_module.sys, "platform", "win32")
     reads = 0

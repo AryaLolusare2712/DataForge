@@ -312,7 +312,10 @@ class ReviewRepository:
                 "SELECT * FROM review_decisions WHERE decision_id=?", (decision_id,)
             ).fetchone()
             if existing_decision is not None:
-                if existing_decision["semantic_hash"] != semantic_hash:
+                if (
+                    existing_decision["review_id"] != review_id
+                    or existing_decision["semantic_hash"] != semantic_hash
+                ):
                     raise ReviewRegistrationConflict("DF440", "decision retry payload conflicts")
                 return self.get_item(review_id)
             row = self.state._connection.execute("SELECT * FROM review_items WHERE review_id=?", (review_id,)).fetchone()

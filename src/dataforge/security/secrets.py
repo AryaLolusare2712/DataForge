@@ -226,9 +226,14 @@ def secure_wipe_file(path: Path) -> bool:
                 return True
             if not stat.S_ISREG(metadata.st_mode):
                 return False
+            if metadata.st_nlink > 1:
+                raise OSError("Refusing to wipe hard-linked secret file")
             fd = _open_secret_file(path, parent_fd, os.O_RDWR)
             with os.fdopen(fd, "r+b") as fh:
-                remaining = os.fstat(fh.fileno()).st_size
+                opened = os.fstat(fh.fileno())
+                if opened.st_nlink > 1:
+                    raise OSError("Refusing to wipe hard-linked secret file")
+                remaining = opened.st_size
                 chunk = b"\x00" * min(remaining, 65536)
                 while remaining > 0:
                     written = fh.write(chunk[:remaining])

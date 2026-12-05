@@ -527,4 +527,41 @@ describe("typed desktop IPC client", () => {
     expect(del.deleted).toBe(true);
     expect(invokeMock).toHaveBeenLastCalledWith("secrets_delete", { slot: "ssh_key:pod1" });
   });
+
+  it("fails closed when normalizing non-VALID dataset verification states (DF9-01)", async () => {
+    invokeMock.mockResolvedValueOnce({
+      datasets: [
+        {
+          manifest_artifact_id: "m-valid",
+          manifest_content_hash: "sha256:111",
+          manifest_schema: "dataforge.m11.v1",
+          published_at: "2026-12-05T00:00:00Z",
+          verification_state: "VALID",
+        },
+        {
+          manifest_artifact_id: "m-unknown",
+          manifest_content_hash: "sha256:222",
+          manifest_schema: "dataforge.m11.v1",
+          published_at: "2026-12-05T00:00:00Z",
+          verification_state: "UNKNOWN",
+        },
+        {
+          manifest_artifact_id: "m-missing",
+          manifest_content_hash: "sha256:333",
+          manifest_schema: "dataforge.m11.v1",
+          published_at: "2026-12-05T00:00:00Z",
+        },
+      ],
+      counts: { datasets: 3, pairs: 0, vectors: 0, runs: 0 },
+      vectors: [],
+      runs: [],
+    });
+
+    const ov = await desktopIpc.studioOverview();
+    expect(ov.datasets.map((d) => [d.manifestArtifactId, d.verificationState])).toEqual([
+      ["m-valid", "VALID"],
+      ["m-unknown", "FAILED"],
+      ["m-missing", "FAILED"],
+    ]);
+  });
 });

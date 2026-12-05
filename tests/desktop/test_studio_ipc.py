@@ -560,9 +560,10 @@ def test_studio_ipc_weights_and_vector_inspect_edit(tmp_path: Path) -> None:
         adapter.close()
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_studio_runs_cancel_stops_active_subprocess_and_handles_terminal(tmp_path: Path) -> None:
     import sys
-    import time
+    import threading
 
     from dataforge.studio.models import StudioRunRecord, utc_now_iso
     from dataforge.studio.service import StudioService
@@ -636,16 +637,26 @@ def test_studio_runs_cancel_stops_active_subprocess_and_handles_terminal(tmp_pat
 
         # Active local subprocess cancellation via run_local_script + studio.runs.cancel
         from dataforge.studio.local import run_local_script
+        from dataforge.studio.telemetry import format_dataforge_event
+
+        started = threading.Event()
+        started_event = format_dataforge_event("started")
+        processes = []
 
         def _slow_local_runner(**kwargs):
+            def on_process_start(process):
+                kwargs["on_process_start"](process)
+                processes.append(process)
+
             return run_local_script(
-                script="import time\ntime.sleep(30)\n",
+                script=f"import time\nprint({started_event!r}, flush=True)\ntime.sleep(30)\n",
                 work_dir=kwargs["work_dir"],
                 uploads=(),
                 python_executable=sys.executable,
                 job_tag=kwargs["job_tag"],
                 cancel_event=kwargs.get("cancel_event"),
-                on_process_start=kwargs.get("on_process_start"),
+                on_process_start=on_process_start,
+                on_event=lambda _: started.set(),
                 timeout_s=30.0,
             )
 
@@ -658,7 +669,8 @@ def test_studio_runs_cancel_stops_active_subprocess_and_handles_terminal(tmp_pat
             async_mode=True,
         )
         live_run_id = bg_res["run"]["run_id"]
-        time.sleep(0.25)
+        assert started.wait(timeout=10), bg_service._load_run(live_run_id).to_dict()
+        assert processes[0].poll() is None
         cancelled = _send(
             adapter,
             uid,
@@ -667,12 +679,14 @@ def test_studio_runs_cancel_stops_active_subprocess_and_handles_terminal(tmp_pat
         )
         assert cancelled["already_terminal"] is False
         assert cancelled["run"]["status"] == "cancelled"
-        time.sleep(0.2)
+        assert bg_service.wait_for_background_jobs(timeout_s=10)
+        assert processes[0].poll() is not None
         assert bg_service._load_run(live_run_id).status == "cancelled"
     finally:
         adapter.close()
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_studio_ipc_colab_scratchpad_disconnect_and_notebook_export(tmp_path: Path) -> None:
     ws = tmp_path / "ws_colab"
     ws.mkdir()
@@ -848,6 +862,7 @@ def test_studio_compare_allows_empty_prompt_when_prompts_provided_and_partial_co
         adapter.close()
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_studio_ipc_local_mlx_configure_and_launch(tmp_path: Path) -> None:
     """Desktop IPC validates and executes execution_mode='local_mlx' end-to-end with 64 RPCs intact."""
     import sys

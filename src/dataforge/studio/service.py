@@ -17,6 +17,7 @@ import threading
 import time
 import zipfile
 from collections import OrderedDict
+from dataclasses import replace
 from uuid import uuid4
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -169,11 +170,11 @@ def _run_list_summary(path: Path) -> dict[str, Any]:
     """Reuse compact poll responses across short-lived Desktop service instances."""
     # Windows st_ctime_ns tracks creation time, so in-place rewrites with preserved size/mtime are undetectable.
     cacheable = sys.platform != "win32"
-    key = os.path.abspath(path)
-    before = path.stat()
-    identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
     payload: str | None = None
     if cacheable:
+        key = os.path.abspath(path)
+        before = path.stat()
+        identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
         with _RUN_SUMMARY_LOCK:
             cached = _RUN_SUMMARIES.get(key)
             if cached is not None and cached[0] == identity:
@@ -744,16 +745,12 @@ class StudioService:
             on_authorize_url=on_authorize_url,
             server_factory=server_factory,
         )
-        updated = ColabConfig(
+        updated = replace(
+            cfg,
             client_id=resolved_id,
-            default_spec=cfg.default_spec,
             execution_mode="colab_api",
             byo_account_only=True,
             keep_alive=False,
-            allow_gpu_fallback=cfg.allow_gpu_fallback,
-            local_python=cfg.local_python,
-            local_device=cfg.local_device,
-            idle_timeout_minutes=cfg.idle_timeout_minutes,
         )
         self._save_config(updated)
         return self.colab_status()
@@ -1227,12 +1224,11 @@ class StudioService:
             return {"runs": []}
         paths = sorted(self.runs_dir.glob("*.json"))
         # Read already-cached entries before misses so scans > _MAX_RUN_SUMMARIES do not thrash LRU.
-        with _RUN_SUMMARY_LOCK:
-            cached_keys = set(_RUN_SUMMARIES)
-        cached_paths = [p for p in paths if os.path.abspath(p) in cached_keys]
-        uncached_paths = [p for p in paths if os.path.abspath(p) not in cached_keys]
-        runs = [_run_list_summary(path) for path in cached_paths]
-        runs.extend(_run_list_summary(path) for path in uncached_paths)
+        if sys.platform != "win32":
+            with _RUN_SUMMARY_LOCK:
+                cached_keys = set(_RUN_SUMMARIES)
+            paths.sort(key=lambda path: os.path.abspath(path) not in cached_keys)
+        runs = [_run_list_summary(path) for path in paths]
         runs.sort(key=lambda item: item["updated_at"], reverse=True)
         return {"runs": runs}
 

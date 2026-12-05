@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import stat
 import struct
 import sys
 import zipfile
@@ -15,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from dataforge.artifacts.local import LocalArtifactStore
 from dataforge.security import paths, sandbox, secrets, supply_chain
 from dataforge.studio import local
 from dataforge.studio.compute import ColabComputeBackend, ComputeLaunchRequest
@@ -44,7 +44,8 @@ def test_ssh_upload_names_reject_windows_drives(name):
 
 def test_local_requires_kernel_filesystem_sandbox_by_default(tmp_path, monkeypatch):
     monkeypatch.delenv("DATAFORGE_SANDBOX_MODE", raising=False)
-    monkeypatch.setattr(sandbox.sys, "platform", "unsupported")
+    if os.name != "nt":
+        monkeypatch.setattr(sandbox.sys, "platform", "unsupported")
     monkeypatch.setattr(local, "_collect_local_cache_dirs", lambda: (tmp_path / "cache",) * 4)
     with pytest.raises(RuntimeError, match="sandbox is unavailable"):
         local.run_local_script(script="raise AssertionError('executed')", uploads=[], work_dir=tmp_path / "run", python_executable=sys.executable)
@@ -88,12 +89,37 @@ def test_local_collection_uses_work_handle_after_ancestor_swap(tmp_path, monkeyp
     assert (output / "model" if directory else output).read_bytes() == b"safe"
 
 
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX process groups require os.killpg")
 def test_terminate_worker_group_even_after_leader_exit(monkeypatch):
     calls = []
     monkeypatch.setattr(local.os, "killpg", lambda pid, sig: calls.append((pid, sig)))
     proc = SimpleNamespace(pid=23456, poll=lambda: 0, kill=lambda: pytest.fail("group kill required"))
     local.terminate_local_process_tree(proc)
     assert calls == [(23456, 9)]
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="Linux path-only directory handles")
+def test_artifact_store_can_traverse_ancestors_without_listing_access(tmp_path, monkeypatch):
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    original_open = os.open
+
+    def restricted_open(path, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY and not flags & os.O_PATH:
+            raise PermissionError("directory listings are forbidden")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(paths.os, "open", restricted_open)
+    writer = store.put_temp()
+    writer.write(b"safe")
+    writer.close()
+    ref = store.publish_atomic(writer, artifact_id="fixture")
+    with store.open(ref) as stream:
+        assert stream.read() == b"safe"
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(store.objects_dir, target_is_directory=True)
+    with pytest.raises(OSError):
+        paths.open_artifact_file(alias / store._path_for_id(ref.artifact_id).name)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="descriptor traversal requires POSIX")
@@ -359,6 +385,24 @@ def test_windows_snapshot_copies_files_and_rejects_junction_ancestors(tmp_path):
     finally:
         junction.rmdir()
     assert not (tmp_path / "forbidden").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows directory sharing semantics")
+def test_windows_local_artifact_root_stays_pinned_until_publication(tmp_path):
+    work = tmp_path / "work"
+    script = "from pathlib import Path\nPath('model').write_bytes(b'safe')\n"
+    event = format_dataforge_event("training_completed", adapter_zip_path="model")
+
+    def on_stage(stage):
+        if stage == "downloading_adapter":
+            with pytest.raises(PermissionError):
+                work.rename(tmp_path / "replacement")
+
+    result = local.run_local_script(script=f"{script}print({event!r})", uploads=[], work_dir=work,
+        python_executable=sys.executable, download_dir=tmp_path / "output", on_stage=on_stage,
+        sandbox_policy=sandbox.SandboxPolicy(tmp_path, mode="off"))
+    assert Path(result["downloaded_artifacts"]["adapter_zip_path"]).read_bytes() == b"safe"
+    work.rename(tmp_path / "replacement")
 
 
 @pytest.mark.parametrize("names", [("MODEL.json", "model.json"), ("é.json", "e\u0301.json")])

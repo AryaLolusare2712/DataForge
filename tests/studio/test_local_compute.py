@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -145,6 +146,7 @@ def test_probe_local_compute_rtx_2060_super_8gb_cuda_profile(
     assert "LISA=2" in tier_7b["note"]
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_run_local_script_streams_events_and_copies_artifacts(tmp_path: Path) -> None:
     work_dir = tmp_path / "work"
     dl_dir = tmp_path / "downloads"
@@ -181,6 +183,7 @@ def test_run_local_script_streams_events_and_copies_artifacts(tmp_path: Path) ->
     assert dl_zip.read_bytes() == b"ZIP_OK:hello_local"
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_run_local_script_collects_exported_hf_directory_without_zip(tmp_path: Path) -> None:
     work_dir = tmp_path / "work_dir"
     dl_dir = tmp_path / "downloads_dir"
@@ -210,6 +213,7 @@ def test_run_local_script_collects_exported_hf_directory_without_zip(tmp_path: P
     assert (exported / "model.safetensors").read_bytes() == b"SAFETENSORS"
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_run_local_script_rejects_traversal_nonzero_and_timeout(tmp_path: Path) -> None:
     with pytest.raises(StudioError, match="Unsafe path"):
         local_mod.run_local_script(
@@ -387,6 +391,7 @@ def test_rendered_local_scripts_include_cpu_chat_template_and_small_dataset_guar
     assert 'train_kwargs["use_cpu"] = True' in nllb_local
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_run_local_script_uses_non_sidecar_error_codes(tmp_path: Path) -> None:
     with pytest.raises(StudioError) as exc_exit:
         local_mod.run_local_script(
@@ -464,6 +469,7 @@ def test_probe_local_compute_apple_silicon_mlx_ready_and_missing(
     assert "mlx" in tier_7b["note"].lower()
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_run_local_script_local_mlx_sandbox_e2e_and_cancel(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -762,9 +768,16 @@ def test_new_directory_export_publishes_detached_snapshot(tmp_path):
     source.mkdir()
     weights = source / "model"
     weights.write_bytes(b"weights")
-    with weights.open("r+b") as worker_handle:
+    if os.name == "nt":
+        with weights.open("r+b"), pytest.raises(OSError, match="Cannot pin Windows artifact handle"):
+            _move_or_copy_dir_atomic(source, destination)
+        assert not destination.exists()
         _move_or_copy_dir_atomic(source, destination)
-        worker_handle.write(b"changed")
+        weights.write_bytes(b"changed")
+    else:
+        with weights.open("r+b") as worker_handle:
+            _move_or_copy_dir_atomic(source, destination)
+            worker_handle.write(b"changed")
     assert weights.read_bytes() == b"changed"
     assert (destination / "model").read_bytes() == b"weights"
 
