@@ -72,6 +72,12 @@ _REQUEST_METHODS = frozenset(
         "studio.eval.diff_runs",
         "studio.eval.run_rubric",
         "studio.eval.results.list",
+        "studio.recipes.list",
+        "studio.bundles.list",
+        "studio.bundles.get",
+        "studio.bundles.register_asset",
+        "studio.bundles.build",
+        "studio.vlm.finetune.launch",
         "studio.finetune.launch",
         "studio.steering.extract",
         "studio.steering.compare",
@@ -157,6 +163,12 @@ _PAYLOAD_KEYS = {
     "studio.eval.diff_runs": frozenset({"workspace", "run_ids"}),
     "studio.eval.run_rubric": frozenset({"workspace", "rubric"}),
     "studio.eval.results.list": frozenset({"workspace"}),
+    "studio.recipes.list": frozenset({"workspace"}),
+    "studio.bundles.list": frozenset({"workspace"}),
+    "studio.bundles.get": frozenset({"workspace", "bundle_id"}),
+    "studio.bundles.register_asset": frozenset({"workspace", "source_path", "media_type"}),
+    "studio.bundles.build": frozenset({"workspace", "modality", "samples"}),
+    "studio.vlm.finetune.launch": frozenset({"workspace", "bundle_id", "base_model"}),
     "studio.finetune.launch": frozenset(
         {
             "workspace",
@@ -243,6 +255,30 @@ _OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
         "suite_name", "run_id", "adapter_path", "samples", "execution_mode", "runtime_spec",
     }),
     "studio.eval.results.list": frozenset({"limit", "run_id"}),
+    "studio.recipes.list": frozenset(),
+    "studio.bundles.list": frozenset({"modality", "limit"}),
+    "studio.bundles.get": frozenset({"verify"}),
+    "studio.bundles.register_asset": frozenset({"metadata", "rights", "parent_digest", "transform_fingerprint"}),
+    "studio.bundles.build": frozenset({"shard_size"}),
+    "studio.vlm.finetune.launch": frozenset(
+        {
+            "output_name",
+            "epochs",
+            "lora_r",
+            "lora_alpha",
+            "learning_rate",
+            "batch_size",
+            "max_seq_length",
+            "min_pixels",
+            "max_pixels",
+            "load_in_4bit",
+            "model_revision",
+            "execution_mode",
+            "runtime_spec",
+            "allow_unsloth_lgpl",
+            "async_mode",
+        }
+    ),
     "studio.steering.compare": frozenset({"prompts"}),
     "studio.adapter.compare": frozenset({"prompts"}),
     "studio.model.export": frozenset({"run_id", "vector_id", "output_name"}),
@@ -474,6 +510,64 @@ def _validate_studio_phase_one(method: str, payload: dict[str, object]) -> None:
         raise ProtocolFault("DF618") from None
 
 
+def _validate_studio_multimodal(method: str, payload: dict[str, object]) -> None:
+    from dataforge.security.supply_chain import validate_hf_revision
+    from dataforge.studio.models import StudioError, has_parent_traversal
+
+    try:
+        if method == "studio.bundles.register_asset":
+            source_path = str(payload.get("source_path") or "")
+            if has_parent_traversal(source_path):
+                raise ProtocolFault("DF618")
+            for json_key in ("metadata", "rights"):
+                raw_json = str(payload.get(json_key) or "").strip()
+                if raw_json:
+                    parsed = parse_studio_json(raw_json)
+                    if not isinstance(parsed, dict):
+                        raise ProtocolFault("DF618")
+        elif method == "studio.bundles.build":
+            modality = str(payload.get("modality") or "")
+            if modality not in {"text", "vlm", "audio_stt"}:
+                raise ProtocolFault("DF618")
+            samples = parse_studio_json(payload["samples"])
+            if not isinstance(samples, list) or not samples or not all(isinstance(s, dict) for s in samples):
+                raise ProtocolFault("DF618")
+            if raw_shard := str(payload.get("shard_size") or "").strip():
+                if not 1 <= _decimal_int(raw_shard, 7):
+                    raise ProtocolFault("DF618")
+        elif method == "studio.bundles.list":
+            modality = str(payload.get("modality") or "").strip()
+            if modality and modality not in {"text", "vlm", "audio_stt"}:
+                raise ProtocolFault("DF618")
+        elif method == "studio.bundles.get":
+            verify = str(payload.get("verify") or "")
+            if verify and verify not in {"true", "false"}:
+                raise ProtocolFault("DF618")
+        elif method == "studio.vlm.finetune.launch":
+            if output_name := str(payload.get("output_name") or "").strip():
+                if len(output_name) > 128 or has_parent_traversal(output_name) or "/" in output_name or "\\" in output_name:
+                    raise ProtocolFault("DF618")
+            if raw_rev := str(payload.get("model_revision") or "").strip():
+                validate_hf_revision(raw_rev, required=False)
+            for flag_key in ("load_in_4bit", "allow_unsloth_lgpl", "async_mode"):
+                flag_val = str(payload.get(flag_key) or "")
+                if flag_val and flag_val not in {"true", "false"}:
+                    raise ProtocolFault("DF618")
+            int_bounds = {
+                "lora_alpha": (1, 1024),
+                "batch_size": (1, 128),
+                "max_seq_length": (128, 131_072),
+                "min_pixels": (256, 16_777_216),
+                "max_pixels": (256, 16_777_216),
+            }
+            for int_key, (low, high) in int_bounds.items():
+                if raw_val := str(payload.get(int_key) or "").strip():
+                    if not (low <= _decimal_int(raw_val, 8) <= high):
+                        raise ProtocolFault("DF618")
+    except StudioError:
+        raise ProtocolFault("DF618") from None
+
+
 def parse_request(payload: bytes) -> DesktopRequest:
     value = decode_payload(payload)
     if value.get("protocol") != PROTOCOL_VERSION:
@@ -550,6 +644,9 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 method in {
                     "studio.pairs.export_preference", "studio.eval.diff_runs",
                     "studio.eval.run_rubric", "studio.eval.results.list",
+                    "studio.bundles.list", "studio.bundles.get",
+                    "studio.bundles.register_asset", "studio.bundles.build",
+                    "studio.vlm.finetune.launch",
                 }
                 and key in optional_keys and key != "limit"
             )
@@ -632,7 +729,7 @@ def parse_request(payload: bytes) -> DesktopRequest:
         if key == "suffix" and (len(item) > 12 or not item.startswith(".")):
             raise ProtocolFault("DF618")
         if key == "limit":
-            if method == "studio.eval.results.list":
+            if method in {"studio.eval.results.list", "studio.bundles.list"}:
                 if not 1 <= _decimal_int(item, 3) <= 200:
                     raise ProtocolFault("DF618")
             elif _decimal_int(item, 2) > (50 if method == "dataset.page" else 20):
@@ -722,9 +819,9 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 raise ProtocolFault("DF618")
             if method == "studio.weights.stream_bake" and key == "mode" and item not in {"orthogonalize", "bias_shift", "layer_scale"}:
                 raise ProtocolFault("DF618")
-            if key == "epochs" and (item or method != "studio.notebook.export") and (not item.isdecimal() or not 1 <= _decimal_int(item, 2) <= 20):
+            if key == "epochs" and (item or method not in {"studio.notebook.export", "studio.vlm.finetune.launch"}) and (not item.isdecimal() or not 1 <= _decimal_int(item, 2) <= 20):
                 raise ProtocolFault("DF618")
-            if key == "lora_r" and (item or method != "studio.notebook.export") and (not item.isdecimal() or _decimal_int(item, 3) not in {4, 8, 16, 32, 64, 128}):
+            if key == "lora_r" and (item or method not in {"studio.notebook.export", "studio.vlm.finetune.launch"}) and (not item.isdecimal() or _decimal_int(item, 3) not in {4, 8, 16, 32, 64, 128}):
                 raise ProtocolFault("DF618")
             if key in {"learning_rate", "layer_fraction", "alpha", "global_scale", "scale", "layer_scale"} and item:
                 try:
@@ -793,6 +890,14 @@ def parse_request(payload: bytes) -> DesktopRequest:
         "studio.eval.diff_runs", "studio.eval.run_rubric",
     }:
         _validate_studio_phase_one(method, request_payload)
+    if method in {
+        "studio.bundles.list",
+        "studio.bundles.get",
+        "studio.bundles.register_asset",
+        "studio.bundles.build",
+        "studio.vlm.finetune.launch",
+    }:
+        _validate_studio_multimodal(method, request_payload)
     return DesktopRequest(request_id, method, request_payload)
 
 

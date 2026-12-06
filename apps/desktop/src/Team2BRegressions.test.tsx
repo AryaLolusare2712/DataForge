@@ -191,7 +191,8 @@ describe("Team 2B dataset and search races", () => {
       return fallback(c, p);
     });
     render(<SearchPage ready />);
-    fireEvent.click(await screen.findByRole("button", { name: "More datasets" }));
+    await screen.findByRole("option", { name: /a/ });
+    fireEvent.click(screen.getByRole("button", { name: "More datasets" }));
     await screen.findByRole("alert");
     expect(screen.getByRole("button", { name: "Previous datasets" })).toBeDisabled();
     fail = false;

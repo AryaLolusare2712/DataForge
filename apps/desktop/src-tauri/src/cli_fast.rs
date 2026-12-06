@@ -33,23 +33,24 @@ pub struct CliInstallStatus {
 }
 
 #[derive(Clone)]
-struct CliGlobalOpts {
-    json_output: bool,
-    compact: bool,
-    no_follow: bool,
-    headless: bool,
-    launch: bool,
-    workspace: Option<String>,
-    actor: String,
-    fields: Vec<String>,
-    limit: Option<usize>,
-    max_bytes: Option<usize>,
-    summary: bool,
-    dry_run: bool,
-    yes: bool,
-    wait: bool,
-    interval_ms: u64,
-    timeout_s: Option<u64>,
+pub(crate) struct CliGlobalOpts {
+    pub(crate) json_output: bool,
+    pub(crate) compact: bool,
+    pub(crate) no_follow: bool,
+    pub(crate) headless: bool,
+    pub(crate) launch: bool,
+    pub(crate) workspace: Option<String>,
+    pub(crate) actor: String,
+    pub(crate) actor_explicit: bool,
+    pub(crate) fields: Vec<String>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) max_bytes: Option<usize>,
+    pub(crate) summary: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) yes: bool,
+    pub(crate) wait: bool,
+    pub(crate) interval_ms: u64,
+    pub(crate) timeout_s: Option<u64>,
 }
 
 impl Default for CliGlobalOpts {
@@ -67,6 +68,7 @@ impl Default for CliGlobalOpts {
             launch: false,
             workspace: None,
             actor,
+            actor_explicit: false,
             fields: Vec::new(),
             limit: None,
             max_bytes: None,
@@ -218,6 +220,7 @@ fn run_cli_args(raw_args: &[String]) -> i32 {
         "watch" | "w" => handle_watch(&opts),
         "batch" | "b" => handle_batch(args, &opts),
         "rpc" => handle_rpc(args, &opts),
+        "mcp" => crate::mcp::run_mcp_cli(args, &opts),
         _ => match build_command_dispatch(cmd, args, &opts) {
             Ok(DispatchPlan::LiveOp { op, payload }) => execute_live_op(&opts, &op, payload),
             Ok(DispatchPlan::Rpc { method, payload }) => execute_rpc(&opts, &method, payload),
@@ -246,7 +249,7 @@ fn parse_fields_arg(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_positive_usize(raw: &str, flag: &str, min_val: usize) -> Result<usize, String> {
+pub(crate) fn parse_positive_usize(raw: &str, flag: &str, min_val: usize) -> Result<usize, String> {
     let val: usize = raw
         .trim()
         .parse()
@@ -332,6 +335,7 @@ fn parse_global_opts(raw_args: &[String]) -> Result<(CliGlobalOpts, Vec<String>)
                     return Err("--actor requires a name".to_owned());
                 };
                 opts.actor = val.clone();
+                opts.actor_explicit = true;
             }
             "--fields" => {
                 i += 1;
@@ -376,7 +380,7 @@ fn parse_global_opts(raw_args: &[String]) -> Result<(CliGlobalOpts, Vec<String>)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WaitKind {
+pub(crate) enum WaitKind {
     Job,
     StudioRun,
     PluginInstall,
@@ -393,7 +397,7 @@ impl WaitKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum WaitOutcome {
+pub(crate) enum WaitOutcome {
     Pending(String),
     Done { exit_code: i32, status: String },
 }
@@ -432,7 +436,7 @@ fn classify_job_state(state: &str) -> WaitOutcome {
     }
 }
 
-fn classify_studio_run_status(status: &str) -> WaitOutcome {
+pub(crate) fn classify_studio_run_status(status: &str) -> WaitOutcome {
     let norm = status.trim().to_ascii_lowercase();
     match norm.as_str() {
         "completed" | "succeeded" | "ready_for_colab_notebook" | "pending_colab_execution" => {
@@ -456,7 +460,7 @@ fn classify_plugin_install_state(state: &str) -> WaitOutcome {
     }
 }
 
-fn wait_poll_request(kind: WaitKind, id: &str, workspace: Option<&str>) -> (&'static str, Value) {
+pub(crate) fn wait_poll_request(kind: WaitKind, id: &str, workspace: Option<&str>) -> (&'static str, Value) {
     let mut obj = Map::new();
     if let Some(ws) = workspace.filter(|s| !s.trim().is_empty()) {
         if !matches!(kind, WaitKind::PluginInstall) {
@@ -476,7 +480,7 @@ fn wait_poll_request(kind: WaitKind, id: &str, workspace: Option<&str>) -> (&'st
     }
 }
 
-fn evaluate_wait_poll(
+pub(crate) fn evaluate_wait_poll(
     kind: WaitKind,
     id: &str,
     response: &Value,
@@ -554,7 +558,7 @@ fn extract_wait_target(method: &str, result: &Value) -> Option<(WaitKind, String
     }
 }
 
-fn maybe_inject_workspace(method: &str, payload: &mut Value, workspace: Option<&str>) {
+pub(crate) fn maybe_inject_workspace(method: &str, payload: &mut Value, workspace: Option<&str>) {
     let Some(ws) = workspace.filter(|s| !s.trim().is_empty()) else {
         return;
     };
@@ -2095,7 +2099,7 @@ fn execute_live_op(opts: &CliGlobalOpts, op: &str, mut payload: Value) -> i32 {
     }
 }
 
-fn call_rpc_value(
+pub(crate) fn call_rpc_value(
     opts: &CliGlobalOpts,
     method: &str,
     payload: Value,
@@ -2127,7 +2131,7 @@ fn live_socket_error(operation: &str, error: std::io::Error) -> ErrorDetail {
     }
 }
 
-fn call_rpc_value_until(
+pub(crate) fn call_rpc_value_until(
     opts: &CliGlobalOpts, method: &str, payload: Value,
     follow_override: Option<bool>, allow_launch: bool, deadline: Instant,
 ) -> Result<Value, ErrorDetail> {
@@ -2320,7 +2324,7 @@ fn execute_rpc(opts: &CliGlobalOpts, method: &str, payload: Value) -> i32 {
     }
 }
 
-struct LiveConn {
+pub(crate) struct LiveConn {
     stream: TcpStream,
     token: String,
     deadline: Instant,
@@ -2373,7 +2377,7 @@ impl LiveConn {
         Self::connect_until(opts, allow_launch, Instant::now() + Duration::from_secs(opts.timeout_s.unwrap_or(910)))
     }
 
-    fn connect_until(opts: &CliGlobalOpts, allow_launch: bool, deadline: Instant) -> Result<Self, ErrorDetail> {
+    pub(crate) fn connect_until(opts: &CliGlobalOpts, allow_launch: bool, deadline: Instant) -> Result<Self, ErrorDetail> {
         deadline_remaining(deadline)?;
         if let Ok(conn) = Self::try_connect_until(deadline) {
             return Ok(conn);
@@ -2429,7 +2433,7 @@ impl LiveConn {
         })
     }
 
-    fn request(&mut self, op: &str, payload: Value) -> Result<Value, ErrorDetail> {
+    pub(crate) fn request(&mut self, op: &str, payload: Value) -> Result<Value, ErrorDetail> {
         let req = LiveRequest {
             id: Uuid::new_v4().to_string(),
             op,
@@ -2569,6 +2573,7 @@ fn validate_headless_submission(method: &str) -> Result<(), ErrorDetail> {
             | "plugin.repository.install"
             | "plugin.capability.install"
             | "studio.finetune.launch"
+            | "studio.vlm.finetune.launch"
     ) {
         return Err(ErrorDetail {
             code: "DF_HEADLESS_ASYNC_UNSUPPORTED".to_owned(),
@@ -2848,6 +2853,7 @@ _dataforge() {
     'plugin:Inspect, install, trust, configure, and remove plugins'
     'rpc:Call any raw DataForge sidecar RPC method'
     'batch:Run multiple ops/RPCs in a single round-trip'
+    'mcp:Run DataForge MCP stdio server or print client config'
     'watch:Stream real-time agent sync events as NDJSON'
     'schema:Print machine-readable commands and RPC schema JSON'
     'agent-brief:Print compact AI agent quick-reference'
@@ -2906,6 +2912,9 @@ _dataforge() {
         plugin|plugins)
           _values 'subcommand' ls dev invoke repo-inspect repo-install cap-install install-status install-wait cap-path trust enable disable rm
           ;;
+        mcp)
+          _values 'option' --headless --launch --workspace --actor --no-follow --max-bytes --timeout --print-config --help
+          ;;
         completions)
           _values 'shell' zsh bash fish
           ;;
@@ -2922,7 +2931,7 @@ pub fn bash_completions() -> &'static str {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ $COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "status st ws go ui gpu src job ds rev find exp studio secrets eval diag plugin rpc batch watch schema agent-brief install-cli completions --json --compact --fields --limit --max-bytes --summary --dry-run --yes --wait --interval-ms --timeout --ws --actor --no-follow --headless --launch" -- "$cur") )
+    COMPREPLY=( $(compgen -W "status st ws go ui gpu src job ds rev find exp studio secrets eval diag plugin rpc batch mcp watch schema agent-brief install-cli completions --json --compact --fields --limit --max-bytes --summary --dry-run --yes --wait --interval-ms --timeout --ws --actor --no-follow --headless --launch" -- "$cur") )
     return 0
   fi
   case "$prev" in
@@ -2950,6 +2959,12 @@ pub fn bash_completions() -> &'static str {
     plugin|plugins)
       COMPREPLY=( $(compgen -W "ls dev invoke repo-inspect repo-install cap-install install-status install-wait cap-path trust enable disable rm" -- "$cur") )
       ;;
+    mcp)
+      COMPREPLY=( $(compgen -W "--headless --launch --workspace --actor --no-follow --max-bytes --timeout --print-config --help" -- "$cur") )
+      ;;
+    --print-config)
+      COMPREPLY=( $(compgen -W "claude cursor vscode antigravity codex" -- "$cur") )
+      ;;
     completions)
       COMPREPLY=( $(compgen -W "zsh bash fish" -- "$cur") )
       ;;
@@ -2960,7 +2975,7 @@ complete -F _dataforge_complete dataforge dforge dataforge-cli
 }
 
 pub fn fish_completions() -> &'static str {
-    r#"set -l df_cmds status st ws go ui gpu src job ds rev find exp studio secrets eval diag plugin rpc batch watch schema agent-brief install-cli completions
+    r#"set -l df_cmds status st ws go ui gpu src job ds rev find exp studio secrets eval diag plugin rpc batch mcp watch schema agent-brief install-cli completions
 for bin in dataforge dforge dataforge-cli
   complete -c $bin -f -n "not __fish_seen_subcommand_from $df_cmds" -a "$df_cmds"
   complete -c $bin -f -n "__fish_seen_subcommand_from go" -a "home sources jobs datasets review search export studio eval diagnostics settings"
@@ -2971,6 +2986,7 @@ for bin in dataforge dforge dataforge-cli
   complete -c $bin -f -n "__fish_seen_subcommand_from eval" -a "runs wait steer adapter export weights vector"
   complete -c $bin -f -n "__fish_seen_subcommand_from diag doctor" -a "status doctor verify fix"
   complete -c $bin -f -n "__fish_seen_subcommand_from plugin plugins" -a "ls dev invoke repo-inspect repo-install cap-install install-status install-wait cap-path trust enable disable rm"
+  complete -c $bin -f -n "__fish_seen_subcommand_from mcp" -a "--headless --launch --workspace --actor --no-follow --max-bytes --timeout --print-config --help"
   complete -c $bin -f -n "__fish_seen_subcommand_from completions" -a "zsh bash fish"
 end
 "#
@@ -3011,14 +3027,30 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
-fn resolve_abs_path_str(raw: &str) -> String {
+pub(crate) fn resolve_abs_path_str(raw: &str) -> String {
     let p = Path::new(raw);
     if p.is_absolute() {
         return p.display().to_string();
     }
-    std::env::current_dir()
-        .map(|cwd| cwd.join(p).display().to_string())
-        .unwrap_or_else(|_| raw.to_owned())
+    let Ok(cwd) = std::env::current_dir() else {
+        return raw.to_owned();
+    };
+    let mut clean = PathBuf::new();
+    for comp in cwd.join(p).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    clean.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    clean.pop();
+                }
+            }
+            other => clean.push(other),
+        }
+    }
+    clean.display().to_string()
 }
 
 fn summarize_preview_item(item: &Value) -> Value {
@@ -3389,6 +3421,8 @@ DATA, STUDIO, EVAL & PLUGIN SHORTCUTS:
   plugin ls|dev|invoke|repo-inspect|repo-install|cap-install|install-status|install-wait|cap-path|trust|enable|disable|rm
   rpc <METHOD> [JSON|-] Execute any of 77 sidecar methods directly
   batch | b [--file F]  Execute multiple ops/RPCs in 1 round-trip (JSON array or NDJSON)
+  mcp [--headless] [--launch] [--workspace PATH] [--print-config]
+                        Run DataForge MCP server over stdio (or print client config)
   install-cli           Create dataforge & dforge launchers in ~/.local/bin
   completions <SHELL>   Print zsh | bash | fish completions"
     )

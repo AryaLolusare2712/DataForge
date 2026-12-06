@@ -270,9 +270,13 @@ def test_probe_ssh_remote_sanitizes_env_and_parses_gpu_readiness(
     monkeypatch.setenv("HF_TOKEN", "hf_super_secret_token_abc123")
 
     captured_env: dict[str, str] = {}
+    captured_cmd: list[str] = []
+    captured_input: list[str | None] = []
 
     def _fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         captured_env.update(kwargs.get("env") or {})
+        captured_cmd[:] = list(cmd)
+        captured_input.append(kwargs.get("input"))
         payload = {
             "remote_os": "Linux",
             "python_version": "3.11.9",
@@ -299,6 +303,9 @@ def test_probe_ssh_remote_sanitizes_env_and_parses_gpu_readiness(
     assert report["steering_ready"] is True
     assert "SSH_AUTH_SOCK" not in captured_env
     assert "HF_TOKEN" not in captured_env
+    assert captured_cmd[-1].endswith(" -")
+    assert " -c " not in captured_cmd[-1]
+    assert captured_input and "cuda_available" in str(captured_input[0])
 
     def _fail_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(

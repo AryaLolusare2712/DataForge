@@ -15,6 +15,8 @@ paths = [
     '''^apps/desktop/src-tauri/src/secrets\.rs$''',
     '''^apps/desktop/src-tauri/src/lib\.rs$''',
     '''^apps/desktop/src-tauri/src/live_ipc\.rs$''',
+    '''^apps/desktop/src-tauri/src/mcp\.rs$''',
+    '''^tests/studio/test_eval_lab\.py$''',
 ]
 regexes = [
     '''ya29\.super-secret-token-value''',

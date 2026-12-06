@@ -35,7 +35,7 @@ from .local import StudioRunCancelled, terminate_local_process_tree
 from .models import SshHostConfig, SshHostKeyPolicy, StudioError, require_text
 from .telemetry import append_telemetry_event, consume_dataforge_event_lines, extract_emitted_artifact_targets
 
-_REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9_./~+-]{1,512}$")
+_REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9_.:/\\~+-]{1,512}$")
 _UNSAFE_REMOTE_DIR_RE = re.compile(r"[\x00\r\n;|&$`'\"\\]")
 _MAX_STDIO_TAIL_CHARS = 64 * 1024
 _SHA256_STREAM_CHUNK_BYTES = 1024 * 1024
@@ -257,6 +257,8 @@ def _remote_shell_expr(remote_path: str) -> str:
 def _remote_python_expr(remote_python: str) -> str:
     if remote_python.startswith("~/"):
         return f'"$HOME"/{shlex.quote(remote_python[2:])}'
+    if _REMOTE_PYTHON_RE.fullmatch(remote_python) and not remote_python.startswith("~"):
+        return remote_python
     return shlex.quote(remote_python)
 
 
@@ -266,6 +268,10 @@ def _is_under_posix_dir(candidate: str, root: str) -> bool:
     return norm_cand == norm_root or norm_cand.startswith(norm_root.rstrip("/") + "/")
 
 
+def _is_windows_drive_path(path: str) -> bool:
+    return bool(re.match(r"^[A-Za-z]:[/\\]", path))
+
+
 def _resolve_remote_artifact_path(
     remote_job_dir: str,
     emitted_path: str,
@@ -273,6 +279,11 @@ def _resolve_remote_artifact_path(
     resolved_remote_job_dir: str | None = None,
 ) -> str:
     raw = str(emitted_path or "").strip()
+    is_win = _is_windows_drive_path(raw) or (
+        resolved_remote_job_dir is not None and _is_windows_drive_path(resolved_remote_job_dir)
+    )
+    if is_win and "\\" in raw:
+        raw = raw.replace("\\", "/")
     if not raw or "\x00" in raw or "\r" in raw or "\n" in raw or "\\" in raw:
         raise StudioError("DF099", f"Invalid emitted remote artifact path: {emitted_path!r}")
     raw_parts = raw.split("/")
@@ -286,6 +297,15 @@ def _resolve_remote_artifact_path(
         norm_raw = f"~/{norm_rel}"
         if remote_job_dir.startswith("~/"):
             if not _is_under_posix_dir(norm_raw, remote_job_dir):
+                raise StudioError("DF099", f"Emitted artifact path outside remote job dir: {emitted_path!r}")
+            return norm_raw
+        raise StudioError("DF099", f"Emitted artifact path outside remote job dir: {emitted_path!r}")
+
+    if _is_windows_drive_path(raw):
+        norm_raw = posixpath.normpath(raw)
+        if resolved_remote_job_dir and _is_windows_drive_path(resolved_remote_job_dir):
+            norm_root = posixpath.normpath(resolved_remote_job_dir.replace("\\", "/"))
+            if not _is_under_posix_dir(norm_raw.lower(), norm_root.lower()):
                 raise StudioError("DF099", f"Emitted artifact path outside remote job dir: {emitted_path!r}")
             return norm_raw
         raise StudioError("DF099", f"Emitted artifact path outside remote job dir: {emitted_path!r}")
@@ -310,7 +330,10 @@ def _resolve_remote_artifact_path(
     norm_rel = posixpath.normpath(raw)
     if norm_rel in {".", ".."} or norm_rel.startswith("../"):
         raise StudioError("DF099", f"Emitted artifact path outside remote job dir: {emitted_path!r}")
-    base = resolved_remote_job_dir if (resolved_remote_job_dir and resolved_remote_job_dir.startswith("/")) else remote_job_dir
+    if resolved_remote_job_dir and (resolved_remote_job_dir.startswith("/") or _is_windows_drive_path(resolved_remote_job_dir)):
+        base = resolved_remote_job_dir.replace("\\", "/")
+    else:
+        base = remote_job_dir
     return posixpath.join(base.rstrip("/"), norm_rel)
 
 
@@ -389,11 +412,11 @@ def probe_ssh_remote(
                 ssh_bin=resolved_ssh,
                 connect_timeout=max(2, int(min(timeout_s, 30))),
             )
-            remote_cmd = f"{_remote_python_expr(host.remote_python)} -c {shlex.quote(_REMOTE_PROBE_SCRIPT)}"
+            remote_cmd = f"{_remote_python_expr(host.remote_python)} -"
             cmd.append(remote_cmd)
             proc = runner(
                 cmd,
-                stdin=subprocess.DEVNULL,
+                input=_REMOTE_PROBE_SCRIPT,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -462,15 +485,27 @@ def _best_effort_remote_kill(
     remote_job_dir: str,
     env: Mapping[str, str],
     run_cmd: Callable[..., subprocess.CompletedProcess[str]],
+    remote_os: str = "",
 ) -> None:
-    pid_expr = f"{_remote_shell_expr(remote_job_dir)}/.df_pid"
-    kill_script = f"if [ -f {pid_expr} ]; then kill -TERM $(cat {pid_expr}) 2>/dev/null || true; fi"
     cmd = build_ssh_base_args(host, key_path=key_path, ssh_bin=ssh_bin, connect_timeout=5)
-    cmd.append(kill_script)
+    run_input: str | None = None
+    if remote_os == "Windows":
+        cmd.append(f"{_remote_python_expr(host.remote_python)} -")
+        run_input = (
+            "import os, pathlib, subprocess\n"
+            f"p = pathlib.Path(os.path.expanduser({remote_job_dir!r})) / '.df_pid'\n"
+            "if p.is_file():\n"
+            "    pid = p.read_text(encoding='utf-8', errors='ignore').strip()\n"
+            "    if pid.isdigit():\n"
+            "        subprocess.run(['taskkill', '/T', '/F', '/PID', pid], capture_output=True, check=False)\n"
+        )
+    else:
+        pid_expr = f"{_remote_shell_expr(remote_job_dir)}/.df_pid"
+        cmd.append(f"if [ -f {pid_expr} ]; then kill -TERM $(cat {pid_expr}) 2>/dev/null || true; fi")
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         run_cmd(
             cmd,
-            stdin=subprocess.DEVNULL,
+            **({"input": run_input} if run_input is not None else {"stdin": subprocess.DEVNULL}),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -524,11 +559,17 @@ def run_ssh_script(
             raise StudioRunCancelled("Cancelled by user")
 
         dir_expr = _remote_shell_expr(remote_job_dir)
+        mkdir_script = (
+            "import json, os, pathlib, platform\n"
+            f"p = pathlib.Path(os.path.expanduser({remote_job_dir!r})).resolve()\n"
+            "p.mkdir(parents=True, exist_ok=True)\n"
+            'print(json.dumps({"cwd": p.as_posix(), "os": platform.system()}))\n'
+        )
         mkdir_cmd = build_ssh_base_args(host, key_path=key_path, ssh_bin=resolved_ssh)
-        mkdir_cmd.append(f"mkdir -p {dir_expr} && cd {dir_expr} && pwd")
+        mkdir_cmd.append(f"{_remote_python_expr(host.remote_python)} -")
         mkdir_proc = run_cmd(
             mkdir_cmd,
-            stdin=subprocess.DEVNULL,
+            input=mkdir_script,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -540,8 +581,20 @@ def run_ssh_script(
         if mkdir_proc.returncode != 0:
             err_msg = redact_secret_text((mkdir_proc.stderr or mkdir_proc.stdout or "").strip())
             raise StudioError("DF099", err_msg[:400] or f"SSH mkdir failed (rc={mkdir_proc.returncode})")
-        pwd_lines = [line.strip() for line in (mkdir_proc.stdout or "").splitlines() if line.strip().startswith("/")]
-        resolved_remote_job_dir = posixpath.normpath(pwd_lines[-1]) if pwd_lines else None
+        resolved_remote_job_dir: str | None = None
+        remote_os = ""
+        for line in reversed((mkdir_proc.stdout or "").splitlines()):
+            sline = line.strip()
+            if sline.startswith("{"):
+                with contextlib.suppress(json.JSONDecodeError):
+                    meta = json.loads(sline)
+                    if isinstance(meta, Mapping) and meta.get("cwd"):
+                        resolved_remote_job_dir = str(meta["cwd"])
+                        remote_os = str(meta.get("os") or "")
+                        break
+        if resolved_remote_job_dir is None:
+            pwd_lines = [line.strip() for line in (mkdir_proc.stdout or "").splitlines() if line.strip().startswith("/")]
+            resolved_remote_job_dir = posixpath.normpath(pwd_lines[-1]) if pwd_lines else None
 
         if on_stage is not None:
             on_stage("uploading_dataset")
@@ -571,12 +624,17 @@ def run_ssh_script(
 
             subdirs = sorted({posixpath.dirname(rel) for _lf, rel in staged_items if "/" in rel})
             if subdirs:
-                sub_exprs = " ".join(_remote_shell_expr(f"{remote_job_dir}/{sub}") for sub in subdirs)
+                sub_targets = [f"{remote_job_dir}/{sub}" for sub in subdirs]
+                sub_script = (
+                    "import os, pathlib\n"
+                    f"for d in {sub_targets!r}:\n"
+                    "    pathlib.Path(os.path.expanduser(d)).mkdir(parents=True, exist_ok=True)\n"
+                )
                 sub_cmd = build_ssh_base_args(host, key_path=key_path, ssh_bin=resolved_ssh)
-                sub_cmd.append(f"mkdir -p {sub_exprs}")
+                sub_cmd.append(f"{_remote_python_expr(host.remote_python)} -")
                 sub_proc = run_cmd(
                     sub_cmd,
-                    stdin=subprocess.DEVNULL,
+                    input=sub_script,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -589,9 +647,10 @@ def run_ssh_script(
                     err_msg = redact_secret_text((sub_proc.stderr or sub_proc.stdout or "").strip())
                     raise StudioError("DF099", err_msg[:400] or "SSH upload directory setup failed")
 
+            scp_base_dir = remote_job_dir[2:] if (remote_os == "Windows" and remote_job_dir.startswith("~/")) else remote_job_dir
             for local_file, rel in staged_items:
                 scp_cmd = build_scp_base_args(host, key_path=key_path, scp_bin=resolved_scp)
-                scp_cmd.extend([str(local_file), f"{host.username}@{host.hostname}:{remote_job_dir}/{rel}"])
+                scp_cmd.extend([str(local_file), f"{host.username}@{host.hostname}:{scp_base_dir}/{rel}"])
                 up_proc = run_cmd(
                     scp_cmd,
                     stdin=subprocess.DEVNULL,
@@ -613,10 +672,19 @@ def run_ssh_script(
         if on_stage is not None:
             on_stage("running_training")
 
-        remote_exec_cmd = (
-            f"cd {dir_expr} && printf '%s\\n' \"$$\" > .df_pid && "
-            f"PYTHONUNBUFFERED=1 exec {_remote_python_expr(host.remote_python)} {shlex.quote(script_filename)}"
-        )
+        if remote_os == "Windows" and resolved_remote_job_dir:
+            win_job_dir = resolved_remote_job_dir.replace("/", "\\")
+            remote_exec_cmd = (
+                f'cd /d "{win_job_dir}" && '
+                f'{_remote_python_expr(host.remote_python)} -u -X utf8 -c '
+                f'"import os,runpy;open(\'.df_pid\',\'w\').write(str(os.getpid())+\'\\n\');'
+                f'runpy.run_path({script_filename!r},run_name=\'__main__\')"'
+            )
+        else:
+            remote_exec_cmd = (
+                f"cd {dir_expr} && printf '%s\\n' \"$$\" > .df_pid && "
+                f"PYTHONUNBUFFERED=1 exec {_remote_python_expr(host.remote_python)} {shlex.quote(script_filename)}"
+            )
         ssh_exec_cmd = build_ssh_base_args(host, key_path=key_path, ssh_bin=resolved_ssh)
         ssh_exec_cmd.append(remote_exec_cmd)
 
@@ -699,6 +767,7 @@ def run_ssh_script(
                         _best_effort_remote_kill(
                             host, key_path=key_path, ssh_bin=resolved_ssh,
                             remote_job_dir=remote_job_dir, env=env, run_cmd=run_cmd,
+                            remote_os=remote_os,
                         )
                 finally:
                     terminate_local_process_tree(proc)
@@ -722,6 +791,7 @@ def run_ssh_script(
                 remote_job_dir=remote_job_dir,
                 env=env,
                 run_cmd=run_cmd,
+                remote_os=remote_os,
             )
             raise StudioRunCancelled("Cancelled by user")
         if timed_out.is_set():
@@ -732,6 +802,7 @@ def run_ssh_script(
                 remote_job_dir=remote_job_dir,
                 env=env,
                 run_cmd=run_cmd,
+                remote_os=remote_os,
             )
             raise StudioError("DF626", f"SSH remote compute run timed out after {int(timeout_s)}s")
         if returncode != 0:
@@ -1032,6 +1103,42 @@ def secrets_delete_payload(
     }
 
 
+def stage_bundle_over_ssh(
+    host: SshHostConfig,
+    *,
+    vault: WorkspaceSecretVault,
+    bundle_store: Any,
+    bundle_id: str,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[Any], None] | None = None,
+    ssh_bin: str | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+):
+    """Stream a verified multimodal bundle into remote staging using resumable SHA-256 chunks."""
+    from .transport import SshResumableChunkSink, transfer_bundle_resumable
+
+    resolved_ssh = _resolve_binary(ssh_bin, "ssh")
+    if not resolved_ssh:
+        raise StudioError("DF611", "OpenSSH client 'ssh' was not found on PATH")
+    env = sanitized_subprocess_env()
+    with materialize_ephemeral_ssh_key(vault, host.host_id) as key_path:
+        sink = SshResumableChunkSink(
+            host,
+            key_path=key_path,
+            remote_base_dir=host.remote_work_dir,
+            ssh_bin=resolved_ssh,
+            env=env,
+            run_cmd=run_cmd,
+        )
+        return transfer_bundle_resumable(
+            bundle_store,
+            bundle_id,
+            sink,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+
+
 __all__ = [
     "SshComputeBackend",
     "SshHostConfig",
@@ -1045,4 +1152,5 @@ __all__ = [
     "secrets_delete_payload",
     "secrets_set_payload",
     "secrets_status_payload",
+    "stage_bundle_over_ssh",
 ]

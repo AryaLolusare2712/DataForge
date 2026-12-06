@@ -1,4 +1,5 @@
 pub mod cli_fast;
+pub mod mcp;
 mod live_ipc;
 mod discovery;
 mod update_download;

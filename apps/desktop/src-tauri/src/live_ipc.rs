@@ -404,6 +404,46 @@ const P_EVAL_RESULTS_LIST: &[ParamSpec] = &[
     p_opt("limit", "integer", Some("20"), "Maximum number of results (1..200)"),
     p_opt("run_id", "string", None, "Optional Studio run ID filter"),
 ];
+const P_BUNDLES_LIST: &[ParamSpec] = &[
+    p_opt("modality", "string", None, "Optional modality filter (text|vlm|audio_stt)"),
+    p_opt("limit", "integer", Some("50"), "Maximum number of bundles (1..200)"),
+];
+const P_BUNDLES_GET: &[ParamSpec] = &[
+    p_req("bundle_id", "string", "Multimodal bundle ID"),
+    p_opt("verify", "boolean", None, "Verify shard and asset SHA-256 digests"),
+];
+const P_BUNDLES_REGISTER_ASSET: &[ParamSpec] = &[
+    p_req("source_path", "path", "Absolute local path to the image/audio asset"),
+    p_req("media_type", "string", "MIME type (e.g. image/png, audio/wav)"),
+    p_opt("metadata", "object", None, "Optional asset metadata JSON object"),
+    p_opt("rights", "object", None, "Optional provenance/rights JSON object"),
+    p_opt("parent_digest", "string", None, "Optional parent asset sha256:<hex> digest"),
+    p_opt("transform_fingerprint", "string", None, "Optional transform fingerprint"),
+];
+const P_BUNDLES_BUILD: &[ParamSpec] = &[
+    p_req("modality", "string", "Bundle modality (text|vlm|audio_stt)"),
+    p_req("samples", "array", "List of multimodal sample objects"),
+    p_opt("shard_size", "integer", None, "Optional positive samples-per-shard count"),
+];
+const P_VLM_FINETUNE_LAUNCH: &[ParamSpec] = &[
+    p_req("bundle_id", "string", "Verified multimodal VLM bundle ID"),
+    p_req("base_model", "string", "Hugging Face model ID or local model path"),
+    p_opt("output_name", "string", None, "Optional adapter output directory slug"),
+    p_opt("epochs", "integer", Some("1"), "Training epochs (1..20)"),
+    p_opt("lora_r", "integer", Some("16"), "LoRA rank (4|8|16|32|64|128)"),
+    p_opt("lora_alpha", "integer", None, "LoRA alpha scaling parameter"),
+    p_opt("learning_rate", "number", Some("0.0002"), "Learning rate"),
+    p_opt("batch_size", "integer", Some("1"), "Per-device train batch size"),
+    p_opt("max_seq_length", "integer", Some("2048"), "Maximum sequence length"),
+    p_opt("min_pixels", "integer", None, "Minimum vision processor pixel budget"),
+    p_opt("max_pixels", "integer", None, "Maximum vision processor pixel budget"),
+    p_opt("load_in_4bit", "boolean", Some("false"), "Enable 4-bit quantization on CUDA"),
+    p_opt("model_revision", "string", None, "Optional 40-char pinned Hugging Face commit SHA"),
+    p_opt("execution_mode", "string", None, "Execution backend (local|ssh_remote|colab_api|notebook_fallback)"),
+    p_opt("runtime_spec", "string", None, "Optional runtime spec override"),
+    p_opt("allow_unsloth_lgpl", "boolean", Some("false"), "Explicit opt-in to LGPL/AGPL Unsloth VLM fast-path"),
+    p_opt("async_mode", "boolean", Some("true"), "Run training asynchronously in background"),
+];
 const P_FINETUNE_LAUNCH: &[ParamSpec] = &[
     p_req("base_model", "string", "Hugging Face model ID or local model path"),
     p_req("manifest_artifact_id", "string", "Dataset manifest artifact ID"),
@@ -639,6 +679,12 @@ pub const RPC_METHODS: &[MethodSpec] = &[
     spec("studio.eval.diff_runs", true, "eval", &["eval"], false, false, false, "Compare Studio experiment runs", P_EVAL_DIFF_RUNS, r#"dforge rpc studio.eval.diff_runs '{"run_ids":["baseline","candidate"]}'"#),
     spec("studio.eval.run_rubric", true, "eval", &["eval"], false, true, false, "Grade samples with a rubric and save the evaluation results", P_EVAL_RUN_RUBRIC, r#"dforge rpc studio.eval.run_rubric '{"rubric":{"rubric_id":"example","name":"Example","rules":[{"rule_id":"exact","kind":"exact_match","target":"Yes"}]},"samples":[{"prompt":"Reply Yes","output":"Yes"}]}'"#),
     spec("studio.eval.results.list", true, "eval", &["eval"], false, false, false, "List rubric evaluation results", P_EVAL_RESULTS_LIST, r#"dforge rpc studio.eval.results.list '{}'"#),
+    spec("studio.recipes.list", true, "studio", &["studio"], false, false, false, "List registered Studio training recipes and execution baselines", NO_PARAMS, r#"dforge rpc studio.recipes.list '{}'"#),
+    spec("studio.bundles.list", true, "studio", &["studio"], false, false, false, "List workspace multimodal bundles without loading media bytes", P_BUNDLES_LIST, r#"dforge rpc studio.bundles.list '{"modality":"vlm"}'"#),
+    spec("studio.bundles.get", true, "studio", &["studio"], false, false, false, "Load multimodal bundle manifest metadata and optional SHA-256 verification", P_BUNDLES_GET, r#"dforge rpc studio.bundles.get '{"bundle_id":"bundle-1","verify":true}'"#),
+    spec("studio.bundles.register_asset", true, "studio", &["studio"], false, true, false, "Register a local image or audio file into MultimodalBundleStore", P_BUNDLES_REGISTER_ASSET, r#"dforge rpc studio.bundles.register_asset '{"source_path":"/abs/img.png","media_type":"image/png"}'"#),
+    spec("studio.bundles.build", true, "studio", &["studio"], false, true, false, "Build a verified sharded multimodal bundle with split-leakage checks", P_BUNDLES_BUILD, r#"dforge rpc studio.bundles.build '{"modality":"vlm","samples":[{"sample_id":"s1","split":"train","split_group":"g1","messages":[{"role":"user","content":"Describe"}]}]}'"#),
+    spec("studio.vlm.finetune.launch", true, "studio", &["studio", "eval"], true, true, false, "Compile, launch, and verify a VLM SFT run against an immutable MultimodalBundle", P_VLM_FINETUNE_LAUNCH, r#"dforge rpc studio.vlm.finetune.launch '{"bundle_id":"bundle-1","base_model":"Qwen/Qwen2.5-VL-3B-Instruct","execution_mode":"notebook_fallback"}'"#),
     spec("studio.finetune.launch", true, "studio", &["studio", "eval"], true, true, false, "Launch LoRA/QLoRA fine-tuning run", P_FINETUNE_LAUNCH, r#"dforge --wait studio ft --model unsloth/Qwen3-0.6B --manifest <manifest_id>"#),
     spec("studio.steering.extract", true, "studio", &["studio", "eval"], true, true, false, "Extract contrastive steering vector from model layers", P_STEER_EXTRACT, r#"dforge --wait studio extract --model unsloth/Qwen3-0.6B --trait concise"#),
     spec("studio.steering.compare", true, "eval", &["eval"], true, false, false, "Evaluate steering vector vs unsteered baseline", P_STEER_COMPARE, r#"dforge eval steer --vector <vector_id> --prompt "Explain LoRA""#),
@@ -2642,6 +2688,13 @@ fn validate_studio_phase_one(method: &str, map: &Map<String, Value>) -> Result<(
         let without_drive = if has_drive_prefix(path) { &path[2..] } else { path };
         without_drive.split(['/', '\\']).any(|part| part == "..")
     };
+    let valid_abs_path = |path: &str| {
+        let windows_absolute = (has_drive_prefix(path) && path[2..].starts_with(['/', '\\']))
+            || (path.starts_with("\\\\") && path[2..].split(['/', '\\']).take(2).filter(|p| !p.is_empty()).count() == 2);
+        (path.starts_with('/') || windows_absolute)
+            && !path.contains('\0')
+            && !has_traversal(path)
+    };
 
     if matches!(method, "studio.finetune.launch" | "studio.notebook.export" | "studio.colab.configure") {
         if !matches!(value("training_objective"), "" | "sft" | "dpo" | "orpo") {
@@ -2716,27 +2769,88 @@ fn validate_studio_phase_one(method: &str, map: &Map<String, Value>) -> Result<(
                 !samples.is_empty()
             };
             let adapter = value("adapter_path");
-            if !adapter.is_empty() {
-                let windows_absolute = (has_drive_prefix(adapter) && adapter[2..].starts_with(['/', '\\']))
-                    || (adapter.starts_with("\\\\") && adapter[2..].split(['/', '\\']).take(2).filter(|p| !p.is_empty()).count() == 2);
-                if !(adapter.starts_with('/') || windows_absolute)
-                    || adapter.contains('\0')
-                    || has_traversal(adapter)
-                {
-                    return Err(invalid("adapter_path"));
-                }
+            if !adapter.is_empty() && !valid_abs_path(adapter) {
+                return Err(invalid("adapter_path"));
             }
             if !has_samples && adapter.is_empty() && value("run_id").trim().is_empty() {
                 return Err(invalid("samples, run_id or adapter_path"));
             }
         }
-        "studio.eval.results.list" => {
+        "studio.eval.results.list" | "studio.bundles.list" => {
             let limit = value("limit");
             if map.contains_key("limit")
                 && (limit.len() > 3 || !limit.bytes().all(|byte| byte.is_ascii_digit())
                     || !limit.parse::<u16>().is_ok_and(|value| (1..=200).contains(&value)))
             {
                 return Err(invalid("limit"));
+            }
+            if method == "studio.bundles.list"
+                && !matches!(value("modality").trim(), "" | "text" | "vlm" | "audio_stt")
+            {
+                return Err(invalid("modality"));
+            }
+        }
+        "studio.bundles.get" => {
+            if !matches!(value("verify"), "" | "true" | "false") {
+                return Err(invalid("verify"));
+            }
+        }
+        "studio.bundles.register_asset" => {
+            let source = value("source_path");
+            if !valid_abs_path(source) {
+                return Err(invalid("source_path"));
+            }
+            for json_key in ["metadata", "rights"] {
+                if !value(json_key).trim().is_empty() && !parse(json_key)?.is_object() {
+                    return Err(invalid(json_key));
+                }
+            }
+        }
+        "studio.bundles.build" => {
+            if !matches!(value("modality"), "text" | "vlm" | "audio_stt") {
+                return Err(invalid("modality"));
+            }
+            let samples = parse("samples")?;
+            if !samples
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_object))
+            {
+                return Err(invalid("samples"));
+            }
+            let shard_size = value("shard_size").trim();
+            if !shard_size.is_empty()
+                && (!shard_size.bytes().all(|b| b.is_ascii_digit())
+                    || !shard_size.parse::<u64>().is_ok_and(|n| n >= 1))
+            {
+                return Err(invalid("shard_size"));
+            }
+        }
+        "studio.vlm.finetune.launch" => {
+            for flag in ["load_in_4bit", "allow_unsloth_lgpl", "async_mode"] {
+                if !matches!(value(flag), "" | "true" | "false") {
+                    return Err(invalid(flag));
+                }
+            }
+            let epochs = value("epochs").trim();
+            if !epochs.is_empty()
+                && (!epochs.bytes().all(|b| b.is_ascii_digit())
+                    || !epochs.parse::<u16>().is_ok_and(|n| (1..=20).contains(&n)))
+            {
+                return Err(invalid("epochs"));
+            }
+            let lora_r = value("lora_r").trim();
+            if !lora_r.is_empty()
+                && (!lora_r.bytes().all(|b| b.is_ascii_digit())
+                    || !matches!(lora_r.parse::<u16>(), Ok(4 | 8 | 16 | 32 | 64 | 128)))
+            {
+                return Err(invalid("lora_r"));
+            }
+            let out_name = value("output_name").trim();
+            if out_name.chars().count() > 128
+                || has_traversal(out_name)
+                || out_name.contains(['/', '\\', '\0'])
+            {
+                return Err(invalid("output_name"));
             }
         }
         _ => {}
@@ -2927,7 +3041,13 @@ pub fn normalize_rpc_payload(
             map.entry("license").or_insert_with(|| Value::String("apache-2.0".to_owned()));
             map.entry("branch").or_insert_with(|| Value::String("main".to_owned()));
         }
-        "studio.ssh.configure" | "studio.ssh.probe" | "secrets.status" | "secrets.set" | "secrets.delete" => {}
+        "studio.bundles.list" => {
+            map.entry("limit").or_insert_with(|| Value::String("50".to_owned()));
+        }
+        "studio.bundles.get" => {
+            map.entry("verify").or_insert_with(|| Value::String("false".to_owned()));
+        }
+        "studio.ssh.configure" | "studio.ssh.probe" | "studio.recipes.list" | "studio.bundles.register_asset" | "studio.bundles.build" | "studio.vlm.finetune.launch" | "secrets.status" | "secrets.set" | "secrets.delete" => {}
         _ => {}
     }
 

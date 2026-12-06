@@ -342,3 +342,16 @@ def test_release_path_patterns_ignores_generic_posix_temp_dirs_but_keeps_specifi
     specific = BUILD_RELEASE._path_patterns({"temp": Path("/tmp/job-1")})
     assert specific == [("temp", b"/tmp/job-1")]
 
+
+def test_sidecar_build_includes_studio_migrations() -> None:
+    studio_migration = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "dataforge"
+        / "studio"
+        / "migrations"
+        / "0001_multimodal_bundles.sql"
+    )
+    assert studio_migration.is_file()
+    assert "dataforge/studio/migrations" in BUILD_SCRIPT.read_text(encoding="utf-8")
+

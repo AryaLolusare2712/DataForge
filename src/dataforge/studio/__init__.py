@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from .bundles import (
+    BUNDLE_SCHEMA_VERSION,
+    DecodeBudget,
+    MultimodalAssetRecord,
+    MultimodalBundleManifest,
+    MultimodalBundleStore,
+    MultimodalContentPart,
+    MultimodalSample,
+    cleanup_readonly_view,
+)
 from .colab import (
     COLAB_API_BASE,
     COLAB_SCOPE_FULL,
@@ -89,6 +99,20 @@ from .pairs import (
     import_sft_pairs_file,
     read_dataset_export_rows,
 )
+from .recipes import (
+    JobPlan,
+    OutputManifestSpec,
+    RecipeCapabilities,
+    RecipeRegistry,
+    TextCausalRecipe,
+    TextMlxRecipe,
+    TextSeq2SeqRecipe,
+    TrainingRecipe,
+    TrlVlmSftRecipe,
+    build_default_recipe_registry,
+    compute_plan_digest,
+    verify_output_manifest,
+)
 from .service import StudioService
 from .ssh import (
     SshComputeBackend,
@@ -98,6 +122,7 @@ from .ssh import (
     materialize_ephemeral_ssh_key,
     probe_ssh_remote,
     run_ssh_script,
+    stage_bundle_over_ssh,
 )
 from .steering import (
     extract_mean_diff_direction,
@@ -106,6 +131,15 @@ from .steering import (
     render_steering_compare_script,
     render_steering_extract_script,
     write_steering_notebook,
+)
+from .transport import (
+    DEFAULT_CHUNK_BYTES,
+    ChunkSink,
+    LocalDirectoryChunkSink,
+    SshResumableChunkSink,
+    TransferProgress,
+    TransferResult,
+    transfer_bundle_resumable,
 )
 from .weights import (
     edit_adapter_weights,
@@ -118,11 +152,13 @@ from .weights import (
 )
 
 __all__ = [
+    "BUNDLE_SCHEMA_VERSION",
     "COLAB_API_BASE",
     "COLAB_SCOPE_FULL",
     "COLAB_SCOPE_READONLY",
     "DATAFORGE_EVENT_PREFIX",
     "DEFAULT_BASE_MODELS",
+    "DEFAULT_CHUNK_BYTES",
     "DEFAULT_COLAB_SPECS",
     "EXPORT_STREAM_DOWNLOAD_CAP_BYTES",
     "FROZEN_TRACK_B_MODULES",
@@ -133,6 +169,7 @@ __all__ = [
     "LARGE_ARTIFACT_GUIDANCE_THRESHOLD_BYTES",
     "STUDIO_PILLARS",
     "AdapterComparisonResult",
+    "ChunkSink",
     "ColabApiClient",
     "ColabComputeBackend",
     "ColabConfig",
@@ -143,22 +180,47 @@ __all__ = [
     "ComputeLaunchRequest",
     "ComputeRunHandle",
     "ContrastivePair",
+    "DecodeBudget",
     "ExportFormat",
     "FinetuneJobConfig",
     "HuggingFaceHubClient",
+    "JobPlan",
     "LocalComputeBackend",
     "LocalDevicePreference",
+    "LocalDirectoryChunkSink",
     "LocalMlxComputeBackend",
+    "MultimodalAssetRecord",
+    "MultimodalBundleManifest",
+    "MultimodalBundleStore",
+    "MultimodalContentPart",
+    "MultimodalSample",
+    "OutputManifestSpec",
+    "RecipeCapabilities",
+    "RecipeRegistry",
     "SftExportBundle",
     "SshComputeBackend",
     "SshHostConfig",
     "SshHostKeyPolicy",
+    "SshResumableChunkSink",
     "SteeringComparisonResult",
     "SteeringVectorArtifact",
     "StudioError",
     "StudioPairStore",
     "StudioRunRecord",
     "StudioService",
+    "TextCausalRecipe",
+    "TextMlxRecipe",
+    "TextSeq2SeqRecipe",
+    "TrainingRecipe",
+    "TransferProgress",
+    "TransferResult",
+    "TrlVlmSftRecipe",
+    "build_default_recipe_registry",
+    "cleanup_readonly_view",
+    "compute_plan_digest",
+    "stage_bundle_over_ssh",
+    "transfer_bundle_resumable",
+    "verify_output_manifest",
     "build_large_artifact_guidance",
     "build_oauth_authorize_url",
     "build_scp_base_args",

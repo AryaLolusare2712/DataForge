@@ -9,7 +9,7 @@
 
 **DataForge** là ứng dụng desktop và CLI hỗ trợ chuẩn bị dữ liệu huấn luyện, tinh chỉnh và điều chỉnh hành vi mô hình mã nguồn mở, đồng thời xuất mô hình độc lập — chạy trên **máy cá nhân (Apple Silicon, NVIDIA GPU, CPU)** hoặc **Google Colab**.
 
-[Bản phát hành](https://github.com/rikkurea-boop/DataForge/releases) · [Lộ trình (`ROADMAP.md`)](docs/ROADMAP.md) · [Thảo luận (`Discussions`)](https://github.com/rikkurea-boop/DataForge/discussions) · [Kiến trúc hệ thống](docs/ARCHITECTURE.md) · [Hướng dẫn build Desktop](docs/DESKTOP_RELEASE.md) · [Hướng dẫn cho AI Agent](AGENTS.md)
+[Bản phát hành](https://github.com/rikkurea-boop/DataForge/releases) · [Lộ trình (`ROADMAP.md`)](docs/ROADMAP.md) · [Hướng dẫn MCP](docs/mcp.md) · [Thảo luận (`Discussions`)](https://github.com/rikkurea-boop/DataForge/discussions) · [Kiến trúc hệ thống](docs/ARCHITECTURE.md) · [Hướng dẫn build Desktop](docs/DESKTOP_RELEASE.md) · [Hướng dẫn cho AI Agent](AGENTS.md)
 
 <p align="center">
   <picture>
@@ -39,6 +39,7 @@
 - **Chỉnh sửa trọng số tiết kiệm RAM:** Xử lý trực tiếp checkpoint `.safetensors` chia mảnh theo từng shard mà không cần nạp toàn bộ mô hình vào RAM.
 - **Đánh giá & xuất mô hình:** Chấm **Eval Lab theo bộ quy tắc ngoại tuyến 9 loại**, đối chiếu diff đa lượt chạy, so sánh đầu ra theo lô prompt và xuất trực tiếp sang **GGUF** (Ollama, `llama.cpp`) hoặc **HuggingFace Merged** (MLX, CTranslate2).
 - **Nhân nhẹ không phụ thuộc nặng:** Phần lõi và sidecar desktop chỉ dùng thư viện chuẩn Python; các thư viện ML nặng nằm tách biệt trong môi trường Python ngoài hoặc trên Colab.
+- **Nền tảng Đa phương thức VLM & Máy chủ MCP bản địa:** Quản lý bundle/tài sản đa phương thức có chữ ký nội dung (`studio/bundles.py`), trình biên dịch công thức Apache-2.0 `vlm.trl_sft.v1` kèm truyền tải SSH theo khối khôi phục được, và máy chủ stdio `dforge mcp` (15 tool gọn nhẹ phủ 87 RPC, xem [`docs/mcp.md`](docs/mcp.md)).
 
 ### Tại sao chọn DataForge? (Và khi nào nên dùng công cụ khác)
 
@@ -60,15 +61,15 @@ Các framework lớn từ cộng đồng đã làm rất tốt bài toán huấn
 
 ### Ứng dụng Desktop (macOS, Windows & Linux)
 
-Bộ cài từng hệ điều hành được build trực tiếp qua [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) và phát hành tại [GitHub Releases (`v0.4.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.4.0) (hoặc tự build từ mã nguồn):
+Bộ cài từng hệ điều hành được build trực tiếp qua [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) và phát hành tại [GitHub Releases (`v0.5.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.5.0) (hoặc tự build từ mã nguồn):
 
 | Nền tảng | Kiến trúc | Bộ cài / Tải trực tiếp | Lưu ý lần chạy đầu |
 | :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.4.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_aarch64.dmg) | Ký ad-hoc — chuột phải `DataForge.app` → **Open** (hoặc `xattr -cr /Applications/DataForge.app`) |
-| **Windows** | `x64` | [`DataForge_0.4.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_x64-setup.exe) · [`DataForge_0.4.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_x64_en-US.msi) | Có sẵn WebView2 bootstrapper; nếu SmartScreen cảnh báo bản chưa ký, chọn **More info → Run anyway** |
-| **Linux** | `x64` (`amd64`) | [`DataForge_0.4.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_amd64.deb) · [`DataForge_0.4.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.4.0_amd64.deb` · `.AppImage`: `chmod +x` rồi chạy (cần WebKitGTK 4.1) |
+| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.5.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_aarch64.dmg) | Ký ad-hoc — chuột phải `DataForge.app` → **Open** (hoặc `xattr -cr /Applications/DataForge.app`) |
+| **Windows** | `x64` | [`DataForge_0.5.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_x64-setup.exe) · [`DataForge_0.5.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_x64_en-US.msi) | Có sẵn WebView2 bootstrapper; nếu SmartScreen cảnh báo bản chưa ký, chọn **More info → Run anyway** |
+| **Linux** | `x64` (`amd64`) | [`DataForge_0.5.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_amd64.deb) · [`DataForge_0.5.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.5.0_amd64.deb` · `.AppImage`: `chmod +x` rồi chạy (cần WebKitGTK 4.1) |
 
-Kiểm tra toàn vẹn tệp tải về bằng [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/SHA256SUMS.txt). Máy macOS Intel (`x86_64`) và Linux `arm64` có thể tự build từ mã nguồn theo hướng dẫn bên dưới.
+Kiểm tra toàn vẹn tệp tải về bằng [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/SHA256SUMS.txt). Máy macOS Intel (`x86_64`) và Linux `arm64` có thể tự build từ mã nguồn theo hướng dẫn bên dưới.
 
 ### CLI & Gói Python
 
@@ -171,6 +172,7 @@ npm run build:release
 
 - [Bộ dữ liệu mẫu chạy thử (`examples/`)](examples/README.md) — Tệp văn bản, SFT JSONL và cặp steering mẫu
 - [Hướng dẫn vận hành cho AI Agent (`AGENTS.md`)](AGENTS.md) — Chỉ dẫn từng tab trên Desktop, lệnh CLI `--json`, API `StudioService` và xử lý mã lỗi
+- [Hướng dẫn máy chủ MCP (`docs/mcp.md`)](docs/mcp.md) — Kết nối Claude Desktop, Cursor, Antigravity, VS Code hoặc Codex qua `dforge mcp`
 - [Kiến trúc & Tài liệu kỹ thuật](docs/ARCHITECTURE.md)
 - [Hướng dẫn build & phát hành Desktop đa nền tảng](docs/DESKTOP_RELEASE.md)
 - [Lộ trình công khai (`ROADMAP.md`)](docs/ROADMAP.md) · [Thảo luận cộng đồng (`Discussions`)](https://github.com/rikkurea-boop/DataForge/discussions)

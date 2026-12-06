@@ -1,0 +1,81 @@
+# DataForge MCP Server (`dforge mcp`)
+
+DataForge ships a zero-dependency, pure-Rust Model Context Protocol (MCP) server built directly into the `dforge` / `dataforge` binary over `stdio` (JSON-RPC 2.0, newline-delimited JSON).
+
+## Quick Start
+
+Print a ready-to-paste configuration snippet for your AI client (`claude`, `cursor`, `vscode`, `antigravity`, or `codex`):
+
+```bash
+dforge mcp --print-config claude
+dforge mcp --print-config cursor
+dforge mcp --print-config vscode
+dforge mcp --print-config antigravity
+dforge mcp --print-config codex
+```
+
+You can also pre-configure a default workspace or headless mode:
+
+```bash
+dforge mcp --workspace /abs/path/to/workspace --print-config claude
+dforge mcp --headless --workspace /abs/path/to/workspace --print-config codex
+```
+
+Client configurations contain only the binary path and CLI flags — **no port or authentication token is stored in config files**.
+
+## Connection Modes & Discovery
+
+1. **Live Desktop Mode (Default):**
+   When DataForge Desktop is open, `dforge mcp` discovers the running instance via `~/.dataforge/live.json` (protected by private directory/file ACL validation in `discovery.rs`) and routes RPCs over loopback `dataforge.live.v1` TCP with live UI timeline sync.
+2. **Auto-Launch Mode (`--launch`):**
+   If Desktop Live IPC is offline, `dforge mcp --launch` attempts to launch `DataForge.app` and wait briefly for Live IPC to come online before falling back.
+3. **Headless Sidecar Mode (`--headless`):**
+   Skips Desktop Live IPC and talks directly to the bundled `dataforge-sidecar` per request. Note that `dataforge_ui` and durable background job/install/fine-tune submissions require a running Desktop app and return `DF_IPC_OFFLINE` or `DF_HEADLESS_ASYNC_UNSUPPORTED` in `--headless` mode.
+
+### CLI Options
+
+| Flag | Description |
+| :--- | :--- |
+| `--headless` | Force bundled sidecar execution (skip Live IPC) |
+| `--launch` | Auto-launch DataForge Desktop when Live IPC is offline |
+| `-w, --workspace <DIR>` | Default workspace directory path for the session |
+| `--actor <NAME>` | Actor tag for Live IPC events (default: `$DATAFORGE_ACTOR` or `mcp`) |
+| `--no-follow` | Keep Desktop UI on current route during RPC calls |
+| `--max-bytes <N>` | Max serialized bytes per tool response (default `32768`, range `4096..262144`) |
+| `--timeout <SECS>` | Override RPC / wait timeout in seconds |
+| `--print-config [CLIENT]` | Print client config (`claude`, `cursor`, `vscode`, `antigravity`, `codex`) |
+
+## MCP Tools (15 Curated `snake_case` Tools)
+
+Instead of exposing all 87 RPCs as separate tools, DataForge groups operations into 15 compact tools:
+
+| Tool | Actions / Purpose |
+| :--- | :--- |
+| `dataforge_status` | Live IPC status (`live.status`) or headless `health.ping` + session info |
+| `dataforge_workspace` | `check`, `init`, `open` |
+| `dataforge_ui` | `state`, `navigate`, `gpu`, `toast`, `follow` (Desktop Live IPC only) |
+| `dataforge_source` | `ingest_file`, `url_inspect`, `url_ingest`, `profiles` |
+| `dataforge_job` | `submit`, `list`, `status`, `cancel`, `resume`, `retry`, `wait` |
+| `dataforge_dataset` | `list`, `search_names`, `get`, `rename`, `page` |
+| `dataforge_review` | `list`, `get`, `accept`, `reject`, `edit` |
+| `dataforge_search` | Full-text `search.query` over a verified dataset |
+| `dataforge_export` | `prepare`, `run` |
+| `dataforge_diagnostics` | `status`, `doctor`, `verify`, `fix_safe` |
+| `dataforge_studio` | `overview`, `local_probe`, `runs_list`, `runs_cancel`, `runs_wait`, `pairs_*` (incl. `pairs_export_preference`), `import_pairs`, `recipes_list`, `bundles_*`, `finetune_launch`, `vlm_finetune_launch`, `notebook_export`, `colab_*`, `ssh_*` |
+| `dataforge_eval` | `eval_run_rubric`, `eval_results_list`, `eval_diff_runs`, `steering_extract`, `steering_compare`, `adapter_compare`, `model_export`, `weights_inspect`, `weights_edit`, `weights_stream_bake`, `vector_inspect`, `vector_edit` |
+| `dataforge_hub` | `hf_status`, `hf_search`, `hf_pull`, `hf_push`, `plugin_list`, `plugin_enable`, `plugin_disable`, `plugin_install_status` |
+| `dataforge_schema` | Query `dataforge.live.v1` RPC schema index or detailed parameter specs |
+| `dataforge_rpc` | Escape hatch for any canonical `dataforge.live.v1` RPC (`method`, `payload`) or `live.batch` (`steps` / `ops`) |
+
+## MCP Resources
+
+- `dataforge://status` (`application/json`) — Current Live IPC / headless status and active workspace.
+- `dataforge://schema` (`application/json`) — Compact index of all `dataforge.live.v1` operations and RPC methods.
+- `resources/templates/list` — Returns `{"resourceTemplates": []}`.
+
+## Safety Model
+
+- **Preview First (`dry_run: true`):** Validates parameters and returns normalized previews without mutating state; secret fields are redacted.
+- **Explicit Confirmation (`confirm: true`):** Destructive RPCs (`diagnostics.fix_safe`, `studio.pairs.delete`, `studio.colab.disconnect`, `studio.weights.stream_bake`, `studio.hf.push`, `plugin.remove`, etc.) fail with `DF_CONFIRM_REQUIRED` unless `confirm: true` is passed.
+- **ACL-Protected Discovery:** Live IPC credentials in `~/.dataforge/live.json` are never exposed in MCP config files and are opened with strict owner/permission/ACL checks.
+- **Bounded Responses:** Oversized tool responses are wrapped in `{ "truncated": true, "maxBytes": ..., "totalBytes": ..., "preview": ... }` on valid UTF-8 boundaries.

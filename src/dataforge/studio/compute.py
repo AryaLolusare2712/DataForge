@@ -110,6 +110,9 @@ class ComputeLaunchRequest:
     extra: Mapping[str, Any] = field(default_factory=dict)
     colab_gpu_fallback_order: tuple[str, ...] = _DEFAULT_REQUEST_FALLBACK_ORDER
     resume_from_checkpoint: str | None = None
+    readonly_mount_dirs: tuple[Path, ...] = ()
+    bundle_manifest_path: Path | None = None
+    allow_network: bool = True
 
 
 @dataclass
@@ -231,6 +234,10 @@ class LocalComputeBackend:
                 kwargs["on_process_start"] = request.on_process_start
             if accepts_var_kw or "workspace_dir" in params:
                 kwargs["workspace_dir"] = self._workspace
+            if request.readonly_mount_dirs and (accepts_var_kw or "readonly_mount_dirs" in params):
+                kwargs["readonly_mount_dirs"] = request.readonly_mount_dirs
+            if not request.allow_network and (accepts_var_kw or "allow_network" in params):
+                kwargs["allow_network"] = request.allow_network
         except (TypeError, ValueError):
             pass
         return runner(**kwargs)

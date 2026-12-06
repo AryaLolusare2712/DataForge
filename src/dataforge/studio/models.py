@@ -27,7 +27,7 @@ SshHostKeyPolicy = Literal["strict", "accept_new"]
 _SSH_HOST_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SSH_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")
 _SSH_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_SSH_REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9_./~+-]{1,512}$")
+_SSH_REMOTE_PYTHON_RE = re.compile(r"^[A-Za-z0-9_.:/\\~+-]{1,512}$")
 _SSH_UNSAFE_REMOTE_DIR_RE = re.compile(r"[\x00\r\n;|&$`'\"\\]")
 RunKind = Literal[
     "finetune",

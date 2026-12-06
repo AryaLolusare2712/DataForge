@@ -24,6 +24,7 @@ from dataforge.security.paths import (
     is_link_metadata,
     open_artifact,
     pin_artifact_directory,
+    reject_link_ancestors,
     snapshot_artifact,
     snapshot_artifact_fd,
 )
@@ -638,6 +639,7 @@ def run_local_script(
     workspace_dir: Path | None = None,
     allow_network: bool = True,
     sandbox_policy: SandboxPolicy | None = None,
+    readonly_mount_dirs: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Execute a rendered Studio training/eval script in a local Python subprocess."""
     if cancel_event is not None and cancel_event.is_set():
@@ -692,6 +694,24 @@ def run_local_script(
 
     sandbox_tmp = work_dir_resolved / ".tmp"
     sandbox_tmp.mkdir(parents=True, exist_ok=True)
+    mounted_readonly_dirs: list[Path] = []
+    for raw_mount in readonly_mount_dirs:
+        mount_path = Path(raw_mount)
+        try:
+            reject_link_ancestors(mount_path)
+            resolved_mount = mount_path.resolve()
+        except (OSError, ValueError) as exc:
+            raise StudioError("DF618", f"Unsafe readonly_mount_dir {raw_mount!r}: {exc}") from exc
+        if not resolved_mount.is_dir():
+            raise StudioError("DF618", f"readonly_mount_dir is not a directory: {resolved_mount}")
+        if (
+            resolved_mount == work_dir_resolved
+            or resolved_mount.is_relative_to(work_dir_resolved)
+            or work_dir_resolved.is_relative_to(resolved_mount)
+        ):
+            raise StudioError("DF618", "readonly_mount_dir cannot overlap writable work_dir")
+        mounted_readonly_dirs.append(resolved_mount)
+
     cache_dirs = list(_collect_local_cache_dirs())
     for index, cache_dir in enumerate(cache_dirs):
         try:
@@ -699,24 +719,25 @@ def run_local_script(
         except OSError:
             cache_dirs[index] = sandbox_tmp / "cache" / str(index)
             cache_dirs[index].mkdir(parents=True, exist_ok=True)
-    env = sanitized_subprocess_env(
-        extra_env={
-            "PYTHONUNBUFFERED": "1",
-            "DATAFORGE_LOCAL_MODE": "1",
-            "DATAFORGE_EXECUTION_MODE": clean_mode,
-            "DATAFORGE_LOCAL_DEVICE": clean_device,
-            "HF_HOME": str(sandbox_tmp / "huggingface"),
-            "HUGGINGFACE_HUB_CACHE": str(cache_dirs[0]),
-            "HF_HUB_CACHE": str(cache_dirs[0]),
-            "HF_XET_CACHE": str(cache_dirs[1]),
-            "TORCH_HOME": str(cache_dirs[2]),
-            "MLX_CACHE_DIR": str(cache_dirs[3]),
-            "XDG_CACHE_HOME": str(sandbox_tmp / "cache"),
-            "TMPDIR": str(sandbox_tmp),
-            "TEMP": str(sandbox_tmp),
-            "TMP": str(sandbox_tmp),
-        }
-    )
+    extra_env = {
+        "PYTHONUNBUFFERED": "1",
+        "DATAFORGE_LOCAL_MODE": "1",
+        "DATAFORGE_EXECUTION_MODE": clean_mode,
+        "DATAFORGE_LOCAL_DEVICE": clean_device,
+        "HF_HOME": str(sandbox_tmp / "huggingface"),
+        "HUGGINGFACE_HUB_CACHE": str(cache_dirs[0]),
+        "HF_HUB_CACHE": str(cache_dirs[0]),
+        "HF_XET_CACHE": str(cache_dirs[1]),
+        "TORCH_HOME": str(cache_dirs[2]),
+        "MLX_CACHE_DIR": str(cache_dirs[3]),
+        "XDG_CACHE_HOME": str(sandbox_tmp / "cache"),
+        "TMPDIR": str(sandbox_tmp),
+        "TEMP": str(sandbox_tmp),
+        "TMP": str(sandbox_tmp),
+    }
+    if len(mounted_readonly_dirs) == 1:
+        extra_env["DATAFORGE_BUNDLE_ROOT"] = str(mounted_readonly_dirs[0])
+    env = sanitized_subprocess_env(extra_env=extra_env)
 
     if on_stage is not None:
         on_stage("running_training")
@@ -724,7 +745,7 @@ def run_local_script(
     active_policy = sandbox_policy or SandboxPolicy(
         workspace_dir=(workspace_dir.resolve() if workspace_dir is not None else work_dir_resolved.parent),
         writable_dirs=(work_dir_resolved, *cache_dirs),
-        readable_dirs=(work_dir_resolved,),
+        readable_dirs=(work_dir_resolved, *mounted_readonly_dirs),
         allow_network=allow_network,
         read_workspace=(workspace_dir is not None),
         # Only explicitly configured overrides may disable kernel isolation for tests.

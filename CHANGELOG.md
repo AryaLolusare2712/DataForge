@@ -4,6 +4,24 @@ All notable changes to **DataForge** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-07
+
+### Added
+- **Multimodal Bundle Manifest & Read-Only Local Views (`studio/bundles.py`, `studio/migrations/0001_multimodal_bundles.sql`, `local.py`):**
+  - Content-addressed `MultimodalBundleStore` with SQLite asset lineage, sharded JSONL bundles (`mmb-<16-hex>`), image/WAV header sniffing & decode budgets, and strict split-leakage checks across `split_group`, `asset_digest`, and derivative `parent_digest` chains.
+  - Zero-copy read-only local bundle materialization (`DATAFORGE_BUNDLE_ROOT`, `0o444`/`0o555` on POSIX, NTFS-safe cleanup via `cleanup_readonly_view`).
+- **Declarative Recipe Compiler & Fail-Closed VLM Baseline (`studio/recipes.py`, `studio/service.py`):**
+  - Added `RecipeRegistry` (`compile(bundle, capabilities) -> JobPlan`) with deterministic `compute_plan_digest`, Apache-2.0 `vlm.trl_sft.v1` baseline (`trust_remote_code=False`), and fail-closed `verify_output_manifest` (`expected_bundle_digest` + `expected_plan_digest`) on completed local/SSH VLM runs.
+- **Resumable O(1)-RAM Chunked Transport & Windows OpenSSH Targets (`studio/transport.py`, `studio/ssh.py`, `studio/service.py`):**
+  - Added chunked asset/shard staging over SSH (`stage_bundle_over_ssh`) with SHA-256 verification and resumable manifests.
+  - Added native Windows OpenSSH target probing, runner launching, termination, artifact pulling, and chunked transport alongside Linux GPU hosts.
+- **Native `dforge mcp` Stdio MCP Server (`apps/desktop/src-tauri/src/mcp.rs`, `docs/mcp.md`):**
+  - Embedded MCP server exposing 15 compact `snake_case` tools covering all 87 RPCs (including Eval Lab v0.4 `eval_*`, `pairs_export_preference`, and Multimodal v0.5 `recipes_list`/`bundles_*`/`vlm_finetune_launch`), `--print-config` generators (`claude`, `cursor`, `vscode`, `antigravity`, `codex`), and `--dry-run` / `--yes` safety gates.
+- **87-RPC Live IPC (`dataforge.desktop.v1`, 88 protocol methods with `shutdown`):** Added `studio.recipes.list`, `studio.bundles.list`, `studio.bundles.get`, `studio.bundles.register_asset`, `studio.bundles.build`, and `studio.vlm.finetune.launch` across Python sidecar (`protocol.py`, `adapter.py`), Rust `live_ipc.rs`, and `cli_fast.rs`.
+
+### Fixed
+- **Packaged Sidecar, Windows CI & Security Hygiene (`build_sidecar.py`, `mcp.rs`, `Team2BRegressions.test.tsx`, `.gitleaks.toml`):** Bundled `src/dataforge/studio/migrations` in PyInstaller sidecar builds, made MCP & IPC path tests OS-portable across Windows/POSIX, waited for dataset option load before clicking `More datasets` in `Team2BRegressions.test.tsx`, and allowlisted synthetic PEM/token test fixtures in `.gitleaks.toml`.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

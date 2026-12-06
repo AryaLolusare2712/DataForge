@@ -9,7 +9,7 @@
 
 **DataForge** is a desktop app and CLI for preparing training datasets, fine-tuning and steering open-weight models, and exporting standalone checkpoints — running on your own machine (**Apple Silicon, NVIDIA GPU, CPU**) or on **Google Colab**.
 
-[Releases](https://github.com/rikkurea-boop/DataForge/releases) · [Roadmap](docs/ROADMAP.md) · [Discussions](https://github.com/rikkurea-boop/DataForge/discussions) · [Architecture](docs/ARCHITECTURE.md) · [Desktop Build Guide](docs/DESKTOP_RELEASE.md) · [AI Agent Guide](AGENTS.md)
+[Releases](https://github.com/rikkurea-boop/DataForge/releases) · [Roadmap](docs/ROADMAP.md) · [MCP Guide](docs/mcp.md) · [Discussions](https://github.com/rikkurea-boop/DataForge/discussions) · [Architecture](docs/ARCHITECTURE.md) · [Desktop Build Guide](docs/DESKTOP_RELEASE.md) · [AI Agent Guide](AGENTS.md)
 
 <p align="center">
   <picture>
@@ -39,6 +39,7 @@
 - **Low-memory weight surgery:** Edit sharded `.safetensors` checkpoints shard by shard without loading full models into RAM.
 - **Evaluation & export:** Run **9-rule deterministic Eval Lab rubrics**, compare multi-run metric & regression diffs, evaluate base/steered/fine-tuned batch prompts, and export standalone **GGUF** (Ollama, `llama.cpp`) or **HuggingFace Merged** (MLX, CTranslate2) models.
 - **Zero-bloat core:** Pure Python standard-library core and desktop sidecar; heavy ML dependencies remain in your external Python environment or Colab.
+- **Multimodal VLM Foundation & Native MCP Server:** Content-addressed multimodal asset/bundle manifests (`studio/bundles.py`), declarative Apache-2.0 `vlm.trl_sft.v1` recipe compilation with resumable chunked SSH transport, and a built-in `dforge mcp` stdio server (15 compact tools over 87 RPCs, see [`docs/mcp.md`](docs/mcp.md)).
 
 ### Why DataForge? (And When to Use Something Else)
 
@@ -60,15 +61,15 @@ Mature community frameworks already excel at scale: if you need **multi-node GPU
 
 ### Desktop App (macOS, Windows & Linux)
 
-Installers are built natively per OS via [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) and published on [GitHub Releases (`v0.4.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.4.0) (or built locally from source):
+Installers are built natively per OS via [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) and published on [GitHub Releases (`v0.5.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.5.0) (or built locally from source):
 
 | Platform | Architecture | Installer / Direct Download | First-Launch Notes |
 | :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.4.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_aarch64.dmg) | Ad-hoc signed — right-click `DataForge.app` → **Open** (or `xattr -cr /Applications/DataForge.app`) |
-| **Windows** | `x64` | [`DataForge_0.4.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_x64-setup.exe) · [`DataForge_0.4.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_x64_en-US.msi) | WebView2 bootstrapper included; if SmartScreen prompts on this unsigned build, choose **More info → Run anyway** |
-| **Linux** | `x64` (`amd64`) | [`DataForge_0.4.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_amd64.deb) · [`DataForge_0.4.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.4.0_amd64.deb` · `.AppImage`: `chmod +x` and run (requires WebKitGTK 4.1) |
+| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.5.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_aarch64.dmg) | Ad-hoc signed — right-click `DataForge.app` → **Open** (or `xattr -cr /Applications/DataForge.app`) |
+| **Windows** | `x64` | [`DataForge_0.5.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_x64-setup.exe) · [`DataForge_0.5.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_x64_en-US.msi) | WebView2 bootstrapper included; if SmartScreen prompts on this unsigned build, choose **More info → Run anyway** |
+| **Linux** | `x64` (`amd64`) | [`DataForge_0.5.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_amd64.deb) · [`DataForge_0.5.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/DataForge_0.5.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.5.0_amd64.deb` · `.AppImage`: `chmod +x` and run (requires WebKitGTK 4.1) |
 
-Verify downloaded installers against [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/SHA256SUMS.txt). Intel macOS (`x86_64`) and Linux `arm64` can be built natively from source using the instructions below.
+Verify downloaded installers against [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.5.0/SHA256SUMS.txt). Intel macOS (`x86_64`) and Linux `arm64` can be built natively from source using the instructions below.
 
 ### CLI & Python Package
 
@@ -171,6 +172,7 @@ npm run build:release
 
 - [Quick-Start Examples (`examples/`)](examples/README.md) — Runnable sample text, SFT JSONL, and contrastive steering pairs
 - [AI Agent Operation Guide (`AGENTS.md`)](AGENTS.md) — Step-by-step Desktop tab manual, CLI `--json` flags, `StudioService` API, and error recovery
+- [Native MCP Server Guide (`docs/mcp.md`)](docs/mcp.md) — Connect Claude Desktop, Cursor, Antigravity, VS Code, or Codex via `dforge mcp`
 - [Architecture & Technical Reference](docs/ARCHITECTURE.md)
 - [Cross-Platform Desktop Build & Release Guide](docs/DESKTOP_RELEASE.md)
 - [Public Roadmap](docs/ROADMAP.md) · [GitHub Discussions](https://github.com/rikkurea-boop/DataForge/discussions)

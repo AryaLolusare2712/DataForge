@@ -255,12 +255,18 @@ def main() -> int:
     tauri_root = desktop_root / "src-tauri"
     target_root = tauri_root / "target"
     migrations = repository_root / "src" / "dataforge" / "state" / "migrations"
+    studio_migrations = repository_root / "src" / "dataforge" / "studio" / "migrations"
     builtin_plugins = repository_root / "src" / "dataforge" / "plugins" / "builtin"
     entrypoint = repository_root / "src" / "dataforge" / "desktop" / "__main__.py"
     current_system = platform.system()
     requirements = _requirements_path(desktop_root, current_system)
     _validate_supported_platform(current_system, platform.machine())
-    if not migrations.is_dir() or not builtin_plugins.is_dir() or not entrypoint.is_file():
+    if (
+        not migrations.is_dir()
+        or not studio_migrations.is_dir()
+        or not builtin_plugins.is_dir()
+        or not entrypoint.is_file()
+    ):
         raise SystemExit("DataForge package resources are missing")
 
     pins = _read_pins(requirements)
@@ -312,6 +318,8 @@ def main() -> int:
         str(repository_root / "src"),
         "--add-data",
         f"{migrations}{separator}dataforge/state/migrations",
+        "--add-data",
+        f"{studio_migrations}{separator}dataforge/studio/migrations",
         "--add-data",
         f"{builtin_plugins}{separator}dataforge/plugins/builtin",
         str(entrypoint),

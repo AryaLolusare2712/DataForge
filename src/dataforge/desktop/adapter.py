@@ -22,7 +22,7 @@ from dataforge.desktop.protocol import (
     parse_studio_json,
 )
 
-DATAFORGE_VERSION = "0.4.0"
+DATAFORGE_VERSION = "0.5.0"
 _MAX_PATH_CHARS = 4096
 _TEXT_SUFFIXES = frozenset({".txt", ".md"})
 _SUBTITLE_SUFFIXES = frozenset({".srt", ".vtt", ".ass", ".ssa"})
@@ -796,6 +796,83 @@ class DesktopAdapter:
                     raise ProtocolFault("DF618") from None
                 return service.eval_results_list(
                     limit=limit, run_id=str(payload.get("run_id") or "").strip() or None,
+                )
+            if method == "studio.recipes.list":
+                return service.recipes_list()
+            if method == "studio.bundles.list":
+                raw_limit = str(payload.get("limit") or "50").strip()
+                if len(raw_limit) > 3 or not (raw_limit.isascii() and raw_limit.isdigit()):
+                    raise ProtocolFault("DF618")
+                return service.bundles_list(
+                    modality=str(payload.get("modality") or "").strip() or None,
+                    limit=int(raw_limit),
+                )
+            if method == "studio.bundles.get":
+                return service.bundles_get(
+                    bundle_id=str(payload["bundle_id"]),
+                    verify=str(payload.get("verify") or "").strip().lower() == "true",
+                )
+            if method == "studio.bundles.register_asset":
+                metadata = (
+                    parse_studio_json(payload["metadata"])
+                    if str(payload.get("metadata") or "").strip()
+                    else None
+                )
+                rights = (
+                    parse_studio_json(payload["rights"])
+                    if str(payload.get("rights") or "").strip()
+                    else None
+                )
+                if metadata is not None and not isinstance(metadata, dict):
+                    raise ProtocolFault("DF618")
+                if rights is not None and not isinstance(rights, dict):
+                    raise ProtocolFault("DF618")
+                return service.bundles_register_asset(
+                    source_path=self._path(payload["source_path"]),
+                    media_type=str(payload["media_type"]),
+                    metadata=metadata,
+                    rights=rights,
+                    parent_digest=str(payload.get("parent_digest") or "").strip() or None,
+                    transform_fingerprint=str(payload.get("transform_fingerprint") or "").strip(),
+                )
+            if method == "studio.bundles.build":
+                samples = parse_studio_json(payload["samples"])
+                if not isinstance(samples, list):
+                    raise ProtocolFault("DF618")
+                raw_shard = str(payload.get("shard_size") or "").strip()
+                return service.bundles_build(
+                    modality=str(payload["modality"]),
+                    samples=samples,
+                    shard_size=int(raw_shard) if raw_shard else None,
+                )
+            if method == "studio.vlm.finetune.launch":
+                raw_epochs = str(payload.get("epochs") or "").strip()
+                raw_lora_r = str(payload.get("lora_r") or "").strip()
+                raw_lora_alpha = str(payload.get("lora_alpha") or "").strip()
+                raw_lr = str(payload.get("learning_rate") or "").strip()
+                raw_bs = str(payload.get("batch_size") or "").strip()
+                raw_seq = str(payload.get("max_seq_length") or "").strip()
+                raw_min_px = str(payload.get("min_pixels") or "").strip()
+                raw_max_px = str(payload.get("max_pixels") or "").strip()
+                raw_async = str(payload.get("async_mode") or "").strip().lower()
+                return service.vlm_finetune_launch(
+                    bundle_id=str(payload["bundle_id"]),
+                    base_model=str(payload["base_model"]),
+                    output_name=str(payload.get("output_name") or "").strip() or None,
+                    epochs=int(raw_epochs) if raw_epochs else 1,
+                    lora_r=int(raw_lora_r) if raw_lora_r else 16,
+                    lora_alpha=int(raw_lora_alpha) if raw_lora_alpha else None,
+                    learning_rate=float(raw_lr) if raw_lr else 2e-4,
+                    batch_size=int(raw_bs) if raw_bs else 1,
+                    max_seq_length=int(raw_seq) if raw_seq else 2048,
+                    min_pixels=int(raw_min_px) if raw_min_px else 256 * 28 * 28,
+                    max_pixels=int(raw_max_px) if raw_max_px else 1024 * 28 * 28,
+                    load_in_4bit=str(payload.get("load_in_4bit") or "").strip().lower() == "true",
+                    model_revision=str(payload.get("model_revision") or "").strip(),
+                    execution_mode=(str(payload.get("execution_mode") or "").strip() or None),  # type: ignore[arg-type]
+                    runtime_spec=str(payload.get("runtime_spec") or "").strip() or None,
+                    allow_unsloth_lgpl=str(payload.get("allow_unsloth_lgpl") or "").strip().lower() == "true",
+                    async_mode=(raw_async != "false"),
                 )
             if method == "studio.finetune.launch":
                 raw_lisa = str(payload.get("lisa_layers") or "").strip()
