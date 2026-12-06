@@ -37,10 +37,26 @@ _LEGACY_FILE_MAP = {
 }
 _SECRET_TEXT_PATTERNS = (
     re.compile(r"(ya29\.|1//)[A-Za-z0-9\-._~+/]+=*"),
-    re.compile(r"\bhf_[A-Za-z0-9]{10,}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9_-]{6,}"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{12,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b"),
-    re.compile(r"(?i)(bearer\s+|client_secret\s*[:=]\s*|api_key\s*[:=]\s*)\S+"),
+)
+_PRIVATE_KEY_BLOCK = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_AUTHORIZATION_VALUE = re.compile(
+    r"""(?i)(\bauthorization["']?\s*[:=]\s*(["'])?(?:bearer|basic)\s+)(?(2)[^\s"']+|\S+)"""
+)
+# Bare Basic requires a base64-like token. Preserve the common phrase "bearer of".
+_BARE_AUTH_VALUE = re.compile(
+    r"(?i)(\bbearer\s+)(?!of\b)[A-Za-z0-9\-._~+/=]+"
+    r"|(\bbasic\s+)(?=[A-Za-z0-9+/=]{12})[A-Za-z0-9+/]+={0,2}(?![A-Za-z0-9\-._~+/=])"
+)
+_CREDENTIAL_FIELD = re.compile(
+    r"""(?i)(?<![\w-])((?:client_secret|access_token|refresh_token|api_key|password|hf_token|"""
+    r"""x-colab-runtime-proxy-token)["']?\s*[:=]\s*)"""
+    r"""(?:(")(?:[^"\\]|\\[\s\S])*(?:"|\Z)|(')(?:[^'\\]|\\[\s\S])*(?:'|\Z)|"""
+    r"""(?!\[REDACTED(?:_[A-Z_]+)?\])[^\s"',;}\]]+)"""
 )
 _PAYLOAD_PREFIX = "dfsec1:"
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
@@ -95,12 +111,12 @@ def check_windows_keychain_compatibility(
 
 def redact_secret_text(text: str) -> str:
     """Strip common credential patterns from logs or error messages."""
-    cleaned = str(text or "")
-    for idx, pattern in enumerate(_SECRET_TEXT_PATTERNS):
-        if idx == len(_SECRET_TEXT_PATTERNS) - 1:
-            cleaned = pattern.sub(r"\1[REDACTED]", cleaned)
-        else:
-            cleaned = pattern.sub("[REDACTED_TOKEN]", cleaned)
+    cleaned = _PRIVATE_KEY_BLOCK.sub("[REDACTED_PRIVATE_KEY]", str(text or ""))
+    cleaned = _AUTHORIZATION_VALUE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _BARE_AUTH_VALUE.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = _CREDENTIAL_FIELD.sub(r"\1\2\3[REDACTED]\2\3", cleaned)
+    for pattern in _SECRET_TEXT_PATTERNS:
+        cleaned = pattern.sub("[REDACTED_TOKEN]", cleaned)
     return cleaned
 
 

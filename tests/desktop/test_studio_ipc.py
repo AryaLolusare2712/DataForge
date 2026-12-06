@@ -1170,3 +1170,219 @@ def test_studio_ipc_ssh_configure_probe_and_secrets_roundtrip_without_echo(
         adapter.close()
 
 
+def test_preference_and_eval_rpc_contracts(tmp_path: Path) -> None:
+    import hashlib
+
+    from dataforge.studio.eval_lab import EvalSuiteResult, ExperimentDiffResult
+    from dataforge.studio.service import StudioService
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    init_workspace(ws)
+    adapter = DesktopAdapter(start_workers=False)
+    uid = "00000000-0000-4000-8000-000000000100"
+
+    def send(method: str, **payload: str) -> dict:
+        return _send(adapter, uid, method, {"workspace": str(ws), **payload})
+
+    try:
+        pair = send("studio.pairs.add", trait="tone", prompt="Hi", positive_response="Hello", negative_response="Bye")["pair"]
+        report = send("studio.pairs.export_preference", trait="tone", output_name="example")
+        path = Path(report["path"])
+        assert path.parent == ws.resolve() / "studio" / "exports"
+        content = path.read_bytes()
+        assert json.loads(content) == {
+            "prompt": "Hi", "chosen": "Hello", "rejected": "Bye", "trait": "tone", "pair_id": pair["pair_id"],
+        }
+        assert report["sha256"] == hashlib.sha256(content).hexdigest()
+        assert report["pair_count"] == report["valid_count"] == 1
+        assert report["dropped_count"] == 0
+        assert report["qa"] == {
+            "empty_fields_count": 0,
+            "identical_response_count": 0,
+            "duplicate_prompt_count": 0,
+            "length_ratio_warnings": 0,
+            "valid_count": 1,
+            "dropped_count": 0,
+            "warnings": [],
+        }
+        assert report["trait"] == "tone"
+
+        svc = StudioService(ws)
+        config = {
+            "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+            "records": [{"prompt": "Hi", "output": "Hello"}],
+            "execution_mode": "notebook_fallback",
+        }
+        baseline = svc.finetune_launch(**config)["run"]["run_id"]
+        candidate = svc.finetune_launch(**config)["run"]["run_id"]
+        report = send(
+            "studio.eval.diff_runs", run_ids=json.dumps([baseline, candidate]), metrics='["train_loss"]',
+        )
+        diff = ExperimentDiffResult.from_dict(report)
+        assert diff.baseline_run_id == baseline
+        assert diff.run_ids == (baseline, candidate)
+        assert diff.summary["metrics"] == ["train_loss"]
+        assert diff.to_dict() == report
+
+        report = send(
+            "studio.eval.run_rubric", run_id=candidate,
+            rubric=json.dumps({
+                "rubric_id": "basic", "name": "Basic",
+                "rules": [{"rule_id": "hello", "kind": "contains", "target": "Hello"}],
+            }),
+            samples=json.dumps([{"prompt": "Hi", "output": "Hello"}]),
+        )
+        result = EvalSuiteResult.from_dict(report)
+        assert result.run_id == candidate
+        assert result.sample_count == 1
+        assert result.samples[0].output == "Hello"
+        assert result.overall_score == 100.0
+        assert result.passed_count == 1
+        assert len(result.samples[0].rule_scores) == 1
+        assert result.samples[0].rule_scores[0]["passed"] is True
+        assert result.to_dict() == report
+        eval_path = Path(report["artifact_path"])
+        assert eval_path.parent == ws.resolve() / "studio" / "evals"
+        assert json.loads(eval_path.read_text(encoding="utf-8")) == report
+        assert send("studio.eval.results.list", limit="200", run_id=candidate) == {"results": [report]}
+    finally:
+        adapter.close()
+
+
+def test_preference_finetune_and_notebook_rpc(tmp_path: Path) -> None:
+    import ast
+    import subprocess
+    import sys
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    init_workspace(ws)
+    adapter = DesktopAdapter(start_workers=False)
+    uid = "00000000-0000-4000-8000-000000000101"
+
+    def send(method: str, **payload: str) -> dict:
+        return _send(adapter, uid, method, {"workspace": str(ws), **payload})
+
+    try:
+        assert send("studio.colab.status")["colab_gpu_fallback_order"] == ["A100", "L4", "T4"]
+        order = send("studio.colab.configure", colab_gpu_fallback_order='[" h100 ","H100","g4"]')
+        assert order["colab_gpu_fallback_order"] == ["H100", "G4"]
+        assert send("studio.colab.configure", idle_timeout_minutes="15")["colab_gpu_fallback_order"] == ["H100", "G4"]
+
+        options = {
+            "training_objective": "orpo", "beta": "0.25", "preference_source": "pairs",
+            "pair_trait_filter": "tone", "resume_from_checkpoint": "checkpoint/1",
+            "colab_gpu_fallback_order": '["g4","T4"]',
+        }
+        expected = {**options, "beta": 0.25, "colab_gpu_fallback_order": ["G4", "T4"]}
+        launch = {
+            "base_model": "model", "manifest_artifact_id": "", "epochs": "1",
+            "lora_r": "16", "learning_rate": "0.0002", "runtime_spec": "", "execution_mode": "notebook_fallback",
+            "vaccine_vector_id": "",
+        }
+        notebook_options = {"base_model": "model"}
+        for method, payload in (
+            ("studio.finetune.launch", launch), ("studio.notebook.export", notebook_options),
+        ):
+            with pytest.raises(ProtocolFault) as error:
+                send(method, **payload, **options)
+            assert error.value.code == "DF618"
+        assert not (ws / "studio" / "scripts").exists()
+        assert not (ws / "studio" / "notebooks").exists()
+
+        send("studio.pairs.add", trait="tone", prompt="Hi", positive_response="Hello", negative_response="Bye")
+        mlx_launch = {**launch, "execution_mode": "local_mlx"}
+        seq2seq_model = "facebook/nllb-200-distilled-600M"
+        for method, payload in (
+            ("studio.finetune.launch", {**mlx_launch, **options}),
+            ("studio.finetune.launch", {
+                **mlx_launch, "manifest_artifact_id": "unused-manifest", "resume_from_checkpoint": "checkpoint/1",
+            }),
+            ("studio.finetune.launch", {**launch, **options, "base_model": seq2seq_model}),
+            ("studio.notebook.export", {**notebook_options, **options, "execution_mode": "local_mlx"}),
+            ("studio.notebook.export", {**notebook_options, **options, "base_model": seq2seq_model}),
+        ):
+            with pytest.raises(ProtocolFault) as error:
+                send(method, **payload)
+            assert error.value.code == "DF618"
+        assert not (ws / "studio" / "scripts").exists()
+        assert not (ws / "studio" / "notebooks").exists()
+
+        run = send("studio.finetune.launch", **launch, **options)["run"]
+        assert run["status"] == "ready_for_colab_notebook"
+        assert {key: run["config_summary"][key] for key in options} == expected
+        assert run["config_summary"]["record_count"] == 1
+        assert run["artifacts"]["preference_jsonl_path"] == run["artifacts"]["sft_jsonl_path"]
+
+        notebook = send("studio.notebook.export", **notebook_options, **options)
+        cells = json.loads(notebook["notebook_json"])["cells"]
+        sources = ["".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"]
+        config_expr = next(line for line in sources[-1].splitlines() if line.startswith("CONFIG = json.loads("))
+        config = json.loads(ast.literal_eval(config_expr.removeprefix("CONFIG = json.loads(").removesuffix(")")))
+        assert {key: config[key] for key in expected} == expected
+        assert config["dataset_path"] == "preference_dataset.jsonl"
+        assert (ws / notebook["relative_path"]).is_file()
+        subprocess.run([sys.executable, "-c", sources[-2]], cwd=tmp_path, check=True)
+        assert (tmp_path / "preference_dataset.jsonl").read_bytes() == Path(run["artifacts"]["preference_jsonl_path"]).read_bytes()
+    finally:
+        adapter.close()
+
+
+def test_phase_one_model_validation_and_round_trips() -> None:
+    from dataforge.studio.eval_lab import (
+        EvalRubricRule,
+        EvalRubricSpec,
+        EvalSuiteRequest,
+    )
+    from dataforge.studio.finetune import FinetuneJobConfig
+    from dataforge.studio.models import ColabConfig, ColabFallbackState, StudioError
+
+    state = ColabFallbackState("gpu_a100", "gpu_t4", attempted_specs=("gpu_a100", "gpu_t4"))
+    assert ColabFallbackState.from_dict(state.to_dict()) == state
+    assert ColabConfig.from_dict({}).colab_gpu_fallback_order == ("A100", "L4", "T4")
+    for options in (
+        {"beta": True}, {"beta": float("inf")}, {"training_objective": "ppo"},
+        {"preference_source": "file"}, {"resume_from_checkpoint": r"C:..\file"},
+        {"resume_from_checkpoint": "\t"}, {"colab_gpu_fallback_order": ()},
+    ):
+        with pytest.raises(StudioError) as error:
+            FinetuneJobConfig("model", "sft.jsonl", "job", **options)
+        assert error.value.code == "DF618"
+
+    rule = EvalRubricRule("rule", "contains", target="Hello")
+    spec = EvalRubricSpec("rubric", "Sample", (rule,))
+    request = EvalSuiteRequest("Sample", spec, samples=({"prompt": "Hi", "output": "Hello"},))
+    assert isinstance(request.to_dict()["rubric"]["rules"], list)
+    assert EvalSuiteRequest.from_dict(request.to_dict()) == request
+    with pytest.raises(StudioError, match="pass_threshold"):
+        EvalRubricSpec("rubric", "Sample", (rule,), pass_threshold=101)
+
+
+def test_phase_one_exports_and_eval_reject_symlinked_workspace_artifacts(tmp_path: Path) -> None:
+    from dataforge.studio.models import StudioError
+    from dataforge.studio.service import StudioService
+
+    ws = tmp_path / "workspace"
+    svc = StudioService(ws)
+    svc.studio_dir.mkdir(parents=True, exist_ok=True)
+    svc.runs_dir.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    unrelated_file = external / "data.json"
+    unrelated_file.write_text("[]", encoding="utf-8")
+    try:
+        svc.pair_store.path.symlink_to(unrelated_file)
+        (svc.runs_dir / "linked.json").symlink_to(unrelated_file)
+        svc.exports_dir.symlink_to(external, target_is_directory=True)
+    except OSError:
+        pytest.skip("Creating symlinks requires privileges on some Windows hosts")
+
+    with pytest.raises(StudioError, match="safely export"):
+        svc.pairs_export_preference()
+    svc.pair_store.path.unlink()
+    with pytest.raises(StudioError, match="safely export"):
+        svc.pairs_export_preference()
+    with pytest.raises(StudioError, match="safely load"):
+        svc.eval_diff_runs(run_ids=("linked", "missing"))
+    assert list(external.iterdir()) == [unrelated_file]

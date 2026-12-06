@@ -3883,6 +3883,7 @@ async fn studio_colab_configure(
     local_python: Option<String>,
     local_device: Option<String>,
     idle_timeout_minutes: Option<i64>,
+    colab_gpu_fallback_order: Option<Vec<String>>,
 ) -> Result<Value, DesktopDiagnostic> {
     let mut payload = serde_json::json!({
         "client_id": client_id,
@@ -3922,6 +3923,9 @@ async fn studio_colab_configure(
                 Value::String(idle_min.to_string()),
             );
         }
+    }
+    if let Some(order) = colab_gpu_fallback_order {
+        payload["colab_gpu_fallback_order"] = Value::String(serde_json::json!(order).to_string());
     }
     workspace_data_request_async(
         app,
@@ -4174,6 +4178,110 @@ async fn studio_pairs_from_dataset(
     .await
 }
 
+fn studio_optional_payload<const N: usize>(
+    fields: [(&str, Option<String>); N],
+) -> serde_json::Map<String, Value> {
+    fields
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_owned(), Value::String(value?))))
+        .collect()
+}
+
+#[tauri::command]
+async fn studio_pairs_export_preference(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    trait_name: Option<String>,
+    output_name: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    workspace_data_request_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.pairs.export_preference",
+        Value::Object(studio_optional_payload([("trait", trait_name), ("output_name", output_name)])),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_eval_diff_runs(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    run_ids: Vec<String>,
+    metrics: Option<Vec<String>>,
+) -> Result<Value, DesktopDiagnostic> {
+    let payload = studio_optional_payload([
+        ("run_ids", Some(serde_json::json!(run_ids).to_string())),
+        ("metrics", metrics.map(|items| serde_json::json!(items).to_string())),
+    ]);
+    workspace_data_request_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.eval.diff_runs",
+        Value::Object(payload),
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn studio_eval_run_rubric(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    rubric: serde_json::Map<String, Value>,
+    suite_name: Option<String>,
+    run_id: Option<String>,
+    adapter_path: Option<String>,
+    samples: Option<Vec<serde_json::Map<String, Value>>>,
+    execution_mode: Option<String>,
+    runtime_spec: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let payload = studio_optional_payload([
+        ("rubric", Some(Value::Object(rubric).to_string())),
+        ("suite_name", suite_name),
+        ("run_id", run_id),
+        ("adapter_path", adapter_path),
+        ("samples", samples.map(|items| serde_json::json!(items).to_string())),
+        ("execution_mode", execution_mode),
+        ("runtime_spec", runtime_spec),
+    ]);
+    workspace_data_request_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.eval.run_rubric",
+        Value::Object(payload),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn studio_eval_results_list(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<Mutex<Bridge>>>,
+    preferences: State<'_, Arc<Mutex<WorkspacePreference>>>,
+    limit: Option<i64>,
+    run_id: Option<String>,
+) -> Result<Value, DesktopDiagnostic> {
+    let payload = studio_optional_payload([
+        ("limit", limit.map(|value| value.to_string())),
+        ("run_id", run_id),
+    ]);
+    workspace_data_request_async(
+        app,
+        Arc::clone(state.inner()),
+        Arc::clone(preferences.inner()),
+        "studio.eval.results.list",
+        Value::Object(payload),
+    )
+    .await
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn studio_finetune_launch(
@@ -4189,6 +4297,12 @@ async fn studio_finetune_launch(
     execution_mode: String,
     vaccine_vector_id: String,
     lisa_layers: Option<String>,
+    training_objective: Option<String>,
+    beta: Option<f64>,
+    preference_source: Option<String>,
+    pair_trait_filter: Option<String>,
+    resume_from_checkpoint: Option<String>,
+    colab_gpu_fallback_order: Option<Vec<String>>,
 ) -> Result<Value, DesktopDiagnostic> {
     let mut payload = serde_json::Map::new();
     payload.insert("base_model".to_owned(), Value::String(base_model));
@@ -4205,6 +4319,14 @@ async fn studio_finetune_launch(
     if let Some(lisa) = lisa_layers.filter(|s| !s.trim().is_empty()) {
         payload.insert("lisa_layers".to_owned(), Value::String(lisa));
     }
+    payload.extend(studio_optional_payload([
+        ("training_objective", training_objective),
+        ("beta", beta.map(|value| value.to_string())),
+        ("preference_source", preference_source),
+        ("pair_trait_filter", pair_trait_filter),
+        ("resume_from_checkpoint", resume_from_checkpoint),
+        ("colab_gpu_fallback_order", colab_gpu_fallback_order.map(|order| serde_json::json!(order).to_string())),
+    ]));
     let result = workspace_long_request_async(
         app.clone(),
         Arc::clone(state.inner()),
@@ -4652,6 +4774,12 @@ async fn studio_notebook_export(
     vaccine_vector_id: Option<String>,
     lisa_layers: Option<String>,
     scratchpad_code: Option<String>,
+    training_objective: Option<String>,
+    beta: Option<f64>,
+    preference_source: Option<String>,
+    pair_trait_filter: Option<String>,
+    resume_from_checkpoint: Option<String>,
+    colab_gpu_fallback_order: Option<Vec<String>>,
 ) -> Result<Value, DesktopDiagnostic> {
     let mut payload = serde_json::Map::new();
     payload.insert("base_model".to_owned(), Value::String(base_model));
@@ -4685,6 +4813,14 @@ async fn studio_notebook_export(
         "scratchpad_code".to_owned(),
         Value::String(scratchpad_code.unwrap_or_default()),
     );
+    payload.extend(studio_optional_payload([
+        ("training_objective", training_objective),
+        ("beta", beta.map(|value| value.to_string())),
+        ("preference_source", preference_source),
+        ("pair_trait_filter", pair_trait_filter),
+        ("resume_from_checkpoint", resume_from_checkpoint),
+        ("colab_gpu_fallback_order", colab_gpu_fallback_order.map(|order| serde_json::json!(order).to_string())),
+    ]));
     workspace_request_with_timeout_async(
         app,
         Arc::clone(state.inner()),
@@ -5926,6 +6062,10 @@ pub fn run() {
             studio_pairs_add,
             studio_pairs_delete,
             studio_pairs_from_dataset,
+            studio_pairs_export_preference,
+            studio_eval_diff_runs,
+            studio_eval_run_rubric,
+            studio_eval_results_list,
             studio_finetune_launch,
             studio_steering_extract,
             studio_steering_compare,

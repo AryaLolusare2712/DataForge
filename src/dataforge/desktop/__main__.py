@@ -92,20 +92,20 @@ def _serve_requests(adapter: DesktopAdapter, input_stream: BinaryIO, output_stre
             request_id = request.request_id
             try:
                 result = adapter.dispatch(request)
+                _write_message(
+                    output_stream,
+                    {
+                        "protocol": PROTOCOL_VERSION,
+                        "type": "response",
+                        "id": request_id,
+                        "ok": True,
+                        "result": result,
+                        "diagnostics": [],
+                    },
+                )
             except ProtocolFault as fault:
                 _write_message(output_stream, _error_response(fault, request_id))
                 continue
-            _write_message(
-                output_stream,
-                {
-                    "protocol": PROTOCOL_VERSION,
-                    "type": "response",
-                    "id": request.request_id,
-                    "ok": True,
-                    "result": result,
-                    "diagnostics": [],
-                },
-            )
             if request.method == "shutdown":
                 return 0
         except ProtocolFault as fault:

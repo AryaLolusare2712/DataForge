@@ -30,10 +30,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from dataforge.security.secrets import (
     SECRET_COLAB_TOKEN,
     WorkspaceSecretVault,
+    redact_secret_text,
     secure_wipe_file,
 )
 
-from .models import StudioError
+from .models import StudioError, normalize_colab_fallback_order
 from .telemetry import consume_dataforge_event_lines, parse_dataforge_events
 
 COLAB_API_BASE = "https://colaboratory.googleapis.com/v1beta"
@@ -86,6 +87,95 @@ _TRANSIENT_RUNTIME_ERROR_MARKERS: tuple[str, ...] = (
     "HTTP 503",
     "UNAVAILABLE",
 )
+_COLAB_DISCONNECT_MARKERS = (
+    "PREEMPT",
+    "DISCONNECT",
+    "CONNECTION RESET",
+    "CONNECTIONRESETERROR",
+    "CONNECTION LOST",
+    "LOST CONNECTION",
+    "CONNECTION ABORTED",
+    "BROKEN PIPE",
+    "WEBSOCKET CLOSED",
+    "ENDED BEFORE MATCHING REPLY AND IDLE STATE",
+    "HTTP 502",
+    "HTTP 503",
+    "HTTP 504",
+    "HTTP/1.1 503",
+    "UNAVAILABLE",
+)
+_COLAB_TOKEN_RE = re.compile(
+    r"""(?:ya29\.|1//|\bhf_|\bBearer[^\S\r\n]+)(?!\[REDACTED)[^\s"'&,;}\]]+""", re.IGNORECASE,
+)
+_BASIC_AUTH_RE = re.compile(r"""\bBasic[^\S\r\n]+([A-Za-z0-9+/]{4,}={0,2})(?=[\s"'&,;}\]]|$)""", re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(
+    r"""(\bauthorization[ \t]*[:=][ \t]*)(?:basic|bearer|token)[ \t]+[^\s"'&,;}\]]+""",
+    re.IGNORECASE,
+)
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----.*?-----END \1-----",
+    re.DOTALL,
+)
+_COLAB_SECRET_FIELDS = frozenset({
+    "access_token", "refresh_token", "client_secret", "authorization",
+    "x-colab-runtime-proxy-token", "api_key", "password", "hf_token",
+})
+_COLAB_SECRET_VALUE_RE = re.compile(
+    r"(?P<label>(?:\b(?:" + "|".join(map(re.escape, sorted(_COLAB_SECRET_FIELDS))) + r""")\b(?:\\?["'])?\s*[:=]|[?&]token=)\s*)"""
+    r"""(?P<value>\\".*?\\"|\\'.*?\\'|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[REDACTED\]|[^\s"'&,;}\]]+)""",
+    re.IGNORECASE,
+)
+
+
+def redact_colab_sensitive_text(text: str) -> str:
+    """Remove credential values from Colab errors and telemetry."""
+    def redact_field(match: re.Match[str]) -> str:
+        value = match["value"]
+        quote = value[:2] if value.startswith(('\\"', "\\'")) else value[:1]
+        if quote not in ('"', "'", '\\"', "\\'"):
+            quote = ""
+        return f"{match['label']}{quote}[REDACTED]{quote}"
+
+    def redact_basic(match: re.Match[str]) -> str:
+        with contextlib.suppress(ValueError):
+            credential = match[1]
+            if b":" in base64.b64decode(credential + "=" * (-len(credential) % 4), validate=True):
+                return "[REDACTED]"
+        return match[0]
+
+    def redact_unlabeled(value: str) -> str:
+        return redact_secret_text(_COLAB_TOKEN_RE.sub("[REDACTED]", value))
+
+    text = _PRIVATE_KEY_RE.sub("[REDACTED]", text)
+    text = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
+    text = _BASIC_AUTH_RE.sub(redact_basic, text)
+    parts = []
+    start = 0
+    for match in _COLAB_SECRET_VALUE_RE.finditer(text):
+        parts.append(redact_unlabeled(text[start:match.start()]))
+        parts.append(redact_field(match))
+        start = match.end()
+    parts.append(redact_unlabeled(text[start:]))
+    return "".join(parts)
+
+
+def _redact_colab_output(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_colab_sensitive_text(value)
+    if isinstance(value, Mapping):
+        cleaned = {}
+        for key, item in value.items():
+            if isinstance(key, str) and (
+                key.lower() in _COLAB_SECRET_FIELDS or (key.lower() == "token" and isinstance(item, str))
+            ):
+                cleaned[key] = "[REDACTED]"
+            else:
+                safe_key = redact_colab_sensitive_text(key) if isinstance(key, str) else key
+                cleaned[safe_key] = _redact_colab_output(item)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return type(value)(_redact_colab_output(item) for item in value)
+    return value
 
 
 def _is_transient_runtime_error(message: str) -> bool:
@@ -93,13 +183,20 @@ def _is_transient_runtime_error(message: str) -> bool:
     return any(marker in upper for marker in _TRANSIENT_RUNTIME_ERROR_MARKERS)
 
 
+def _is_runtime_disconnect(message: str) -> bool:
+    upper = message.upper()
+    return any(marker in upper for marker in _COLAB_DISCONNECT_MARKERS)
+
+
 def _format_colab_operation_error(error: Any) -> str:
     """Format a Colab LRO error dict into concise text preserving code and reason."""
     if not isinstance(error, Mapping):
-        return f"Colab runtime creation failed: {error}"
+        return redact_colab_sensitive_text(f"Colab runtime creation failed: {error}")
     parts: list[str] = []
     if error.get("code") is not None:
         parts.append(f"code {error['code']}")
+    if isinstance(error.get("status"), str) and error["status"]:
+        parts.append(error["status"])
     reasons: list[str] = []
     details = error.get("details")
     if isinstance(details, Sequence) and not isinstance(details, (str, bytes)):
@@ -114,7 +211,7 @@ def _format_colab_operation_error(error: Any) -> str:
     if parts:
         header += f" ({', '.join(parts)})"
     msg = str(error.get("message") or "").strip()
-    return f"{header}: {msg}" if msg else header
+    return redact_colab_sensitive_text(f"{header}: {msg}" if msg else header)
 
 
 def _extract_accelerator_token(value: str) -> str:
@@ -204,6 +301,38 @@ def normalize_runtime_spec(
     if "vram_gb" not in out and accel in _KNOWN_VRAM_GB:
         out["vram_gb"] = _KNOWN_VRAM_GB[accel]
     return out
+
+
+def build_colab_fallback_candidates(
+    requested_spec: str,
+    *,
+    fallback_order: Sequence[str] | None = None,
+    eligible_specs: Sequence[Mapping[str, Any]] | None = None,
+) -> list[str]:
+    """Return the requested spec followed by one eligible spec per fallback GPU tier."""
+    requested = to_colab_runtime_key(requested_spec)
+    candidates = [_derive_spec_id(requested)]
+    if requested["variant"] != "VARIANT_GPU":
+        return candidates
+
+    eligible_ids: set[str] | None = None
+    if eligible_specs is not None:
+        eligible_ids = set()
+        for item in eligible_specs:
+            spec = normalize_runtime_spec(item)
+            if spec["eligible"]:
+                eligible_ids.add(_derive_spec_id(spec["key"]))
+
+    for accelerator in normalize_colab_fallback_order(fallback_order):
+        if accelerator == requested["accelerator"]:
+            continue
+        for spec_id, key in _LEGACY_TO_V1BETA_KEY.items():
+            if key["variant"] != "VARIANT_GPU" or key["accelerator"] != accelerator:
+                continue
+            if eligible_ids is None or spec_id in eligible_ids:
+                candidates.append(spec_id)
+                break
+    return candidates
 
 
 DEFAULT_COLAB_SPECS: tuple[dict[str, Any], ...] = (
@@ -592,7 +721,7 @@ def _post_token_form(
             err_code = str(err_body.get("error") or "").strip()
             err_desc = str(err_body.get("error_description") or "").strip()
             joined = f"{err_code}: {err_desc}".strip(": ") if (err_code or err_desc) else ""
-            cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", joined).strip()
+            cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", redact_colab_sensitive_text(joined)).strip()
             if cleaned:
                 detail = cleaned[:160]
         suffix = f" ({detail})" if detail else ""
@@ -792,7 +921,7 @@ def run_loopback_oauth_login(
         server_thread.join(timeout=2)
 
     if result_box["error"]:
-        raise StudioError("DF618", result_box["error"])
+        raise StudioError("DF618", redact_colab_sensitive_text(result_box["error"]))
     code = result_box["code"]
     if not code:
         raise StudioError("DF618", "No authorization code received")
@@ -976,7 +1105,7 @@ def _execute_via_jupyter_ws(
         head_text = head_raw.decode("latin-1")
         status_line = head_text.split("\r\n", 1)[0]
         if "101" not in status_line or expected_accept.lower() not in head_text.lower():
-            raise StudioError("DF099", f"Jupyter WebSocket handshake failed: {status_line}")
+            raise StudioError("DF099", redact_colab_sensitive_text(f"Jupyter WebSocket handshake failed: {status_line}"))
 
         buf = bytearray(leftover)
 
@@ -1071,7 +1200,7 @@ def _execute_via_jupyter_ws(
                 if on_event is not None:
                     for item in live_events:
                         with contextlib.suppress(Exception):
-                            on_event(item)
+                            on_event(_redact_colab_output(item))
             elif mtype == "execute_reply":
                 got_reply = content.get("status") in ("ok", "error", "aborted")
             elif mtype == "status" and content.get("execution_state") == "idle":
@@ -1084,12 +1213,13 @@ def _execute_via_jupyter_ws(
             _, tail_events = consume_dataforge_event_lines(stdout_buf, "", flush=True)
             for item in tail_events:
                 with contextlib.suppress(Exception):
-                    on_event(item)
+                    on_event(_redact_colab_output(item))
         if not (got_reply and got_idle):
             raise StudioError("DF099", "Colab Jupyter execution ended before matching reply and idle state")
         result = extract_jupyter_ws_result(collected, msg_id=msg_id)
         if result["status"] != "ok" or result["error"]:
-            raise StudioError("DF099", f"Colab remote kernel error: {result['error'] or 'execution failed'}")
+            detail = redact_colab_sensitive_text(str(result["error"] or "execution failed"))
+            raise StudioError("DF099", f"Colab remote kernel error: {detail}")
         return result
     finally:
         with contextlib.suppress(OSError):
@@ -1134,9 +1264,12 @@ class ColabApiClient:
         if payload is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode("utf-8")
-        status, _resp_headers, raw = self._transport(method, url, headers, body)
+        try:
+            status, _resp_headers, raw = self._transport(method, url, headers, body)
+        except StudioError as exc:
+            raise StudioError(exc.code, redact_colab_sensitive_text(exc.message)) from None
         if status >= 400:
-            raise StudioError("DF099", f"Colab HTTP {status} for {method} {url}")
+            raise StudioError("DF099", redact_colab_sensitive_text(f"Colab HTTP {status} for {method} {url}"))
         if not raw:
             return {}
         try:
@@ -1714,7 +1847,7 @@ class ColabApiClient:
                 include_oauth_bearer=False,
             )
         except StudioError as exc:
-            raise ColabExecutionNotStartedError(exc.code, exc.message) from exc
+            raise ColabExecutionNotStartedError(exc.code, redact_colab_sensitive_text(exc.message)) from None
         session_id = str(session.get("id") or uuid.uuid4().hex)
         kernel = session.get("kernel") if isinstance(session.get("kernel"), Mapping) else {}
         kernel_id = str(kernel.get("id") or "")
@@ -1739,7 +1872,7 @@ class ColabApiClient:
                     for item in exec_resp.get("events") or parse_dataforge_events(str(exec_resp.get("stdout") or "")):
                         if isinstance(item, dict):
                             with contextlib.suppress(Exception):
-                                on_event(item)
+                                on_event(_redact_colab_output(item))
             stdout = str(exec_resp.get("stdout") or "")
             return {
                 "session_id": session_id,
@@ -1764,7 +1897,7 @@ class ColabApiClient:
         if on_event is not None:
             for item in events:
                 with contextlib.suppress(Exception):
-                    on_event(item)
+                    on_event(_redact_colab_output(item))
         return {
             "session_id": session_id,
             "kernel_id": kernel_id,

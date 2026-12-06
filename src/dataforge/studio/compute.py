@@ -2,25 +2,40 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import inspect
+import json
 import os
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .colab import (
     DEFAULT_COLAB_SPECS,
-    GPU_FALLBACK_ORDER,
+    GPU_FALLBACK_ORDER as GPU_FALLBACK_ORDER,
     ColabApiClient,
     ColabStreamingUnavailableError,
     ColabTokenStore,
+    _is_runtime_disconnect,
+    _is_transient_runtime_error,
+    _redact_colab_output,
+    build_colab_fallback_candidates,
+    redact_colab_sensitive_text,
     to_colab_runtime_key,
 )
 from .local import StudioRunCancelled, probe_local_compute, terminate_local_process_tree
-from .models import ColabConfig, StudioError, utc_now_iso
+from .models import (
+    DEFAULT_COLAB_FALLBACK_ORDER,
+    ColabConfig,
+    ColabFallbackState,
+    StudioError,
+    normalize_colab_fallback_order,
+    utc_now_iso,
+    validate_checkpoint_path,
+)
 from .telemetry import (
     DATAFORGE_EVENT_PREFIX,
     EXPORT_DIRECT_DOWNLOAD_CAP_BYTES,
@@ -57,6 +72,9 @@ __all__ = [
 ]
 
 
+_DEFAULT_REQUEST_FALLBACK_ORDER = (*DEFAULT_COLAB_FALLBACK_ORDER,)
+
+
 def _sample_progress_events(
     events: list[dict[str, Any]],
     *,
@@ -90,6 +108,8 @@ class ComputeLaunchRequest:
     on_process_start: Callable[[Any], None] | None = None
     allow_gpu_fallback: bool = False
     extra: Mapping[str, Any] = field(default_factory=dict)
+    colab_gpu_fallback_order: tuple[str, ...] = _DEFAULT_REQUEST_FALLBACK_ORDER
+    resume_from_checkpoint: str | None = None
 
 
 @dataclass
@@ -255,6 +275,37 @@ class LocalMlxComputeBackend(LocalComputeBackend):
         return normalized
 
 
+class _ColabRuntimeDisconnected(StudioError):
+    """Retryable loss of a Colab runtime during execution."""
+
+
+def _with_fallback_checkpoint(script: str, checkpoint: str) -> str:
+    """Update the generated training config while keeping the path as JSON data."""
+    try:
+        assignments = ast.parse(script).body
+    except SyntaxError:
+        return script
+    for node in assignments:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "CONFIG"):
+            continue
+        call = node.value
+        if not (isinstance(call, ast.Call) and ast.unparse(call.func) == "json.loads"
+                and len(call.args) == 1 and isinstance(call.args[0], ast.Constant)
+                and isinstance(call.args[0].value, str)):
+            continue
+        try:
+            config = json.loads(call.args[0].value)
+        except ValueError:
+            continue
+        if isinstance(config, dict) and "resume_from_checkpoint" in config:
+            config["fallback_resume_checkpoint"] = checkpoint
+            lines = script.splitlines(keepends=True)
+            lines[node.lineno - 1:node.end_lineno] = [f"CONFIG = json.loads({json.dumps(config)!r})\n"]
+            return "".join(lines)
+    return script
+
+
 class ColabComputeBackend:
     """Compute backend orchestrating ephemeral BYO-account Google Colab GPU runtimes."""
 
@@ -283,18 +334,163 @@ class ColabComputeBackend:
             "specs_count": len(DEFAULT_COLAB_SPECS),
         }
 
-    def launch(self, request: ComputeLaunchRequest) -> dict[str, Any]:
-        def check_cancelled() -> None:
-            if request.cancel_event is not None and request.cancel_event.is_set():
-                raise StudioRunCancelled("Cancelled by user")
+    @staticmethod
+    def _check_cancelled(request: ComputeLaunchRequest) -> None:
+        if request.cancel_event is not None and request.cancel_event.is_set():
+            raise StudioRunCancelled("Cancelled by user")
 
-        check_cancelled()
+    def launch(self, request: ComputeLaunchRequest) -> dict[str, Any]:
+        try:
+            return _redact_colab_output(self._launch(request))
+        except StudioError as exc:
+            raise type(exc)(exc.code, redact_colab_sensitive_text(exc.message)) from None
+        except Exception as exc:
+            clean = redact_colab_sensitive_text(str(exc))
+            if clean != str(exc):
+                if isinstance(exc, OSError):
+                    raise OSError(clean) from None
+                raise StudioError("DF099", clean) from None
+            raise
+
+    def _launch(self, request: ComputeLaunchRequest) -> dict[str, Any]:
+        self._check_cancelled(request)
         cfg = self._get_config()
         token = str(request.extra.get("token") or "")
         if not token:
             token = self._token_store.ensure_fresh_access_token(client_id=cfg.client_id)
         spec_id = request.runtime_spec or cfg.default_spec
-        allow_fallback = bool(request.allow_gpu_fallback)
+        primary_key = to_colab_runtime_key(spec_id)
+        allow_fallback = request.allow_gpu_fallback and primary_key["variant"] == "VARIANT_GPU"
+        # The dataclass's shared default lets existing callers inherit the workspace setting.
+        order = request.colab_gpu_fallback_order
+        if not order or order is _DEFAULT_REQUEST_FALLBACK_ORDER:
+            order = cfg.colab_gpu_fallback_order
+        order = normalize_colab_fallback_order(order)
+
+        explicit_checkpoint = request.resume_from_checkpoint
+        if explicit_checkpoint is not None:
+            validate_checkpoint_path(explicit_checkpoint)
+            if not explicit_checkpoint.strip():
+                explicit_checkpoint = None
+        resumed_checkpoint = None
+        latest_checkpoint = None
+
+        def track_checkpoint(event: Mapping[str, Any]) -> None:
+            nonlocal latest_checkpoint, resumed_checkpoint
+            stage = event.get("stage")
+            if stage in ("checkpoint", "checkpoint_resumed"):
+                path = event.get("checkpoint_path") or event.get("path") or event.get("checkpoint")
+                if (
+                    isinstance(path, str) and path.strip() and "[REDACTED" not in path
+                    and redact_colab_sensitive_text(path) == path
+                ):
+                    with contextlib.suppress(StudioError):
+                        validate_checkpoint_path(path)
+                        if stage == "checkpoint_resumed":
+                            resumed_checkpoint = path
+                        else:
+                            latest_checkpoint = path
+
+        def on_event(event: dict[str, Any]) -> None:
+            track_checkpoint(event)
+            if request.on_event is not None:
+                request.on_event(_redact_colab_output(event))
+
+        client = self._client_factory_getter()(token)
+        eligible_specs = None
+        self._check_cancelled(request)
+        if allow_fallback and hasattr(client, "list_runtime_specs"):
+            with contextlib.suppress(StudioError):
+                eligible_specs = client.list_runtime_specs()
+        candidates = (
+            build_colab_fallback_candidates(spec_id, fallback_order=order, eligible_specs=eligible_specs)
+            if allow_fallback else [spec_id]
+        )
+        # One allocation per candidate lets the backend observe and cancel each transition.
+        create_kwargs: dict[str, Any] = {"fallback_specs": None}
+        if allow_fallback and isinstance(client, ColabApiClient):
+            create_kwargs["max_retries"] = 0
+        attempted: list[str] = []
+        fallback_events: list[dict[str, Any]] = []
+        reason = ""
+        attempt_request = request
+        for index, candidate in enumerate(candidates):
+            self._check_cancelled(request)
+            if request.on_stage is not None:
+                request.on_stage("allocating_gpu")
+            self._check_cancelled(request)
+            attempted.append(candidate)
+            has_next = index + 1 < len(candidates)
+            try:
+                runtime = client.create_runtime(to_colab_runtime_key(candidate), **create_kwargs)
+            except StudioError as exc:
+                self._check_cancelled(request)
+                reason = redact_colab_sensitive_text(exc.message)
+                if not _is_transient_runtime_error(exc.message):
+                    raise
+                if not has_next:
+                    if not request.allow_gpu_fallback:
+                        reason += " — Enable Auto GPU fallback or select another eligible GPU (e.g. gpu_t4_highmem, gpu_l4)."
+                    raise StudioError(exc.code, reason) from None
+                active_spec = candidate
+            else:
+                active_spec = str(runtime.get("_resolved_spec_id") or candidate)
+                resumed_checkpoint = None
+                try:
+                    result = self._run_on_runtime(
+                        attempt_request, client=client, token=token, runtime=runtime,
+                        resolved_spec_id=active_spec, on_event=on_event,
+                    )
+                except _ColabRuntimeDisconnected as exc:
+                    self._check_cancelled(request)
+                    if not has_next:
+                        raise StudioError(exc.code, exc.message) from None
+                    reason = exc.message
+                    if latest_checkpoint is not None:
+                        attempt_request = replace(
+                            request, script=_with_fallback_checkpoint(request.script, latest_checkpoint),
+                        )
+                else:
+                    for event in result.get("events") or ():
+                        if isinstance(event, Mapping):
+                            track_checkpoint(event)
+                    result["fallback_state"] = ColabFallbackState(
+                        requested_spec=spec_id,
+                        active_spec=active_spec,
+                        fallback_order=order,
+                        attempted_specs=tuple(attempted),
+                        fallback_triggered=bool(fallback_events),
+                        reason=reason,
+                        resumed_checkpoint=resumed_checkpoint or (explicit_checkpoint if fallback_events else None),
+                        last_checkpoint=latest_checkpoint,
+                    ).to_dict()
+                    if fallback_events:
+                        result["events"] = [*fallback_events, *(result.get("events") or ())]
+                    return result
+
+            self._check_cancelled(request)
+            event = {
+                "stage": "gpu_fallback",
+                "from_spec": active_spec,
+                "to_spec": candidates[index + 1],
+                "reason": reason,
+                "resumed_checkpoint": resumed_checkpoint,
+                "last_checkpoint": latest_checkpoint,
+            }
+            fallback_events.append(event)
+            on_event(event)
+        raise StudioError("DF099", "No Colab GPU candidates available")
+
+    def _run_on_runtime(
+        self,
+        request: ComputeLaunchRequest,
+        *,
+        client: ColabApiClient,
+        token: str,
+        runtime: Mapping[str, Any],
+        resolved_spec_id: str,
+        on_event: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
         if "max_direct_download_bytes" in request.extra:
             raw_cap = request.extra.get("max_direct_download_bytes")
             max_direct_bytes = (
@@ -322,69 +518,26 @@ class ColabComputeBackend:
             if isinstance(raw_chunk, int) and not isinstance(raw_chunk, bool) and raw_chunk > 0
             else None
         )
-
-        client_factory = self._client_factory_getter()
-        client = client_factory(token)
-        if request.on_stage is not None:
-            request.on_stage("allocating_gpu")
-        primary_key = to_colab_runtime_key(spec_id)
-        fallback_keys: list[dict[str, str]] | None = None
-        if allow_fallback and primary_key["variant"] == "VARIANT_GPU":
-            eligible_ids: set[str] | None = None
-            with contextlib.suppress(StudioError):
-                specs = client.list_runtime_specs()
-                if specs:
-                    eligible_ids = {
-                        str(item.get("spec_id") or "")
-                        for item in specs
-                        if item.get("eligible") is True
-                    }
-            candidates = [
-                cand
-                for cand in GPU_FALLBACK_ORDER
-                if cand != spec_id and (eligible_ids is None or cand in eligible_ids)
-            ]
-            if candidates:
-                fallback_keys = [to_colab_runtime_key(cand) for cand in candidates]
-        try:
-            runtime = client.create_runtime(primary_key, fallback_specs=fallback_keys)
-        except StudioError as exc:
-            upper = exc.message.upper()
-            transient = any(
-                marker in upper
-                for marker in ("NO_RUNTIMES", "RESOURCE_EXHAUSTED", "HTTP 429", "HTTP 503", "UNAVAILABLE")
-            )
-            if transient and not allow_fallback:
-                raise StudioError(
-                    exc.code,
-                    f"{exc.message} — Enable Auto GPU fallback or select another eligible GPU (e.g. gpu_t4_highmem, gpu_l4).",
-                ) from None
-            raise
-
-        resolved_spec_id = str(runtime.get("_resolved_spec_id") or spec_id)
         runtime_name = str(runtime.get("name") or "")
         connection_info = runtime.get("connectionInfo")
-        if not isinstance(connection_info, Mapping):
-            if runtime_name:
-                with contextlib.suppress(StudioError):
-                    client.delete_runtime(runtime_name)
-            raise StudioError("DF099", "Colab runtime missing connectionInfo")
 
         had_error = False
         preserve_runtime = False
         try:
-            check_cancelled()
+            self._check_cancelled(request)
+            if not isinstance(connection_info, Mapping):
+                raise StudioError("DF099", "Colab runtime missing connectionInfo")
             base_url = str(connection_info.get("url") or connection_info.get("baseUrl") or "").lower()
             in_colab = "colab.dev" in base_url
             if request.on_stage is not None:
                 request.on_stage("uploading_dataset")
             for remote_name, content in request.uploads:
-                check_cancelled()
+                self._check_cancelled(request)
                 target_path = to_jupyter_contents_path(remote_name, in_colab=in_colab)
                 client.upload_file_to_jupyter(connection_info, target_path, content)
             if request.on_stage is not None:
                 request.on_stage("running_training")
-            check_cancelled()
+            self._check_cancelled(request)
             execution_done = threading.Event()
 
             def interrupt_on_cancel() -> None:
@@ -398,13 +551,23 @@ class ColabComputeBackend:
                 watcher.start()
             try:
                 res = client.execute_code_on_jupyter(
-                    connection_info, request.script, job_tag=request.job_tag, on_event=request.on_event,
+                    connection_info, request.script, job_tag=request.job_tag, on_event=on_event,
                 )
+            except StudioError as exc:
+                self._check_cancelled(request)
+                if _is_runtime_disconnect(exc.message):
+                    reason = redact_colab_sensitive_text(exc.message)
+                    raise _ColabRuntimeDisconnected(exc.code, reason) from None
+                raise
+            except ConnectionError as exc:
+                self._check_cancelled(request)
+                reason = redact_colab_sensitive_text(f"Colab runtime connection lost: {exc}")
+                raise _ColabRuntimeDisconnected("DF099", reason) from None
             finally:
                 execution_done.set()
                 if watcher.ident is not None:
                     watcher.join(timeout=1)
-            check_cancelled()
+            self._check_cancelled(request)
             retrieval_error: Exception | None = None
             downloaded: dict[str, str] = {}
             download_metadata: dict[str, dict[str, Any]] = {}
@@ -432,7 +595,7 @@ class ColabComputeBackend:
                             request.on_stage("downloading_artifacts")
                     request.download_dir.mkdir(parents=True, exist_ok=True)
                     for local_key, remote_p in targets:
-                        check_cancelled()
+                        self._check_cancelled(request)
                         safe_name = Path(remote_p).name
                         if not safe_name or safe_name in {".", ".."}:
                             raise StudioError("DF618", f"Invalid emitted artifact filename: {remote_p}")
@@ -473,8 +636,7 @@ class ColabComputeBackend:
                                     bucket: list[dict[str, Any]] = artifact_dl_events,
                                 ) -> None:
                                     bucket.append(ev)
-                                    if request.on_event is not None:
-                                        request.on_event(ev)
+                                    on_event(ev)
 
                                 dl_kwargs: dict[str, Any] = {
                                     "expected_sha256": expected_sha,
@@ -531,7 +693,7 @@ class ColabComputeBackend:
             if downloaded:
                 res["downloaded_artifacts"] = downloaded
             res["resolved_runtime_spec"] = resolved_spec_id
-            check_cancelled()
+            self._check_cancelled(request)
             if res.get("download_skipped_reason"):
                 res["runtime_name"] = runtime_name
                 res["runtime_preserved"] = True
@@ -572,10 +734,12 @@ class ColabComputeBackend:
         try:
             client.delete_runtime(runtime_name)
             return True
-        except StudioError:
+        except (StudioError, OSError) as exc:
+            if isinstance(exc, StudioError) and exc.message.startswith("Colab HTTP 404 "):
+                return True
             cfg_now = self._get_config()
             fresh_token: str | None = None
-            with contextlib.suppress(StudioError):
+            with contextlib.suppress(StudioError, OSError):
                 fresh_token = self._token_store.ensure_fresh_access_token(
                     client_id=cfg_now.client_id,
                     within_seconds=4000,
@@ -584,7 +748,7 @@ class ColabComputeBackend:
                 try:
                     self._client_factory_getter()(fresh_token).delete_runtime(runtime_name)
                     return True
-                except StudioError:
+                except (StudioError, OSError):
                     if suppress_errors:
                         return False
                     raise

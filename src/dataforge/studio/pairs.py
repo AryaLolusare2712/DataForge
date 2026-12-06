@@ -5,29 +5,64 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import re
 import stat
 import tempfile
 import unicodedata
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from dataforge.desktop.data_pages import DatasetReviewService, DesktopDataError
 from dataforge.domain.artifact import ArtifactRef
+from dataforge.security.paths import (
+    external_relative_path,
+    open_artifact_file,
+    pin_artifact_directory,
+    regular_artifact_mode,
+)
 from dataforge.state.locks import LocalFileLock
 
+from .finetune_export import safe_export_slug
 from .models import (
     ContrastivePair,
     SftExportBundle,
     StudioError,
+    _workspace_dir,
     atomic_write_text,
     filter_tags,
     require_text,
     stable_digest,
 )
+
+_MAX_JSONL_LINE_BYTES = 1024 * 1024
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant: {value}")
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _read_jsonl_rows(stream: BinaryIO) -> Iterator[Any]:
+    while line := stream.readline(_MAX_JSONL_LINE_BYTES + 1):
+        if len(line) > _MAX_JSONL_LINE_BYTES:
+            raise ValueError("JSONL row exceeds the byte limit")
+        if line.strip():
+            yield json.loads(
+                line.decode("utf-8"), parse_constant=_reject_json_constant,
+                object_pairs_hook=_unique_json_object,
+            )
 
 
 class StudioPairStore:
@@ -39,18 +74,19 @@ class StudioPairStore:
         self.lock_path = self.workspace / "state" / "locks" / "studio-pairs.lock"
 
     def list_pairs(self, *, trait: str | None = None) -> list[ContrastivePair]:
-        if not self.path.is_file():
+        path = _workspace_dir(self.path)
+        try:
+            path.lstat()
+            source = open_artifact_file(path)
+        except FileNotFoundError:
             return []
         target_trait = trait.strip() if isinstance(trait, str) and trait.strip() else None
         pairs: list[ContrastivePair] = []
-        for raw_line in self.path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            pair = ContrastivePair.from_dict(json.loads(line))
-            if target_trait is not None and pair.trait != target_trait:
-                continue
-            pairs.append(pair)
+        with source:
+            for row in _read_jsonl_rows(source):
+                pair = ContrastivePair.from_dict(row)
+                if target_trait is None or pair.trait == target_trait:
+                    pairs.append(pair)
         return pairs
 
     def _save_all(self, pairs: Sequence[ContrastivePair]) -> None:
@@ -153,6 +189,204 @@ class StudioPairStore:
         return destination
 
 
+def export_preference_jsonl(
+    workspace: str | Path, *, trait: str | None = None, output_name: str | None = None,
+) -> dict[str, Any]:
+    """Export contrastive pairs as prompt/chosen/rejected JSONL."""
+    return _export_preference_rows(workspace, None, trait=trait, output_name=output_name)
+
+
+def _preference_store_rows(store: StudioPairStore) -> Iterator[dict[str, Any]]:
+    try:
+        store.path.lstat()
+        source = open_artifact_file(store.path)
+    except FileNotFoundError:
+        return
+    # Read raw fields so legacy blank pairs reach QA before strict model validation.
+    with source:
+        for row in _read_jsonl_rows(source):
+            if not isinstance(row, dict):
+                raise ValueError("Pair store rows must be objects")
+            yield {
+                "prompt": row.get("prompt"),
+                "chosen": row.get("positive_response"),
+                "rejected": row.get("negative_response"),
+                "trait": require_text(row.get("trait"), "trait", max_chars=128),
+                "pair_id": require_text(row.get("pair_id"), "pair_id", max_chars=128),
+            }
+
+
+def _preference_export_name(value: str | None, field: str) -> str | None:
+    if value is None:
+        return None
+    name = require_text(value, field, max_chars=128)
+    try:
+        if external_relative_path(name).name == name:
+            return name
+    except ValueError:
+        pass
+    raise StudioError("DF618", f"{field} must be a safe single name") from None
+
+
+def export_preference_from_dataset_rows(
+    workspace: str | Path,
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    trait: str | None = None,
+    output_name: str | None = None,
+) -> dict[str, Any]:
+    """Export rows with prompt (or input), chosen, rejected, and optional trait/pair_id.
+
+    An explicit trait filters labeled rows and is the default for unlabeled rows.
+    QA counts cover matching candidates, including those dropped from the export.
+    """
+    return _export_preference_rows(workspace, rows, trait=trait, output_name=output_name)
+
+
+def _export_preference_rows(
+    workspace: str | Path,
+    rows: Iterable[Mapping[str, Any]] | None,
+    *,
+    trait: str | None,
+    output_name: str | None,
+) -> dict[str, Any]:
+    clean_trait = _preference_export_name(trait, "trait")
+    name = _preference_export_name(output_name, "output_name") or clean_trait
+    slug = safe_export_slug(name or "", fallback="all")
+    qa = {
+        "empty_fields_count": 0,
+        "identical_response_count": 0,
+        "duplicate_prompt_count": 0,
+        "length_ratio_warnings": 0,
+    }
+    prompts: set[bytes] = set()
+    triplets: set[bytes] = set()
+    pair_count = 0
+    digest = hashlib.sha256()
+    try:
+        root = _workspace_dir(workspace)
+        if rows is None:
+            rows = _preference_store_rows(StudioPairStore(root))
+        studio = root / "studio"
+        exports = studio / "exports"
+        for directory in (studio, exports):
+            with pin_artifact_directory(directory.parent) as parent_fd:
+                target = directory.name if parent_fd is not None else directory
+                try:
+                    if parent_fd is None:
+                        os.mkdir(target)
+                    else:
+                        os.mkdir(target, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+        with pin_artifact_directory(exports) as dir_fd:
+            dir_kwargs = {"dir_fd": dir_fd} if dir_fd is not None else {}
+            replace_kwargs = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd} if dir_fd is not None else {}
+            temp_name = f".preference-{uuid.uuid4().hex}.tmp"
+            temp = temp_name if dir_fd is not None else exports / temp_name
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            fd = os.open(temp, flags, 0o600, **dir_kwargs)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    for row in rows:
+                        row_trait = row.get("trait")
+                        if row_trait is None:
+                            row_trait = clean_trait or "preference"
+                        row_trait = require_text(row_trait, "trait", max_chars=128)
+                        if clean_trait is not None and row_trait != clean_trait:
+                            continue
+                        pair_count += 1
+                        fields = (
+                            row.get("prompt", row.get("input")),
+                            row.get("chosen", row.get("positive_response")),
+                            row.get("rejected", row.get("negative_response")),
+                        )
+                        prompt, chosen, rejected = (value.strip() if isinstance(value, str) else "" for value in fields)
+                        if prompt:
+                            normalized = " ".join(unicodedata.normalize("NFC", prompt).casefold().split())
+                            prompt_key = hashlib.blake2b(normalized.encode("utf-8"), digest_size=16).digest()
+                            qa["duplicate_prompt_count"] += prompt_key in prompts
+                            prompts.add(prompt_key)
+
+                        empty = not (prompt and chosen and rejected)
+                        identical = bool(chosen) and chosen == rejected
+                        qa["empty_fields_count"] += empty
+                        qa["identical_response_count"] += identical
+                        shortest = min(len(chosen), len(rejected))
+                        if shortest and max(len(chosen), len(rejected)) > 8 * shortest:
+                            qa["length_ratio_warnings"] += 1
+                        if empty or identical:
+                            continue
+
+                        require_text(prompt, "prompt", max_chars=16384)
+                        require_text(chosen, "chosen", max_chars=16384)
+                        require_text(rejected, "rejected", max_chars=16384)
+                        triplet = hashlib.blake2b(
+                            json.dumps((prompt, chosen, rejected), ensure_ascii=False).encode("utf-8"),
+                            digest_size=16,
+                        ).digest()
+                        if triplet in triplets:
+                            continue
+                        triplets.add(triplet)
+                        pair_id = row.get("pair_id")
+                        if pair_id is None:
+                            pair_id = stable_digest("pair", {
+                                "trait": row_trait, "prompt": prompt,
+                                "positive_response": chosen, "negative_response": rejected,
+                            })
+                        record = {
+                            "prompt": prompt,
+                            "chosen": chosen,
+                            "rejected": rejected,
+                            "trait": row_trait,
+                            "pair_id": require_text(pair_id, "pair_id", max_chars=128),
+                        }
+                        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+                        stream.write(line)
+                        digest.update(line)
+                sha256 = digest.hexdigest()
+                path = exports / f"preference_{slug}_{sha256}.jsonl"
+                dest = path.name if dir_fd is not None else path
+                try:
+                    metadata = os.stat(dest, follow_symlinks=False, **dir_kwargs)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not stat.S_ISREG(regular_artifact_mode(metadata)):
+                        raise ValueError("Preference export destination must be a regular file")
+                os.replace(temp, dest, **replace_kwargs)
+            finally:
+                try:
+                    os.unlink(temp, **dir_kwargs)
+                except FileNotFoundError:
+                    pass
+    except (OSError, ValueError):
+        raise StudioError("DF618", "Could not safely export preference pairs") from None
+
+    valid_count = len(triplets)
+    dropped_count = pair_count - valid_count
+    warnings = [
+        {"code": code, "severity": "warning", "count": qa[key]}
+        for key, code in (
+            ("empty_fields_count", "EMPTY_FIELDS"),
+            ("identical_response_count", "IDENTICAL_RESPONSES"),
+            ("duplicate_prompt_count", "DUPLICATE_PROMPT"),
+            ("length_ratio_warnings", "LENGTH_RATIO_OUTLIER"),
+        )
+        if qa[key]
+    ]
+    return {
+        "path": str(path),
+        "pair_count": pair_count,
+        "valid_count": valid_count,
+        "dropped_count": dropped_count,
+        "trait": clean_trait,
+        "sha256": sha256,
+        "qa": {**qa, "valid_count": valid_count, "dropped_count": dropped_count, "warnings": warnings},
+    }
+
+
 def _workspace_review_service(workspace: Path) -> DatasetReviewService:
     return DatasetReviewService(
         workspace / "state" / "dataforge.sqlite",
@@ -182,6 +416,9 @@ def _dataset_export_rows(
 
         def rows() -> Iterator[dict[str, Any]]:
             count = 0
+            preference_keys = (
+                "prompt", "chosen", "rejected", "positive_response", "negative_response", "trait", "pair_id",
+            )
             for split in splits:
                 split_entry = exports.get(split)
                 if not isinstance(split_entry, dict) or not split_entry.get("artifact_id"):
@@ -190,11 +427,7 @@ def _dataset_export_rows(
                 if not store.exists(ref):
                     raise StudioError("DF476", f"Missing split export artifact for {split}")
                 with store.open(ref) as stream:
-                    for raw_line in stream:
-                        text = raw_line.decode("utf-8", errors="strict").strip()
-                        if not text:
-                            continue
-                        row = json.loads(text)
+                    for row in _read_jsonl_rows(stream):
                         if not isinstance(row, dict):
                             continue
                         yield {
@@ -204,6 +437,7 @@ def _dataset_export_rows(
                             "output": row.get("output"),
                             "source_record_id": row.get("source_record_id"),
                             "source_group_id": row.get("source_group_id"),
+                            **{key: row[key] for key in preference_keys if key in row},
                         }
                         count += 1
                         if max_rows is not None and count >= max_rows:

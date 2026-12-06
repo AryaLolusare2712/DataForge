@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   DesktopIpcError,
   desktopIpc,
@@ -6,6 +6,7 @@ import {
   type DroppedWeightsResult,
   type StudioAdapterComparison,
   type StudioBakeMode,
+  type StudioColabFallbackState,
   type StudioColabSpec,
   type StudioComparison,
   type StudioExecutionMode,
@@ -15,18 +16,24 @@ import {
   type StudioModelExportResult,
   type StudioOverview,
   type StudioPair,
+  type StudioPreferenceExportResult,
+  type StudioPreferenceSource,
   type StudioRun,
   type StudioSshHostKeyPolicy,
   type StudioSshProbeResult,
   type StudioStreamBakeResult,
   type StudioStreamSurgeryMode,
+  type StudioTrainingObjective,
   type StudioVector,
   type WorkspaceResult,
 } from "./desktopIpc";
 import { InfoPopover } from "./ContextHelp";
 import { ConfirmActionButton } from "./ConfirmActionButton";
+import { EvalLabV4Panel } from "./EvalLabV4Panel";
 import { useI18n, type TranslationKey } from "./i18n";
 import {
+  flushEvalDraft,
+  flushStudioDraft,
   loadEvalDraft,
   loadStudioDraft,
   saveEvalDraft,
@@ -194,7 +201,7 @@ function NotebookToolbar<T extends string>({
   clearOutputsLabel,
   onRuntimeClick,
 }: {
-  tabs: { id: T; label: string }[];
+  tabs: { id: T; label: string; labelId?: string }[];
   active: T;
   onSelect: (id: T) => void;
   ariaLabel: string;
@@ -213,6 +220,7 @@ function NotebookToolbar<T extends string>({
         {tabs.map((tab) => (
           <button
             key={tab.id}
+            id={tab.labelId}
             type="button"
             role="tab"
             aria-selected={active === tab.id}
@@ -272,6 +280,18 @@ const MODEL_PRESETS = [
 ] as const;
 
 const SEQ2SEQ_MODEL_MARKERS = ["nllb", "m2m100", "mbart", "opus-mt", "helsinki-nlp/", "mt5"];
+const DEFAULT_COLAB_GPU_FALLBACK_ORDER = ["A100", "L4", "T4"];
+const COLAB_GPU_FALLBACK_PRESETS = [DEFAULT_COLAB_GPU_FALLBACK_ORDER.join(","), "A100,L4,G4,T4", "L4,T4"];
+const COLAB_FALLBACK_GPUS = ["H100", "A100", "L4", "G4", "T4"];
+const LORA_RANKS = ["4", "8", "16", "32", "64"];
+
+function isPreferenceBeta(value: number): boolean {
+  return value >= 0.01 && value <= 5;
+}
+
+function isPositiveInteger(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
+}
 
 function isSeq2SeqModelName(baseModel: string): boolean {
   const lowered = baseModel.toLowerCase();
@@ -354,7 +374,7 @@ function ModelStudioContent({
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const initialDraftRef = useRef(loadStudioDraft(draftWsKey));
+  const [initialDraft] = useState(() => loadStudioDraft(draftWsKey));
   const [overview, setOverview] = useState<StudioOverview | null>(null);
   const overviewRef = useRef(overview);
   overviewRef.current = overview;
@@ -365,13 +385,13 @@ function ModelStudioContent({
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showColabConfig, setShowColabConfig] = useState(false);
-  const [activeCell, setActiveCell] = useState<StudioCellTab>(() => initialDraftRef.current.activeCell ?? "all");
-  const [gpuPowerOn, setGpuPowerOn] = useState<boolean>(() => initialDraftRef.current.gpuPowerOn ?? true);
+  const [activeCell, setActiveCell] = useState<StudioCellTab>(() => initialDraft.activeCell ?? "all");
+  const [gpuPowerOn, setGpuPowerOn] = useState<boolean>(() => initialDraft.gpuPowerOn ?? true);
   const [preferredGpuTarget, setPreferredGpuTarget] = useState<string>(
-    () => initialDraftRef.current.preferredGpuTarget ?? "",
+    () => initialDraft.preferredGpuTarget ?? "",
   );
   const [collapsedCells, setCollapsedCells] = useState<string[]>(
-    () => initialDraftRef.current.collapsedCells ?? [],
+    () => initialDraft.collapsedCells ?? [],
   );
   const [showFinetuneCode, setShowFinetuneCode] = useState(false);
   const [presetImportOpen, setPresetImportOpen] = useState(false);
@@ -386,6 +406,8 @@ function ModelStudioContent({
   const [defaultSpec, setDefaultSpec] = useState("gpu_t4");
   const [executionMode, setExecutionMode] = useState<StudioExecutionMode>("notebook_fallback");
   const [allowGpuFallback, setAllowGpuFallback] = useState(false);
+  const [colabGpuFallbackOrder, setColabGpuFallbackOrder] = useState(() =>
+    Array.isArray(initialDraft.colabGpuFallbackOrder) ? initialDraft.colabGpuFallbackOrder : undefined);
   const [localPython, setLocalPython] = useState("");
   const [localDevice, setLocalDevice] = useState<StudioLocalDevicePreference>("auto");
   const [idleTimeoutMinutes, setIdleTimeoutMinutes] = useState<number>(30);
@@ -418,21 +440,28 @@ function ModelStudioContent({
 
 
   // Unsloth fine-tune form
-  const [baseModel, setBaseModel] = useState<string>(() => initialDraftRef.current.baseModel ?? MODEL_PRESETS[0].id);
-  const [customModelSelected, setCustomModelSelected] = useState(() => initialDraftRef.current.customModelSelected ?? false);
-  const [manifestId, setManifestId] = useState(() => initialDraftRef.current.manifestId ?? "");
-  const [epochs, setEpochs] = useState(() => initialDraftRef.current.epochs ?? "1");
-  const [loraR, setLoraR] = useState(() => initialDraftRef.current.loraR ?? "16");
-  const [learningRate, setLearningRate] = useState(() => initialDraftRef.current.learningRate ?? "0.0002");
-  const [lisaLayers, setLisaLayers] = useState(() => initialDraftRef.current.lisaLayers ?? "0");
-  const [vaccineVectorId, setVaccineVectorId] = useState(() => initialDraftRef.current.vaccineVectorId ?? "");
+  const [baseModel, setBaseModel] = useState<string>(() => initialDraft.baseModel ?? MODEL_PRESETS[0].id);
+  const [customModelSelected, setCustomModelSelected] = useState(() => initialDraft.customModelSelected ?? false);
+  const [manifestId, setManifestId] = useState(() => initialDraft.manifestId ?? "");
+  const [epochs, setEpochs] = useState(() => initialDraft.epochs ?? "1");
+  const [loraR, setLoraR] = useState(() => initialDraft.loraR ?? "16");
+  const [learningRate, setLearningRate] = useState(() => initialDraft.learningRate ?? "0.0002");
+  const [trainingObjective, setTrainingObjective] = useState(() => initialDraft.trainingObjective);
+  const [draftBeta, setBeta] = useState(() => initialDraft.beta);
+  const [preferenceSource, setPreferenceSource] = useState(() => initialDraft.preferenceSource ?? "pairs");
+  const [pairTraitFilter, setPairTraitFilter] = useState(() => initialDraft.pairTraitFilter ?? "");
+  const [resumeFromCheckpoint, setResumeFromCheckpoint] = useState(() => initialDraft.resumeFromCheckpoint ?? "");
+  const [qaResult, setPreferenceQa] = useState<StudioPreferenceExportResult | null>(null);
+  const betaHintId = useId();
+  const [lisaLayers, setLisaLayers] = useState(() => initialDraft.lisaLayers ?? "0");
+  const [vaccineVectorId, setVaccineVectorId] = useState(() => initialDraft.vaccineVectorId ?? "");
 
   // Contrastive pair & steering extraction form
-  const [traitName, setTraitName] = useState(() => initialDraftRef.current.traitName ?? "concise_technical");
-  const [pairPrompt, setPairPrompt] = useState(() => initialDraftRef.current.pairPrompt ?? "");
-  const [positiveResp, setPositiveResp] = useState(() => initialDraftRef.current.positiveResp ?? "");
-  const [negativeResp, setNegativeResp] = useState(() => initialDraftRef.current.negativeResp ?? "");
-  const [layerFraction, setLayerFraction] = useState(() => initialDraftRef.current.layerFraction ?? "0.6");
+  const [traitName, setTraitName] = useState(() => initialDraft.traitName ?? "concise_technical");
+  const [pairPrompt, setPairPrompt] = useState(() => initialDraft.pairPrompt ?? "");
+  const [positiveResp, setPositiveResp] = useState(() => initialDraft.positiveResp ?? "");
+  const [negativeResp, setNegativeResp] = useState(() => initialDraft.negativeResp ?? "");
+  const [layerFraction, setLayerFraction] = useState(() => initialDraft.layerFraction ?? "0.6");
 
   useEffect(() => {
     saveStudioDraft(draftWsKey, {
@@ -446,6 +475,12 @@ function ModelStudioContent({
       epochs,
       loraR,
       learningRate,
+      trainingObjective,
+      beta: draftBeta,
+      preferenceSource,
+      pairTraitFilter,
+      resumeFromCheckpoint,
+      colabGpuFallbackOrder,
       lisaLayers,
       vaccineVectorId,
       traitName,
@@ -453,7 +488,7 @@ function ModelStudioContent({
       pairPrompt,
       positiveResp,
       negativeResp,
-    });
+    }, true);
   }, [
     draftWsKey,
     activeCell,
@@ -466,6 +501,12 @@ function ModelStudioContent({
     epochs,
     loraR,
     learningRate,
+    trainingObjective,
+    draftBeta,
+    preferenceSource,
+    pairTraitFilter,
+    resumeFromCheckpoint,
+    colabGpuFallbackOrder,
     lisaLayers,
     vaccineVectorId,
     traitName,
@@ -474,6 +515,8 @@ function ModelStudioContent({
     positiveResp,
     negativeResp,
   ]);
+  useEffect(() => () => flushStudioDraft(draftWsKey), [draftWsKey]);
+  useEffect(() => setPreferenceQa(null), [preferenceSource, pairTraitFilter]);
 
   const refreshFlight = useRef<Promise<void> | null>(null);
   const refreshPending = useRef(false);
@@ -919,7 +962,8 @@ function ModelStudioContent({
         } else {
           const nextSpec = target?.specId ?? defaultSpec;
           await desktopIpc
-            .studioColabConfigure(clientId.trim(), nextSpec, "colab_api", allowGpuFallback);
+            .studioColabConfigure(clientId.trim(), nextSpec, "colab_api", allowGpuFallback,
+              undefined, undefined, undefined, colabGpuFallbackOrder);
           if (!mounted.current) return;
           setExecutionMode("colab_api");
           setDefaultSpec(nextSpec);
@@ -954,18 +998,56 @@ function ModelStudioContent({
     void handleToggleGpuPower(nextOn, action.target);
   };
 
+  const seq2seq = isSeq2SeqModelName(baseModel);
+  const effectiveTrainingObjective = seq2seq ? "sft" : trainingObjective ?? "sft";
+  const isPreferenceTraining = effectiveTrainingObjective !== "sft";
+  const usesPreferencePairs = isPreferenceTraining && preferenceSource === "pairs";
+  const preferenceTrait = pairTraitFilter.trim();
+  const trainingDataReady = usesPreferencePairs
+    ? pairs.some((pair) => !preferenceTrait || pair.trait === preferenceTrait)
+    : Boolean(manifestId);
+  const beta = draftBeta ?? "0.1";
+  const parsedBeta = Number(beta);
+  const validBeta = isPreferenceBeta(parsedBeta);
+  const validEpochs = isPositiveInteger(Number(epochs));
+  const validLoraRank = isPositiveInteger(Number(loraR));
+  const checkpointPath = resumeFromCheckpoint.trim();
+  const mlxTraining = executionMode === "local_mlx";
+  const unsupportedMlxTraining = mlxTraining && (isPreferenceTraining || Boolean(checkpointPath));
+  const qaWarnings = qaResult ? [
+    ["studio.preferenceQaIdentical", qaResult.qa.identical_response_count],
+    ["studio.preferenceQaEmptyFields", qaResult.qa.empty_fields_count ?? 0],
+    ["studio.preferenceQaDuplicatePrompts", qaResult.qa.duplicate_prompt_count ?? 0],
+    ["studio.preferenceQaLengthRatio", qaResult.qa.length_ratio_warnings ?? 0],
+  ] as const : [];
+  const workspaceOrder = overview?.colab.colab_gpu_fallback_order;
+  const savedFallbackOrder = Array.isArray(workspaceOrder) ? workspaceOrder : DEFAULT_COLAB_GPU_FALLBACK_ORDER;
+  const launchDisabled = busy || !gpuPowerOn || !trainingDataReady || !baseModel.trim()
+    || !validEpochs || !validLoraRank || unsupportedMlxTraining || (isPreferenceTraining && !validBeta);
+  const notebookExportDisabled = busy || exportingNotebook || !baseModel.trim() || !validEpochs || !validLoraRank
+    || (isPreferenceTraining && (!validBeta || !trainingDataReady));
+  const finetuneOptions = {
+    ...(trainingObjective ? { trainingObjective: effectiveTrainingObjective } : {}),
+    ...(isPreferenceTraining ? { preferenceSource } : {}),
+    ...(isPreferenceTraining && validBeta ? { beta: parsedBeta } : {}),
+    ...(isPreferenceTraining && preferenceTrait ? { pairTraitFilter: preferenceTrait } : {}),
+    ...(checkpointPath ? { resumeFromCheckpoint: checkpointPath } : {}),
+    ...(colabGpuFallbackOrder ? { colabGpuFallbackOrder } : {}),
+  };
+
   function launchFinetune() {
-    if (busy || !gpuPowerOn || gpuPowerChangingRef.current || !manifestId || !baseModel.trim()) return;
+    if (launchDisabled || gpuPowerChangingRef.current) return;
     void runBusy(async () => {
       const res = await desktopIpc.studioFinetuneLaunch({
         baseModel: baseModel.trim(),
-        manifestArtifactId: manifestId,
-        epochs,
-        loraR,
+        manifestArtifactId: usesPreferencePairs ? "" : manifestId,
+        epochs: String(Number(epochs)),
+        loraR: String(Number(loraR)),
         learningRate,
         runtimeSpec: defaultSpec,
         executionMode,
         vaccineVectorId,
+        ...finetuneOptions,
         ...(Number(lisaLayers) > 0 ? { lisaLayers } : {}),
       });
       if (!mounted.current) return;
@@ -974,6 +1056,15 @@ function ModelStudioContent({
       setNotice(msg);
       pushToast({ kind: "success", title: t("toast.runLaunched"), detail: res.run.run_id });
       appendOutput({ level: "success", source: "studio", message: msg });
+    });
+  }
+
+  function exportPreferencePairs() {
+    if (!usesPreferencePairs) return;
+    void runBusy(async () => {
+      setPreferenceQa(null);
+      const result = await desktopIpc.studioPairsExportPreference({ traitName: preferenceTrait || undefined });
+      if (mounted.current) setPreferenceQa(result);
     });
   }
 
@@ -1036,21 +1127,22 @@ function ModelStudioContent({
   }
 
   async function handleExportNotebook() {
-    if (busy || exportingNotebook || !baseModel.trim()) return;
+    if (notebookExportDisabled) return;
     setExportingNotebook(true);
     setErrorMsg(null);
     setNotice(null);
     try {
       const res = await desktopIpc.studioNotebookExport({
         baseModel: baseModel.trim(),
-        manifestArtifactId: manifestId,
-        epochs,
-        loraR,
+        manifestArtifactId: usesPreferencePairs ? "" : manifestId,
+        epochs: String(Number(epochs)),
+        loraR: String(Number(loraR)),
         learningRate,
         runtimeSpec: defaultSpec,
         vaccineVectorId,
         lisaLayers,
         scratchpadCode,
+        ...finetuneOptions,
       });
       if (!mounted.current) return;
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
@@ -1075,7 +1167,7 @@ function ModelStudioContent({
     }
   }
 
-  const finetunePresetJson = JSON.stringify(
+  const finetunePresetJson = showFinetuneCode ? JSON.stringify(
     {
       baseModel: baseModel.trim(),
       epochs,
@@ -1084,11 +1176,14 @@ function ModelStudioContent({
       lisaLayers,
       runtimeSpec: defaultSpec,
       executionMode,
+      ...finetuneOptions,
+      ...(preferenceSource !== "pairs" && { preferenceSource }),
+      ...(preferenceTrait && { pairTraitFilter: preferenceTrait }),
       ...(vaccineVectorId ? { vaccineVectorId } : {}),
     },
     null,
     2,
-  );
+  ) : "";
 
   async function copyFinetunePreset() {
     try {
@@ -1099,35 +1194,57 @@ function ModelStudioContent({
   }
 
   function applyFinetunePreset() {
+    if (busy) return;
     try {
       const parsed = JSON.parse(presetJsonDraft) as Record<string, unknown>;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid");
       const { baseModel: model, runtimeSpec, executionMode: mode, vaccineVectorId: vaccine } = parsed;
+      const {
+        trainingObjective: objective, beta: presetBeta, preferenceSource: source = "pairs",
+        pairTraitFilter: trait = "", resumeFromCheckpoint: checkpoint = "", colabGpuFallbackOrder: fallbackOrder,
+      } = parsed;
+      const presetBetaText = typeof presetBeta === "string" ? presetBeta.trim() : presetBeta;
       const modes: readonly unknown[] = ["colab_api", "notebook_fallback", "local", "local_mlx", "ssh_remote"];
       if (typeof model !== "string" || !model.trim()
         || typeof runtimeSpec !== "string" || !runtimeSpec.trim()
         || !modes.includes(mode)
         || (vaccine !== undefined && typeof vaccine !== "string")) throw new Error("invalid");
+      if ((objective !== undefined && objective !== "sft" && objective !== "dpo" && objective !== "orpo")
+        || (source !== "pairs" && source !== "dataset")
+        || (presetBeta !== undefined && ((typeof presetBeta !== "number" && typeof presetBeta !== "string")
+          || !isPreferenceBeta(Number(presetBetaText))))
+        || typeof trait !== "string" || typeof checkpoint !== "string"
+        || (fallbackOrder !== undefined && (!Array.isArray(fallbackOrder) || fallbackOrder.length === 0
+          || !fallbackOrder.every((gpu) => COLAB_FALLBACK_GPUS.includes(gpu))
+          || new Set(fallbackOrder).size !== fallbackOrder.length))) throw new Error("invalid");
       for (const key of ["epochs", "loraR", "learningRate", "lisaLayers"] as const) {
         const value = parsed[key];
         if ((typeof value !== "number" && typeof value !== "string")
           || (typeof value === "string" && !value.trim())) throw new Error("invalid");
         const number = Number(value);
-        if (!Number.isFinite(number) || (key === "lisaLayers" ? number < 0 : number <= 0)
-          || ((key === "loraR" || key === "lisaLayers") && !Number.isInteger(number))) {
+        if ((key === "epochs" || key === "loraR") ? !isPositiveInteger(number)
+          : key === "lisaLayers" ? !Number.isSafeInteger(number) || number < 0
+          : !Number.isFinite(number) || number <= 0) {
           throw new Error("invalid");
         }
       }
       // Validate the entire preset before changing any live form state.
       setBaseModel(model.trim());
       setCustomModelSelected(!MODEL_PRESETS.some((p) => p.id === model.trim()));
-      setEpochs(String(parsed.epochs));
-      setLoraR(String(parsed.loraR));
+      setEpochs(String(Number(parsed.epochs)));
+      setLoraR(String(Number(parsed.loraR)));
       setLearningRate(String(parsed.learningRate));
       setLisaLayers(String(parsed.lisaLayers));
       setDefaultSpec(runtimeSpec.trim());
       setExecutionMode(mode as StudioExecutionMode);
       setVaccineVectorId(typeof vaccine === "string" ? vaccine.trim() : "");
+      setTrainingObjective(objective);
+      setBeta(presetBetaText === undefined ? undefined : String(presetBetaText));
+      setPreferenceSource(source);
+      setPairTraitFilter(trait.trim());
+      setResumeFromCheckpoint(checkpoint.trim());
+      setColabGpuFallbackOrder(fallbackOrder);
+      setPreferenceQa(null);
       setPresetImportError(null);
       setPresetImportOpen(false);
       pushToast({ kind: "success", title: t("studio.presetApplied") });
@@ -1328,18 +1445,39 @@ function ModelStudioContent({
                   )}
                 </>
               ) : (
-                <label className="studio-checkbox studio-span-full">
-                  <input
-                    type="checkbox"
-                    checked={allowGpuFallback}
-                    onChange={(e) => setAllowGpuFallback(e.currentTarget.checked)}
-                    disabled={busy}
-                  />
-                  <span>
-                    {t("studio.allowGpuFallback")}
-                    <small className="d5-subcopy"> {t("studio.allowGpuFallbackNote")}</small>
-                  </span>
-                </label>
+                <>
+                  <label className="studio-checkbox studio-span-full">
+                    <input
+                      type="checkbox"
+                      checked={allowGpuFallback}
+                      onChange={(e) => setAllowGpuFallback(e.currentTarget.checked)}
+                      disabled={busy}
+                    />
+                    <span>
+                      {t("studio.allowGpuFallback")}
+                      <small className="d5-subcopy"> {t("studio.allowGpuFallbackNote")}</small>
+                    </span>
+                  </label>
+                  <div className="studio-field">
+                    <label className="studio-field">
+                      <span>{t("studio.gpuFallbackOrder")}</span>
+                      <select
+                        value={colabGpuFallbackOrder?.join(",") ?? ""}
+                        onChange={(e) => setColabGpuFallbackOrder(e.currentTarget.value ? e.currentTarget.value.split(",") : undefined)}
+                        disabled={busy}
+                      >
+                        <option value="">{t("studio.gpuFallbackDefault")}</option>
+                        {COLAB_GPU_FALLBACK_PRESETS.map((order) => (
+                          <option key={order} value={order}>{order.replaceAll(",", " → ")}</option>
+                        ))}
+                        {colabGpuFallbackOrder && !COLAB_GPU_FALLBACK_PRESETS.includes(colabGpuFallbackOrder.join(",")) && (
+                          <option value={colabGpuFallbackOrder.join(",")}>{colabGpuFallbackOrder.join(" → ")}</option>
+                        )}
+                      </select>
+                    </label>
+                    <small>{t("studio.gpuFallbackSavedOrder", { order: savedFallbackOrder.join(" → ") })}</small>
+                  </div>
+                </>
               )}
             </div>
             {isLocalExecutionMode(executionMode) && localProbe && (() => {
@@ -1417,6 +1555,7 @@ function ModelStudioContent({
                     localCustomized ? localPython.trim() : undefined,
                     localCustomized ? localDevice : undefined,
                     idleCustomized ? idleTimeoutMinutes : undefined,
+                    colabGpuFallbackOrder ?? (isLocalExecutionMode(executionMode) ? undefined : DEFAULT_COLAB_GPU_FALLBACK_ORDER),
                   );
                   colabInitRef.current = false;
                   setNotice(t("studio.colabSaved"));
@@ -1716,12 +1855,12 @@ function ModelStudioContent({
       {(activeCell === "all" || activeCell === "finetune") && (
       <ColabCell
         index={2}
-        status={hasCompletedFinetune ? "done" : manifestId ? "active" : "idle"}
+        status={hasCompletedFinetune ? "done" : trainingDataReady ? "active" : "idle"}
         ariaLabelledBy="unsloth-ft-title"
         onRun={launchFinetune}
         onStop={activeFinetuneRun ? () => void cancelActiveRun(activeFinetuneRun.run_id) : undefined}
         running={Boolean(activeFinetuneRun)}
-        runDisabled={busy || !gpuPowerOn || !manifestId || !baseModel.trim()}
+        runDisabled={launchDisabled}
         runLabel={`${t("studio.cellRun")}: ${t("studio.finetuneTitle")}`}
         stopLabel={t("studio.cellStop")}
         collapsed={collapsedCells.includes("finetune")}
@@ -1739,7 +1878,7 @@ function ModelStudioContent({
             <button
               type="button"
               className="secondary-action"
-              disabled={busy || exportingNotebook || !baseModel.trim()}
+              disabled={notebookExportDisabled}
               onClick={() => void handleExportNotebook()}
             >
               {t("studio.exportIpynb")}
@@ -1794,9 +1933,9 @@ function ModelStudioContent({
                   onChange={(e) => setPresetJsonDraft(e.currentTarget.value)}
                   aria-label={t("studio.importPreset")}
                 />
-                {presetImportError && <div className="action-error">{presetImportError}</div>}
+                {presetImportError && <div className="action-error" role="alert">{presetImportError}</div>}
                 <div className="d5-actions">
-                  <button type="button" className="primary-action" onClick={applyFinetunePreset}>
+                  <button type="button" className="primary-action" disabled={busy} onClick={applyFinetunePreset}>
                     {t("studio.applyPreset")}
                   </button>
                 </div>
@@ -1804,117 +1943,182 @@ function ModelStudioContent({
             )}
           </div>
         )}
-        {overview && overview.datasets.length === 0 ? (
+        {!usesPreferencePairs && overview?.datasets.length === 0 && (
           <div className="studio-empty-guide" role="status">
             <strong>{t("studio.noDatasetTitle")}</strong>
             <p>{t("studio.noDatasetBody")}</p>
             <a className="secondary-action" href="#/sources">{t("studio.goToImport")}</a>
           </div>
-        ) : (
-          <>
-            <div className="studio-form-grid">
-              <label className="studio-field">
-                <span>{t("studio.dataset")}</span>
-                <select
-                  value={manifestId}
-                  onChange={(e) => setManifestId(e.currentTarget.value)}
-                  disabled={busy}
-                >
-                  <option value="">{t("studio.chooseDataset")}</option>
-                  {(overview?.datasets ?? []).map((ds) => (
-                    <option key={ds.manifestArtifactId} value={ds.manifestArtifactId}>
-                      {ds.displayName ?? ds.datasetId ?? ds.manifestArtifactId} ({ds.counts?.accepted ?? 0})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="studio-field">
-                <span>{t("studio.baseModel")}</span>
-                <select
-                  value={customModelSelected ? "__custom__" : baseModel}
-                  onChange={(e) => {
-                    const chosen = e.currentTarget.value;
-                    if (chosen === "__custom__") {
-                      setCustomModelSelected(true);
-                    } else {
-                      setCustomModelSelected(false);
-                      setBaseModel(chosen);
-                    }
-                  }}
-                  disabled={busy}
-                >
-                  {MODEL_PRESETS.map((preset) => (
-                    <option key={preset.id} value={preset.id}>{t(preset.labelKey)}</option>
-                  ))}
-                  <option value="__custom__">{t("studio.modelPresetCustom")}</option>
-                </select>
-              </label>
-              {customModelSelected && (
+        )}
+        <div className="studio-form-grid">
+          {!usesPreferencePairs && <label className="studio-field">
+            <span>{t("studio.dataset")}</span>
+            <select
+              value={manifestId}
+              onChange={(e) => setManifestId(e.currentTarget.value)}
+              disabled={busy}
+            >
+              <option value="">{t("studio.chooseDataset")}</option>
+              {(overview?.datasets ?? []).map((ds) => (
+                <option key={ds.manifestArtifactId} value={ds.manifestArtifactId}>
+                  {ds.displayName ?? ds.datasetId ?? ds.manifestArtifactId} ({ds.counts?.accepted ?? 0})
+                </option>
+              ))}
+            </select>
+          </label>}
+          <label className="studio-field">
+            <span>{t("studio.baseModel")}</span>
+            <select
+              value={customModelSelected ? "__custom__" : baseModel}
+              onChange={(e) => {
+                const chosen = e.currentTarget.value;
+                if (chosen === "__custom__") {
+                  setCustomModelSelected(true);
+                } else {
+                  setCustomModelSelected(false);
+                  setBaseModel(chosen);
+                }
+              }}
+              disabled={busy}
+            >
+              {MODEL_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>{t(preset.labelKey)}</option>
+              ))}
+              <option value="__custom__">{t("studio.modelPresetCustom")}</option>
+            </select>
+          </label>
+          {customModelSelected && (
+            <label className="studio-field">
+              <span>{t("studio.baseModel")}</span>
+              <input
+                type="text"
+                value={baseModel}
+                onChange={(e) => setBaseModel(e.currentTarget.value)}
+                disabled={busy}
+              />
+            </label>
+          )}
+          <label className="studio-field">
+            <span>{t("studio.trainingObjective")}</span>
+            <select
+              value={effectiveTrainingObjective}
+              onChange={(e) => setTrainingObjective(e.currentTarget.value as StudioTrainingObjective)}
+              disabled={busy || seq2seq}
+            >
+              <option value="sft">SFT</option>
+              <option value="dpo" disabled={mlxTraining}>DPO</option>
+              <option value="orpo" disabled={mlxTraining}>ORPO</option>
+            </select>
+            {seq2seq && <small className="d5-subcopy">{t("studio.seq2seqSftOnly")}</small>}
+          </label>
+          {isPreferenceTraining && (
+            <>
+              <div className="studio-field">
                 <label className="studio-field">
-                  <span>{t("studio.baseModel")}</span>
-                  <input
-                    type="text"
-                    value={baseModel}
-                    onChange={(e) => setBaseModel(e.currentTarget.value)}
-                    disabled={busy}
-                  />
+                  <span>{t("studio.preferenceBeta")}</span>
+                  <input type="number" min={0.01} max={5} step="any" value={beta}
+                    onChange={(e) => setBeta(e.currentTarget.value)} disabled={busy}
+                    aria-invalid={!validBeta} aria-describedby={betaHintId} />
                 </label>
-              )}
-              <label className="studio-field">
-                <span>{t("studio.epochs")}</span>
-                <input type="number" min={1} max={20} value={epochs} onChange={(e) => setEpochs(e.currentTarget.value)} disabled={busy} />
-              </label>
-            </div>
-            <details className="d5-advanced">
-              <summary>{t("studio.advancedOptions")}</summary>
-              <div className="studio-form-grid studio-advanced-grid">
-                <label className="studio-field">
-                  <span>{t("studio.loraRank")}</span>
-                  <select value={loraR} onChange={(e) => setLoraR(e.currentTarget.value)} disabled={busy}>
-                    {["4", "8", "16", "32", "64"].map((r) => <option key={r} value={r}>r={r}</option>)}
-                  </select>
-                </label>
-                <label className="studio-field">
-                  <span>{t("studio.learningRate")}</span>
-                  <input type="text" value={learningRate} onChange={(e) => setLearningRate(e.currentTarget.value)} disabled={busy} />
-                </label>
-                <label className="studio-field">
-                  <span>{t("studio.lisaLayers")}</span>
-                  <select value={lisaLayers} onChange={(e) => setLisaLayers(e.currentTarget.value)} disabled={busy}>
-                    {["0", "1", "2", "4", "8", "16"].map((k) => (
-                      <option key={k} value={k}>
-                        {k === "0" ? t("studio.noneOption") : `${k} layers`}
-                      </option>
-                    ))}
-                  </select>
-                  <small className="d5-subcopy">{t("studio.lisaLayersHint")}</small>
-                </label>
-                <label className="studio-field">
-                  <span>{t("studio.vaccineVector")}</span>
-                  <select value={vaccineVectorId} onChange={(e) => setVaccineVectorId(e.currentTarget.value)} disabled={busy}>
-                    <option value="">{t("studio.noneOption")}</option>
-                    {(overview?.vectors ?? []).map((v) => (
-                      <option key={v.vector_id} value={v.vector_id}>{v.trait} ({v.vector_id})</option>
-                    ))}
-                  </select>
-                </label>
+                <small id={betaHintId} className="d5-subcopy" hidden={validBeta}>{t("studio.preferenceBetaRange")}</small>
               </div>
-            </details>
+              <label className="studio-field">
+                <span>{t("studio.preferenceSource")}</span>
+                <select value={preferenceSource} disabled={busy}
+                  onChange={(e) => setPreferenceSource(e.currentTarget.value as StudioPreferenceSource)}>
+                  <option value="pairs">{t("studio.preferencePairs")}</option>
+                  <option value="dataset">{t("studio.preferenceDataset")}</option>
+                </select>
+              </label>
+              <label className="studio-field">
+                <span>{t("studio.pairTraitFilter")}</span>
+                <input value={pairTraitFilter} maxLength={128} disabled={busy}
+                  onChange={(e) => setPairTraitFilter(e.currentTarget.value)} />
+              </label>
+            </>
+          )}
+          <label className="studio-field">
+            <span>{t("studio.epochs")}</span>
+            <input type="number" min={1} max={20} step={1} value={epochs}
+              onChange={(e) => setEpochs(e.currentTarget.value)} disabled={busy} aria-invalid={!validEpochs} />
+          </label>
+        </div>
+        {mlxTraining && <p className="d5-subcopy" role={unsupportedMlxTraining ? "alert" : undefined}>{t("studio.mlxTrainingLimits")}</p>}
+        {(!validEpochs || !validLoraRank) && <p className="d5-subcopy" role="alert">{t("studio.trainingIntegerInputs")}</p>}
+        {usesPreferencePairs && (
+          <>
+            {!trainingDataReady && <p className="d5-subcopy">{t("studio.preferencePairsMissing")}</p>}
             <div className="d5-actions">
-              <button
-                type="button"
-                className="primary-action"
-                disabled={busy || !gpuPowerOn || !manifestId || !baseModel.trim()}
-                onClick={launchFinetune}
-              >
-                {t("studio.launchFinetune")}
+              <button type="button" className="secondary-action" disabled={busy} onClick={exportPreferencePairs}>
+                {t("studio.preferenceExport")}
               </button>
-              {((overview?.vectors.length ?? 0) > 0 || hasCompletedFinetune) && (
-                <a className="secondary-action" href="#/eval">{t("studio.openEvalLab")}</a>
-              )}
             </div>
+            {qaResult && (
+              <div className="studio-path" role="status">
+                <span className="d5-badge">{t("studio.preferenceQaSummary", { valid: qaResult.valid_count, dropped: qaResult.dropped_count })}</span>
+                <div>SHA-256 <code>{qaResult.sha256}</code></div>
+                <div><code>{qaResult.path}</code></div>
+                {qaWarnings.map(([key, count]) => count > 0 &&
+                  <div className="d5-subcopy" key={key}>{t(key, { count })}</div>)}
+                {qaResult.valid_count === 0 && <div className="d5-subcopy">{t("studio.preferenceQaEmpty")}</div>}
+              </div>
+            )}
           </>
         )}
+        <details className="d5-advanced">
+          <summary>{t("studio.advancedOptions")}</summary>
+          <div className="studio-form-grid studio-advanced-grid">
+            <label className="studio-field">
+              <span>{t("studio.resumeFromCheckpoint")}</span>
+              <input value={resumeFromCheckpoint} maxLength={1024} disabled={busy || (mlxTraining && !resumeFromCheckpoint)}
+                onChange={(e) => setResumeFromCheckpoint(e.currentTarget.value)} />
+            </label>
+            <label className="studio-field">
+              <span>{t("studio.loraRank")}</span>
+              <select value={loraR} onChange={(e) => setLoraR(e.currentTarget.value)} disabled={busy}>
+                {!LORA_RANKS.includes(loraR) && <option value={loraR}>{loraR ? `r=${loraR}` : "—"}</option>}
+                {LORA_RANKS.map((r) => <option key={r} value={r}>r={r}</option>)}
+              </select>
+            </label>
+            <label className="studio-field">
+              <span>{t("studio.learningRate")}</span>
+              <input type="text" value={learningRate} onChange={(e) => setLearningRate(e.currentTarget.value)} disabled={busy} />
+            </label>
+            <label className="studio-field">
+              <span>{t("studio.lisaLayers")}</span>
+              <select value={lisaLayers} onChange={(e) => setLisaLayers(e.currentTarget.value)} disabled={busy}>
+                {["0", "1", "2", "4", "8", "16"].map((k) => (
+                  <option key={k} value={k}>
+                    {k === "0" ? t("studio.noneOption") : `${k} layers`}
+                  </option>
+                ))}
+              </select>
+              <small className="d5-subcopy">{t("studio.lisaLayersHint")}</small>
+            </label>
+            <label className="studio-field">
+              <span>{t("studio.vaccineVector")}</span>
+              <select value={vaccineVectorId} onChange={(e) => setVaccineVectorId(e.currentTarget.value)} disabled={busy}>
+                <option value="">{t("studio.noneOption")}</option>
+                {(overview?.vectors ?? []).map((v) => (
+                  <option key={v.vector_id} value={v.vector_id}>{v.trait} ({v.vector_id})</option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </details>
+        <div className="d5-actions">
+          <button
+            type="button"
+            className="primary-action"
+            disabled={launchDisabled}
+            onClick={launchFinetune}
+          >
+            {t("studio.launchFinetune")}
+          </button>
+          {((overview?.vectors.length ?? 0) > 0 || hasCompletedFinetune) && (
+            <a className="secondary-action" href="#/eval">{t("studio.openEvalLab")}</a>
+          )}
+        </div>
       </ColabCell>
       )}
 
@@ -2073,11 +2277,18 @@ function ModelStudioContent({
           <ul className="studio-run-list">
             {overview!.runs.slice(0, 8).map((run) => {
               const events = Array.isArray(run.events) ? run.events : [];
-              const liveLossEv = [...events]
-                .reverse()
+              const latestEvents = [...events].reverse();
+              const liveLossEv = latestEvents
                 .find((ev) => ev.stage === "train_step" && typeof ev.loss === "number");
               const trainLoss = run.config_summary?.train_loss ?? liveLossEv?.loss;
-              const fallbackUsed = run.config_summary?.gpu_fallback_used === true;
+              const fallbackSummary = run.config_summary?.colab_fallback;
+              const fallbackEvent = fallbackSummary == null
+                ? latestEvents.find((ev) => ev.colab_fallback || ev.stage === "colab_fallback")
+                : undefined;
+              const fallback = (fallbackSummary ?? fallbackEvent?.colab_fallback ?? fallbackEvent) as
+                StudioColabFallbackState | undefined;
+              const fallbackUsed = fallback?.fallback_triggered === true || run.config_summary?.gpu_fallback_used === true;
+              const activeFallbackSpec = typeof fallback?.active_spec === "string" ? fallback.active_spec : "";
               const autoShutdown = run.config_summary?.gpu_auto_shutdown === true;
               const durationLabel = formatRunDuration(run.created_at, run.updated_at);
               const extractedVecId =
@@ -2099,7 +2310,7 @@ function ModelStudioContent({
                           <span> · <span className="d5-badge">{t("studio.gpuAutoShutdownBadge")}</span></span>
                         )}
                         {fallbackUsed && (
-                          <span> · <span className="d5-badge">{t("studio.gpuFallbackUsed")}: {run.runtime_spec}</span></span>
+                          <span> · <span className="d5-badge">{t("studio.gpuFallbackUsed")}: {activeFallbackSpec || run.runtime_spec}</span></span>
                         )}
                         {trainLoss !== undefined && trainLoss !== null && (
                           <span> · {t("studio.trainLossLabel")}: <strong>{String(trainLoss)}</strong></span>
@@ -2116,6 +2327,18 @@ function ModelStudioContent({
                         </button>
                       )}
                     </div>
+                    {typeof fallback?.requested_spec === "string" && activeFallbackSpec && (
+                      <div className="studio-path">
+                        <div>{t("studio.gpuFallbackRoute", { requested: fallback.requested_spec, active: activeFallbackSpec })}</div>
+                        {Array.isArray(fallback.attempted_specs) && fallback.attempted_specs.length > 0 && (
+                          <div>{t("studio.gpuFallbackAttempts", { specs: fallback.attempted_specs.join(" → ") })}</div>
+                        )}
+                        {typeof fallback.reason === "string" && fallback.reason && <div className="d5-subcopy">{fallback.reason}</div>}
+                        {typeof fallback.resumed_checkpoint === "string" && fallback.resumed_checkpoint && (
+                          <div>{t("studio.gpuFallbackResumed", { path: fallback.resumed_checkpoint })}</div>
+                        )}
+                      </div>
+                    )}
                     {run.artifacts.adapter_zip_path && (
                       <div className="studio-path">
                         {t("studio.adapterDownloaded")}: <code>{run.artifacts.adapter_zip_path}</code>{" "}
@@ -2186,37 +2409,37 @@ function EvalLabContent({
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const initialDraftRef = useRef(loadEvalDraft(draftWsKey));
+  const [initialDraft] = useState(() => loadEvalDraft(draftWsKey));
   const [highlightDiff, setHighlightDiff] = useState(true);
   const [droppedWeightPath, setDroppedWeightPath] = useState<string | null>(null);
   const [vectors, setVectors] = useState<StudioVector[]>([]);
   const [studioRuns, setStudioRuns] = useState<StudioRun[]>([]);
   const [finetuneRuns, setFinetuneRuns] = useState<StudioRun[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState(() => initialDraftRef.current.selectedRunId ?? "");
-  const [adapterPrompt, setAdapterPrompt] = useState(() => initialDraftRef.current.adapterPrompt ?? "");
-  const [adapterBatchMode, setAdapterBatchMode] = useState(() => initialDraftRef.current.adapterBatchMode ?? false);
+  const [selectedRunId, setSelectedRunId] = useState(() => initialDraft.selectedRunId ?? "");
+  const [adapterPrompt, setAdapterPrompt] = useState(() => initialDraft.adapterPrompt ?? "");
+  const [adapterBatchMode, setAdapterBatchMode] = useState(() => initialDraft.adapterBatchMode ?? false);
   const [adapterComparison, setAdapterComparison] = useState<StudioAdapterComparison | null>(null);
-  const [selectedVectorId, setSelectedVectorId] = useState(() => initialDraftRef.current.selectedVectorId ?? "");
-  const [prompt, setPrompt] = useState(() => initialDraftRef.current.prompt ?? "");
-  const [steeringBatchMode, setSteeringBatchMode] = useState(() => initialDraftRef.current.steeringBatchMode ?? false);
-  const [alpha, setAlpha] = useState(() => initialDraftRef.current.alpha ?? "1.0");
-  const [bakeMode, setBakeMode] = useState<StudioBakeMode>(() => initialDraftRef.current.bakeMode ?? "none");
+  const [selectedVectorId, setSelectedVectorId] = useState(() => initialDraft.selectedVectorId ?? "");
+  const [prompt, setPrompt] = useState(() => initialDraft.prompt ?? "");
+  const [steeringBatchMode, setSteeringBatchMode] = useState(() => initialDraft.steeringBatchMode ?? false);
+  const [alpha, setAlpha] = useState(() => initialDraft.alpha ?? "1.0");
+  const [bakeMode, setBakeMode] = useState<StudioBakeMode>(() => initialDraft.bakeMode ?? "none");
   const [executionMode, setExecutionMode] = useState<StudioExecutionMode>("notebook_fallback");
   const [comparison, setComparison] = useState<StudioComparison | null>(null);
-  const [exportRunId, setExportRunId] = useState(() => initialDraftRef.current.exportRunId ?? "");
-  const [exportVectorId, setExportVectorId] = useState(() => initialDraftRef.current.exportVectorId ?? "");
-  const [exportFormat, setExportFormat] = useState<StudioExportFormat>(() => initialDraftRef.current.exportFormat ?? "gguf_q4_k_m");
-  const [exportBakeMode, setExportBakeMode] = useState<StudioBakeMode>(() => initialDraftRef.current.exportBakeMode ?? "none");
-  const [exportOutputName, setExportOutputName] = useState(() => initialDraftRef.current.exportOutputName ?? "");
+  const [exportRunId, setExportRunId] = useState(() => initialDraft.exportRunId ?? "");
+  const [exportVectorId, setExportVectorId] = useState(() => initialDraft.exportVectorId ?? "");
+  const [exportFormat, setExportFormat] = useState<StudioExportFormat>(() => initialDraft.exportFormat ?? "gguf_q4_k_m");
+  const [exportBakeMode, setExportBakeMode] = useState<StudioBakeMode>(() => initialDraft.exportBakeMode ?? "none");
+  const [exportOutputName, setExportOutputName] = useState(() => initialDraft.exportOutputName ?? "");
   const [exportResult, setExportResult] = useState<StudioModelExportResult | null>(null);
-  const [streamSourcePath, setStreamSourcePath] = useState(() => initialDraftRef.current.streamSourcePath ?? "");
-  const [streamMode, setStreamMode] = useState<StudioStreamSurgeryMode>(() => initialDraftRef.current.streamMode ?? "orthogonalize");
-  const [streamVectorId, setStreamVectorId] = useState(() => initialDraftRef.current.streamVectorId ?? "");
-  const [streamAlpha, setStreamAlpha] = useState(() => initialDraftRef.current.streamAlpha ?? "1.0");
-  const [streamLayerScale, setStreamLayerScale] = useState(() => initialDraftRef.current.streamLayerScale ?? "1.0");
-  const [streamLayersText, setStreamLayersText] = useState(() => initialDraftRef.current.streamLayersText ?? "");
+  const [streamSourcePath, setStreamSourcePath] = useState(() => initialDraft.streamSourcePath ?? "");
+  const [streamMode, setStreamMode] = useState<StudioStreamSurgeryMode>(() => initialDraft.streamMode ?? "orthogonalize");
+  const [streamVectorId, setStreamVectorId] = useState(() => initialDraft.streamVectorId ?? "");
+  const [streamAlpha, setStreamAlpha] = useState(() => initialDraft.streamAlpha ?? "1.0");
+  const [streamLayerScale, setStreamLayerScale] = useState(() => initialDraft.streamLayerScale ?? "1.0");
+  const [streamLayersText, setStreamLayersText] = useState(() => initialDraft.streamLayersText ?? "");
   const [streamSubmodules, setStreamSubmodules] = useState<string[]>(["o_proj", "down_proj"]);
-  const [streamOutputName, setStreamOutputName] = useState(() => initialDraftRef.current.streamOutputName ?? "");
+  const [streamOutputName, setStreamOutputName] = useState(() => initialDraft.streamOutputName ?? "");
   const [streamResult, setStreamResult] = useState<StudioStreamBakeResult | null>(null);
   const [streamingBusy, setStreamingBusy] = useState(false);
   const [confirmedStreamTarget, setConfirmedStreamTarget] = useState<string | null>(null);
@@ -2227,10 +2450,18 @@ function EvalLabContent({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeCell, setActiveCell] = useState<EvalCellTab>(() => {
     if (readQueryParamFromHash("vector") && !readQueryParamFromHash("run")) return "steering";
-    return initialDraftRef.current.activeCell ?? "adapters";
+    return initialDraft.activeCell ?? "adapters";
   });
+  const showRubrics = activeCell === "all" || activeCell === "rubrics";
+  const [rubricsOpened, setRubricsOpened] = useState(showRubrics);
+  const [evalHistoryNonce, setEvalHistoryNonce] = useState(0);
+  const [clearNonce, setClearNonce] = useState(0);
+  const rubricsTabId = useId();
+  useEffect(() => {
+    if (showRubrics) setRubricsOpened(true);
+  }, [showRubrics]);
   const [collapsedCells, setCollapsedCells] = useState<string[]>(
-    () => initialDraftRef.current.collapsedCells ?? [],
+    () => initialDraft.collapsedCells ?? [],
   );
 
   useEffect(() => {
@@ -2253,7 +2484,7 @@ function EvalLabContent({
       streamLayerScale,
       streamLayersText,
       streamOutputName,
-    });
+    }, true);
   }, [
     draftWsKey,
     activeCell,
@@ -2275,12 +2506,16 @@ function EvalLabContent({
     streamLayersText,
     streamOutputName,
   ]);
+  useEffect(() => () => flushEvalDraft(draftWsKey), [draftWsKey]);
 
-  const refreshOverview = useCallback(async (preserveError = false) => {
+  const refreshSequence = useRef(0);
+  const refreshEvalOverview = useCallback(async (preserveError = false) => {
     if (!mounted.current) return;
+    const sequence = ++refreshSequence.current;
+    const isCurrent = () => mounted.current && sequence === refreshSequence.current;
     try {
       const ov = await desktopIpc.studioOverview();
-      if (!mounted.current) return;
+      if (!isCurrent()) return;
       setVectors(ov.vectors);
       setStudioRuns(ov.runs);
       const ftRuns = ov.runs.filter((run) => run.kind === "finetune");
@@ -2313,21 +2548,23 @@ function EvalLabContent({
         return preferredRunId;
       });
     } catch {
-      if (mounted.current && !preserveError) setErrorMsg(tRef.current("common.error.action"));
+      if (isCurrent() && !preserveError) setErrorMsg(tRef.current("common.error.action"));
     }
   }, []);
 
   useEffect(() => {
     if (!ready) return;
-    void refreshOverview();
-  }, [ready, refreshOverview]);
+    void refreshEvalOverview();
+    return () => { refreshSequence.current += 1; };
+  }, [ready, refreshEvalOverview]);
 
   useEffect(() => {
     if (!ready) return;
     return subscribeRefreshScopes(["eval", "studio", "workspace"], () => {
-      void refreshOverview(true);
+      setEvalHistoryNonce((nonce) => nonce + 1);
+      void refreshEvalOverview(true);
     });
-  }, [ready, refreshOverview]);
+  }, [ready, refreshEvalOverview]);
 
   useEffect(() => {
     if (!droppedWeights) return;
@@ -2381,7 +2618,7 @@ function EvalLabContent({
       setErrorMsg(formatStudioError(err, t));
     } finally {
       setBusy(false);
-      void refreshOverview(true);
+      void refreshEvalOverview(true);
     }
   }
 
@@ -2412,7 +2649,7 @@ function EvalLabContent({
       setErrorMsg(formatStudioError(err, t));
     } finally {
       setBusy(false);
-      void refreshOverview(true);
+      void refreshEvalOverview(true);
     }
   }
 
@@ -2450,7 +2687,7 @@ function EvalLabContent({
       setErrorMsg(formatStudioError(err, t));
     } finally {
       setBusy(false);
-      void refreshOverview(true);
+      void refreshEvalOverview(true);
     }
   }
 
@@ -2485,7 +2722,7 @@ function EvalLabContent({
       });
       if (!mounted.current) return;
       setStreamResult(res);
-      void refreshOverview(true);
+      void refreshEvalOverview(true);
     } catch (err) {
       setErrorMsg(formatStudioError(err, t));
     } finally {
@@ -2557,14 +2794,15 @@ function EvalLabContent({
     );
   }
 
-  const evalTabs: { id: "all" | "adapters" | "surgery" | "steering" | "export"; label: string }[] = [
+  const evalTabs: { id: EvalCellTab; label: string; labelId?: string }[] = [
     { id: "adapters", label: t("eval.cellAdapters") },
     { id: "surgery", label: t("eval.cellSurgery") },
     { id: "steering", label: t("eval.cellSteering") },
     { id: "export", label: t("eval.cellExport") },
+    { id: "rubrics", label: t("eval.cellRubrics"), labelId: rubricsTabId },
     { id: "all", label: t("studio.cellAll") },
   ];
-  const evalCellIds = ["adapters", "surgery", "steering", "export"];
+  const evalCellIds = ["adapters", "surgery", "steering", "export", "rubrics"];
   const allEvalCollapsed = evalCellIds.every((id) => collapsedCells.includes(id));
 
   function toggleEvalCell(id: string) {
@@ -2576,6 +2814,7 @@ function EvalLabContent({
   }
 
   function clearEvalOutputs() {
+    setClearNonce((nonce) => nonce + 1);
     setAdapterComparison(null);
     setComparison(null);
     setStreamResult(null);
@@ -2809,7 +3048,7 @@ function EvalLabContent({
         runs={finetuneRuns}
         selectedAdapterRunId={selectedRunId}
         droppedWeightPath={droppedWeightPath}
-        onOverviewChanged={refreshOverview}
+        onOverviewChanged={refreshEvalOverview}
         onAdapterEdited={setSelectedRunId}
         busy={busy}
       />
@@ -3093,7 +3332,7 @@ function EvalLabContent({
       </ColabCell>
       <VectorInspectorSection
         selectedVectorId={selectedVectorId}
-        onOverviewChanged={refreshOverview}
+        onOverviewChanged={refreshEvalOverview}
         onVectorCreated={setSelectedVectorId}
         busy={busy}
       />
@@ -3361,6 +3600,20 @@ function EvalLabContent({
         <HuggingFaceHubPushPanel ready={ready} runs={studioRuns} vectors={vectors} />
       </ColabCell>
       )}
+      {(showRubrics || rubricsOpened) && <div hidden={!showRubrics}>
+        <ColabCell
+          index={5}
+          status="idle"
+          ariaLabelledBy={rubricsTabId}
+          collapsed={collapsedCells.includes("rubrics")}
+          onToggleCollapse={() => toggleEvalCell("rubrics")}
+          collapseLabel={t("studio.cellCollapse")}
+          expandLabel={t("studio.cellExpand")}
+          collapsedTitle={t("eval.cellRubrics")}
+        >
+          <EvalLabV4Panel runs={studioRuns} busy={busy} clearNonce={clearNonce} evalHistoryNonce={evalHistoryNonce} />
+        </ColabCell>
+      </div>}
     </div>
   );
 }

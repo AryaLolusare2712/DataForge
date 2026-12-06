@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import math
@@ -10,25 +11,25 @@ import re
 import shlex
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 import zipfile
 from collections import OrderedDict
-from dataclasses import replace
-from uuid import uuid4
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from uuid import uuid4
 
 from dataforge.desktop.data_pages import DatasetReviewService, DesktopDataError
 from dataforge.security.paths import (
     artifact_tree_entries,
     contained_destination,
     is_link_metadata,
+    open_artifact_file,
     reject_link_ancestors,
     snapshot_artifact,
 )
@@ -42,23 +43,25 @@ from dataforge.security.secrets import (
     ssh_key_slot,
 )
 from dataforge.security.supply_chain import (
-    UNSAFE_WEIGHT_EXTENSIONS,
-    safe_zip_members,
     MAX_ARCHIVE_EXPANDED_BYTES,
+    UNSAFE_WEIGHT_EXTENSIONS,
     assert_model_artifact_safe,
+    safe_zip_members,
     scan_chat_template_ssti,
     validate_hf_revision,
 )
 
-from . import service_weights
+from . import service_eval, service_weights
 from .colab import (
-    ColabExecutionNotStartedError,
     DEFAULT_COLAB_SPECS,
-    GPU_FALLBACK_ORDER,
     ColabApiClient,
+    ColabExecutionNotStartedError,
     ColabTokenStore,
+    _redact_colab_output,
+    build_colab_fallback_candidates,
     load_google_desktop_client_json,
     parse_dataforge_events,
+    redact_colab_sensitive_text,
     run_loopback_oauth_login,
     to_colab_runtime_key,
 )
@@ -74,6 +77,7 @@ from .compute import (
 from .finetune import (
     _SEQ2SEQ_PACKAGES,
     _UNSLOTH_PACKAGES,
+    _notebook_upload_cell,
     FinetuneJobConfig,
     build_ipynb_notebook,
     default_local_run_hint,
@@ -118,17 +122,23 @@ from .models import (
     SteeringVectorArtifact,
     StudioError,
     StudioRunRecord,
+    _workspace_dir,
     atomic_write_text,
+    normalize_colab_fallback_order,
     normalize_prompt_batch,
     require_text,
     stable_digest,
     utc_now_iso,
+    validate_checkpoint_path,
 )
 from .pairs import (
     StudioPairStore,
+    export_preference_from_dataset_rows,
+    export_preference_jsonl,
     export_unsloth_sft_jsonl,
     import_pairs_from_dataset,
     import_sft_pairs_file,
+    read_dataset_export_rows,
 )
 from .ssh import (
     SshComputeBackend,
@@ -419,11 +429,16 @@ class StudioService:
         if Path(clean_id).name != clean_id or "/" in clean_id or "\\" in clean_id or clean_id in {".", ".."}:
             raise StudioError("DF618", "Invalid vector_id")
         path = self.vectors_dir / f"{clean_id}.json"
-        if self.vectors_dir.is_symlink() or path.is_symlink() or not path.resolve().is_relative_to(self.vectors_dir.resolve()):
-            raise StudioError("DF618", "Invalid vector path")
-        if not path.is_file():
-            raise StudioError("DF475", f"Unknown steering vector: {clean_id}")
-        return SteeringVectorArtifact.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        try:
+            path = _workspace_dir(path)
+            path.lstat()
+            source = open_artifact_file(path)
+        except FileNotFoundError:
+            raise StudioError("DF475", f"Unknown steering vector: {clean_id}") from None
+        except (OSError, ValueError):
+            raise StudioError("DF618", "Invalid vector path") from None
+        with source:
+            return SteeringVectorArtifact.from_dict(json.load(source))
 
     def _load_run(self, run_id: str) -> StudioRunRecord:
         clean_id = require_text(run_id, "run_id", max_chars=128)
@@ -573,6 +588,7 @@ class StudioService:
         local_python: str | None = None,
         local_device: LocalDevicePreference | None = None,
         idle_timeout_minutes: int | None = None,
+        colab_gpu_fallback_order: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         prev = self.get_config()
         resolved_client_id = prev.client_id if client_id is None else client_id.strip()
@@ -608,6 +624,10 @@ class StudioService:
             local_device=resolved_local_dev,  # type: ignore[arg-type]
             idle_timeout_minutes=resolved_idle_timeout,
             ssh_host=prev.ssh_host,
+            colab_gpu_fallback_order=(
+                prev.colab_gpu_fallback_order if colab_gpu_fallback_order is None
+                else normalize_colab_fallback_order(colab_gpu_fallback_order)
+            ),
         )
         self._save_config(cfg)
         return self.colab_status()
@@ -656,6 +676,7 @@ class StudioService:
             local_device=prev.local_device,
             idle_timeout_minutes=prev.idle_timeout_minutes,
             ssh_host=updated_ssh,
+            colab_gpu_fallback_order=prev.colab_gpu_fallback_order,
         )
         self._save_config(cfg)
         return self.colab_status()
@@ -943,7 +964,7 @@ class StudioService:
             fallback_keys: list[dict[str, str]] | None = None
             primary_key = to_colab_runtime_key(spec_id)
             if cfg.allow_gpu_fallback and primary_key["variant"] == "VARIANT_GPU":
-                candidates = [cand for cand in GPU_FALLBACK_ORDER if cand != spec_id]
+                candidates = build_colab_fallback_candidates(spec_id, fallback_order=cfg.colab_gpu_fallback_order)[1:]
                 if candidates:
                     fallback_keys = [to_colab_runtime_key(cand) for cand in candidates]
             runtime = client.create_runtime(primary_key, fallback_specs=fallback_keys)
@@ -1046,6 +1067,39 @@ class StudioService:
             "events": result.get("events") or parse_dataforge_events(stdout),
         }
 
+    def _open_finetune_artifact(self, path: str | Path, kind: str):
+        try:
+            source = _workspace_dir(path)
+            if not source.is_relative_to(_workspace_dir(self.workspace)) or any(
+                part.casefold() == ".secrets" for part in source.parts
+            ):
+                raise ValueError("Artifact is outside the allowed workspace paths")
+            return open_artifact_file(source)
+        except (OSError, ValueError):
+            raise StudioError("DF618", f"Could not safely read the {kind}") from None
+
+    def _export_finetune_preferences(
+        self,
+        config: FinetuneJobConfig,
+        *,
+        output_name: str,
+        manifest_artifact_id: str | None = None,
+        records: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        trait = (config.pair_trait_filter or "").strip() or None
+        if records is not None or config.preference_source == "dataset":
+            if records is None:
+                manifest = require_text(manifest_artifact_id, "manifest_artifact_id", max_chars=256)
+                _, records = read_dataset_export_rows(self.workspace, manifest)
+            report = export_preference_from_dataset_rows(self.workspace, records, trait=trait, output_name=output_name)
+            if not report["valid_count"]:
+                raise StudioError("DF618", "No valid preference rows found for DPO/ORPO training")
+        else:
+            report = export_preference_jsonl(self.workspace, trait=trait, output_name=output_name)
+            if not report["valid_count"]:
+                raise StudioError("DF618", "Add valid contrastive pairs before launching DPO/ORPO training")
+        return report
+
     def export_colab_notebook(
         self,
         *,
@@ -1058,11 +1112,21 @@ class StudioService:
         vaccine_vector_id: str = "",
         lisa_layers: str = "",
         scratchpad_code: str = "",
+        training_objective: Literal["sft", "dpo", "orpo"] = "sft",
+        beta: float = 0.1,
+        preference_source: Literal["pairs", "dataset"] = "pairs",
+        pair_trait_filter: str | None = None,
+        resume_from_checkpoint: str | None = None,
+        colab_gpu_fallback_order: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Generate and save a standalone nbformat 4.5 Colab notebook for Studio fine-tuning."""
         clean_model = require_text(base_model, "base_model", max_chars=256)
         cfg = self.get_config()
         resolved_spec = (runtime_spec or "").strip() or cfg.default_spec
+        resolved_order = (
+            cfg.colab_gpu_fallback_order if colab_gpu_fallback_order is None
+            else normalize_colab_fallback_order(colab_gpu_fallback_order)
+        )
         try:
             epochs_i = int((epochs or "1").strip() or "1")
             lora_r_i = int((lora_r or "16").strip() or "16")
@@ -1074,8 +1138,25 @@ class StudioService:
             raise StudioError("DF618", "Notebook hyperparameters are out of valid range")
 
         slug = safe_export_slug(clean_model.split("/")[-1], fallback="dataforge_colab")
-        dataset_name = "sft_dataset.jsonl"
-        if manifest_artifact_id.strip():
+        is_preference = training_objective in {"dpo", "orpo"}
+        dataset_name = "preference_dataset.jsonl" if is_preference else "sft_dataset.jsonl"
+        ft_cfg = FinetuneJobConfig(
+            base_model=clean_model,
+            sft_jsonl_path=dataset_name,
+            output_name=slug,
+            epochs=epochs_i,
+            lora_r=lora_r_i,
+            learning_rate=lr_f,
+            runtime_spec=resolved_spec,
+            lisa_layers=lisa_i,
+            training_objective=training_objective,
+            beta=beta,
+            preference_source=preference_source,
+            pair_trait_filter=pair_trait_filter,
+            resume_from_checkpoint=resume_from_checkpoint,
+            colab_gpu_fallback_order=resolved_order,
+        )
+        if not is_preference and manifest_artifact_id.strip():
             with contextlib.suppress(StudioError, DesktopDataError):
                 bundle = export_unsloth_sft_jsonl(
                     self.workspace,
@@ -1085,21 +1166,9 @@ class StudioService:
 
         vaccine_path: str | None = None
         if vaccine_vector_id.strip():
-            with contextlib.suppress(StudioError):
-                vaccine_path = self._load_vector(vaccine_vector_id.strip()).vector_path
-
-        ft_cfg = FinetuneJobConfig(
-            base_model=clean_model,
-            sft_jsonl_path=dataset_name,
-            output_name=slug,
-            epochs=epochs_i,
-            lora_r=lora_r_i,
-            learning_rate=lr_f,
-            runtime_spec=resolved_spec,
-            vaccine_vector_path=vaccine_path,
-            lisa_layers=lisa_i,
-        )
-        script_text = render_unsloth_training_script(ft_cfg, remote_dataset_path=dataset_name)
+            vaccine_path = self._load_vector(vaccine_vector_id.strip()).vector_path
+            with self._open_finetune_artifact(vaccine_path, "vaccine vector"):
+                pass
         is_seq2seq = is_seq2seq_translation_model(clean_model)
         pip_pkgs = " ".join(_SEQ2SEQ_PACKAGES if is_seq2seq else (*_UNSLOTH_PACKAGES, "safetensors"))
         cells: list[tuple[str, str]] = [
@@ -1115,8 +1184,35 @@ class StudioService:
                 "code",
                 f"!nvidia-smi\n%pip install -q {pip_pkgs}\n",
             ),
-            ("code", script_text),
         ]
+        dataset_metadata: dict[str, Any] = {}
+        if is_preference:
+            report = self._export_finetune_preferences(
+                ft_cfg, manifest_artifact_id=manifest_artifact_id, output_name=slug,
+            )
+            inline_limit = 256 * 1024
+            with self._open_finetune_artifact(report["path"], "exported preference dataset") as dataset:
+                inline = os.fstat(dataset.fileno()).st_size <= inline_limit
+                data = dataset.read(inline_limit + 1) if inline else b""
+            inline = inline and len(data) <= inline_limit
+            if inline:
+                # Base64 keeps JSON escaping from expanding the IPC response beyond its frame limit.
+                encoded = base64.b64encode(data).decode("ascii")
+                dataset_cell = (
+                    "from base64 import b64decode\n"
+                    "from pathlib import Path\n"
+                    f"Path({dataset_name!r}).write_bytes(b64decode({encoded!r}))\n"
+                )
+            else:
+                dataset_name = Path(report["path"]).name
+                dataset_cell = _notebook_upload_cell(dataset_name)
+            dataset_metadata = {"dataset_inlined": inline, "preference_dataset_path": report["path"]}
+            cells.append(("code", dataset_cell))
+        if vaccine_path:
+            cells.append(("code", _notebook_upload_cell(Path(vaccine_path).name)))
+        ft_cfg = replace(ft_cfg, sft_jsonl_path=dataset_name, vaccine_vector_path=vaccine_path)
+        script_text = render_unsloth_training_script(ft_cfg, remote_dataset_path=dataset_name)
+        cells.append(("code", script_text))
         if scratchpad_code.strip():
             cells.append(("code", scratchpad_code.rstrip() + "\n"))
 
@@ -1131,7 +1227,10 @@ class StudioService:
             "relative_path": f"studio/notebooks/{filename}",
             "cell_count": len(cells),
             "notebook_json": notebook_json,
+            **dataset_metadata,
         }
+
+    notebook_export = export_colab_notebook
 
     def colab_list_specs(self) -> dict[str, Any]:
         cfg = self.get_config()
@@ -1206,6 +1305,35 @@ class StudioService:
     def pairs_delete(self, *, pair_id: str) -> dict[str, Any]:
         deleted = self.pair_store.delete_pair(pair_id)
         return {"pair_id": pair_id, "deleted": deleted}
+
+    def pairs_export_preference(
+        self, *, trait: str | None = None, output_name: str | None = None,
+    ) -> dict[str, Any]:
+        return export_preference_jsonl(self.workspace, trait=trait, output_name=output_name)
+
+    def eval_diff_runs(
+        self, *, run_ids: Sequence[str], metrics: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return service_eval.eval_diff_runs(self, run_ids=run_ids, metrics=metrics)
+
+    def eval_run_rubric(
+        self,
+        *,
+        rubric: Mapping[str, Any],
+        suite_name: str | None = None,
+        run_id: str | None = None,
+        adapter_path: str | None = None,
+        samples: Sequence[Mapping[str, Any]] | None = None,
+        execution_mode: str | None = None,
+        runtime_spec: str | None = None,
+    ) -> dict[str, Any]:
+        return service_eval.eval_run_rubric(
+            self, rubric=rubric, suite_name=suite_name, run_id=run_id, adapter_path=adapter_path,
+            samples=samples, execution_mode=execution_mode, runtime_spec=runtime_spec,
+        )
+
+    def eval_results_list(self, *, limit: int = 20, run_id: str | None = None) -> dict[str, Any]:
+        return service_eval.eval_results_list(self, limit=limit, run_id=run_id)
 
     def pairs_from_dataset(
         self,
@@ -1367,6 +1495,8 @@ class StudioService:
         cancel_event: threading.Event | None = None,
         on_process_start: Callable[[Any], None] | None = None,
         allow_gpu_fallback: bool = False,
+        colab_gpu_fallback_order: Sequence[str] | None = None,
+        resume_from_checkpoint: str | None = None,
     ) -> dict[str, Any]:
         backend = self._compute_backends.get(mode)
         extra: dict[str, Any] = {}
@@ -1386,8 +1516,11 @@ class StudioService:
             cancel_event=cancel_event,
             on_process_start=on_process_start,
             allow_gpu_fallback=allow_gpu_fallback,
+            resume_from_checkpoint=resume_from_checkpoint,
             extra=extra,
         )
+        if colab_gpu_fallback_order is not None:
+            request = replace(request, colab_gpu_fallback_order=tuple(colab_gpu_fallback_order))
         return backend.launch(request)
 
     def _run_local_compute(
@@ -1523,58 +1656,122 @@ class StudioService:
         lisa_layers: int = 0,
         async_mode: bool = False,
         model_revision: str = "",
+        training_objective: Literal["sft", "dpo", "orpo"] = "sft",
+        beta: float = 0.1,
+        preference_source: Literal["pairs", "dataset"] = "pairs",
+        pair_trait_filter: str | None = None,
+        resume_from_checkpoint: str | None = None,
+        colab_gpu_fallback_order: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         cfg = self.get_config()
         resolved_revision = validate_hf_revision(model_revision, required=False) or ""
-        resolved_mode, token = self._resolve_execution(execution_mode)
+        resolved_mode = execution_mode or cfg.execution_mode
         is_local_mode = resolved_mode in LOCAL_EXECUTION_MODES
         is_ssh_mode = resolved_mode == "ssh_remote"
         resolved_spec = self._runtime_spec_for_mode(resolved_mode, cfg, runtime_spec)
-
-        sft_bundle = export_unsloth_sft_jsonl(
-            self.workspace,
-            manifest_artifact_id=manifest_artifact_id,
-            records=records,
+        resolved_order = (
+            cfg.colab_gpu_fallback_order if colab_gpu_fallback_order is None
+            else normalize_colab_fallback_order(colab_gpu_fallback_order)
         )
-        vaccine_vec_path: str | None = None
-        if vaccine_vector_id:
-            vec = self._load_vector(vaccine_vector_id)
-            vaccine_vec_path = vec.vector_path
+        is_preference = training_objective in {"dpo", "orpo"}
 
         now = utc_now_iso()
         run_id = f"ft-{uuid4().hex}"
         resolved_out_name = output_name or run_id
+        pair_trait_filter = (pair_trait_filter or "").strip() or None
         ft_cfg = FinetuneJobConfig(
             base_model=base_model,
-            sft_jsonl_path=sft_bundle.sft_jsonl_path,
+            sft_jsonl_path="sft_dataset.jsonl",
             output_name=resolved_out_name,
             epochs=epochs,
             lora_r=lora_r,
             learning_rate=learning_rate,
             runtime_spec=resolved_spec,
-            vaccine_vector_path=vaccine_vec_path,
             lisa_layers=int(lisa_layers),
             model_revision=resolved_revision,
+            training_objective=training_objective,
+            beta=beta,
+            preference_source=preference_source,
+            pair_trait_filter=pair_trait_filter,
+            resume_from_checkpoint=resume_from_checkpoint,
+            colab_gpu_fallback_order=resolved_order,
+        )
+        if (is_preference and is_seq2seq_translation_model(base_model)) or (
+            resolved_mode == "local_mlx" and (is_preference or (resume_from_checkpoint or "").strip())
+        ):
+            # Use the renderer's error before resolving credentials or exporting training data.
+            render_unsloth_training_script(ft_cfg, execution_mode=resolved_mode)
+        _, token = self._resolve_execution(resolved_mode)
+        artifacts: dict[str, str] = {}
+        if is_preference:
+            if records is not None:
+                ft_cfg = replace(ft_cfg, preference_source="dataset")
+            pref_report = self._export_finetune_preferences(
+                ft_cfg,
+                manifest_artifact_id=manifest_artifact_id,
+                records=records,
+                output_name=output_name or f"{training_objective}_{run_id}",
+            )
+            dataset_path = pref_report["path"]
+            record_count = pref_report["valid_count"]
+            artifacts.update(preference_jsonl_path=dataset_path, preference_sha256=pref_report["sha256"])
+            dataset_bundle = {"preference_bundle": pref_report}
+        else:
+            sft_bundle = export_unsloth_sft_jsonl(
+                self.workspace,
+                manifest_artifact_id=manifest_artifact_id,
+                records=records,
+            )
+            dataset_path = sft_bundle.sft_jsonl_path
+            record_count = sft_bundle.record_count
+            dataset_bundle = {"sft_bundle": sft_bundle.to_dict()}
+        vaccine_vec_path = self._load_vector(vaccine_vector_id).vector_path if vaccine_vector_id else None
+        if vaccine_vec_path:
+            with self._open_finetune_artifact(vaccine_vec_path, "vaccine vector"):
+                pass
+        ft_cfg = replace(
+            ft_cfg,
+            sft_jsonl_path=dataset_path,
+            vaccine_vector_path=vaccine_vec_path,
         )
         script_text = render_unsloth_training_script(ft_cfg, execution_mode=resolved_mode)
         script_path = self.scripts_dir / f"{run_id}_unsloth.py"
         atomic_write_text(script_path, script_text)
         nb_path = write_unsloth_notebook(ft_cfg, self.notebooks_dir / f"{run_id}_unsloth.ipynb")
 
-        artifacts: dict[str, str] = {
-            "sft_jsonl_path": sft_bundle.sft_jsonl_path,
-            "notebook_path": str(nb_path),
-            "script_path": str(script_path),
-        }
+        artifacts.update(sft_jsonl_path=dataset_path, notebook_path=str(nb_path), script_path=str(script_path))
         base_cfg_summary: dict[str, Any] = {
             "epochs": epochs,
             "lora_r": lora_r,
             "learning_rate": learning_rate,
-            "record_count": sft_bundle.record_count,
+            "record_count": record_count,
             "vaccine_vector_id": vaccine_vector_id,
+            "training_objective": training_objective,
+            "preference_source": ft_cfg.preference_source,
+            "colab_gpu_fallback_order": list(resolved_order),
         }
+        if is_preference:
+            base_cfg_summary["beta"] = beta
+        if pair_trait_filter:
+            base_cfg_summary["pair_trait_filter"] = pair_trait_filter
+        if resume_from_checkpoint:
+            base_cfg_summary["resume_from_checkpoint"] = redact_colab_sensitive_text(resume_from_checkpoint)
         if int(lisa_layers) > 0:
             base_cfg_summary["lisa_layers"] = int(lisa_layers)
+
+        latest_checkpoint: str | None = None
+
+        def _track_checkpoint(event: Mapping[str, Any]) -> None:
+            nonlocal latest_checkpoint
+            if event.get("stage") == "checkpoint":
+                path = event.get("checkpoint_path") or event.get("path") or event.get("checkpoint")
+                if (
+                    isinstance(path, str) and path.strip() and "[REDACTED" not in path
+                    and redact_colab_sensitive_text(path) == path
+                ):
+                    with contextlib.suppress(StudioError):
+                        validate_checkpoint_path(path)
+                        latest_checkpoint = path
 
         def _make_record(
             cur_status: str,
@@ -1586,12 +1783,19 @@ class StudioService:
             gpu_auto_shutdown: bool = False,
             local_compute: bool = False,
             ssh_remote: bool = False,
+            fallback_state: Mapping[str, Any] | None = None,
         ) -> StudioRunRecord:
-            events = tuple(bounded_telemetry_events(events))
+            for event in events:
+                _track_checkpoint(event)
+            events = tuple(_redact_colab_output(bounded_telemetry_events(events)))
             merged_artifacts = dict(artifacts)
             if extra_artifacts:
                 merged_artifacts.update(extra_artifacts)
             merged_summary = dict(base_cfg_summary)
+            if fallback_state is not None:
+                merged_summary["colab_fallback"] = fallback_state
+            if latest_checkpoint is not None:
+                merged_artifacts["latest_checkpoint"] = latest_checkpoint
             final_runtime_spec = resolved_spec
             if local_compute:
                 merged_summary["local_compute"] = True
@@ -1658,15 +1862,12 @@ class StudioService:
             or is_ssh_mode
         )
         if can_execute_live:
-            uploads: list[tuple[str, bytes | Path]] = [
-                (
-                    Path(sft_bundle.sft_jsonl_path).name,
-                    Path(sft_bundle.sft_jsonl_path),
-                )
-            ]
-            if vaccine_vec_path and Path(vaccine_vec_path).is_file():
-                uploads.append((Path(vaccine_vec_path).name, Path(vaccine_vec_path)))
+            dataset_file = Path(dataset_path)
+            sources = [(dataset_file, "training dataset")]
+            if vaccine_vec_path:
+                sources.append((Path(vaccine_vec_path), "vaccine vector"))
             download_dir = self.studio_dir / "adapters" / run_id
+            live_lock = threading.Lock()
 
             def _execute_live(
                 on_stage_cb: Callable[[str], None] | None = None,
@@ -1674,26 +1875,36 @@ class StudioService:
                 cancel_event: threading.Event | None = None,
                 on_process_start: Callable[[Any], None] | None = None,
             ) -> dict[str, Any]:
-                return self._launch_compute(
-                    mode=resolved_mode,
-                    token=token,
-                    spec_id=resolved_spec,
-                    uploads=uploads,
-                    script=script_text,
-                    job_tag=run_id,
-                    download_dir=download_dir,
-                    on_stage=on_stage_cb,
-                    on_event=on_event_cb,
-                    cancel_event=cancel_event,
-                    on_process_start=on_process_start,
-                    allow_gpu_fallback=cfg.allow_gpu_fallback,
-                )
+                # Backends reopen upload paths. Stage private copies from checked file handles.
+                with tempfile.TemporaryDirectory(prefix="dataforge-finetune-") as staging_dir:
+                    staging_path = _workspace_dir(staging_dir)
+                    uploads: list[tuple[str, bytes | Path]] = []
+                    for path, kind in sources:
+                        staged = staging_path / path.name
+                        with self._open_finetune_artifact(path, kind) as source, staged.open("xb") as snapshot:
+                            shutil.copyfileobj(source, snapshot)
+                        uploads.append((path.name, staged))
+                    return self._launch_compute(
+                        mode=resolved_mode,
+                        token=token,
+                        spec_id=resolved_spec,
+                        uploads=uploads,
+                        script=script_text,
+                        job_tag=run_id,
+                        download_dir=download_dir,
+                        on_stage=on_stage_cb,
+                        on_event=on_event_cb,
+                        cancel_event=cancel_event,
+                        on_process_start=on_process_start,
+                        allow_gpu_fallback=cfg.allow_gpu_fallback,
+                        colab_gpu_fallback_order=resolved_order,
+                        resume_from_checkpoint=resume_from_checkpoint,
+                    )
 
             if async_mode:
                 live_events: list[dict[str, Any]] = []
                 initial_stage = "running_training" if (is_local_mode or is_ssh_mode) else "allocating_gpu"
                 stage_state = {"status": initial_stage}
-                live_lock = threading.Lock()
                 run_key = (str(self.workspace.resolve()), run_id)
                 cancel_event = threading.Event()
                 handle = ComputeRunHandle(
@@ -1734,17 +1945,20 @@ class StudioService:
                             stage,
                             events=tuple(live_events),
                             local_compute=is_local_mode,
+                            ssh_remote=is_ssh_mode,
                         )
 
                 def _on_event(ev: dict[str, Any]) -> None:
                     with live_lock:
                         if _is_cancelled():
                             return
+                        _track_checkpoint(ev)
                         append_telemetry_event(live_events, ev)
                         _make_record(
                             stage_state["status"],
                             events=tuple(live_events),
                             local_compute=is_local_mode,
+                            ssh_remote=is_ssh_mode,
                         )
 
                 def _save_cancelled() -> None:
@@ -1766,7 +1980,6 @@ class StudioService:
                             cancel_event=cancel_event,
                             on_process_start=_on_process_start,
                         )
-                        events = tuple(remote_res.get("events") or live_events)
                         downloaded = remote_res.get("downloaded_artifacts")
                         with live_lock:
                             if _is_cancelled():
@@ -1774,12 +1987,13 @@ class StudioService:
                                 return
                             _make_record(
                                 "completed",
-                                events=events,
+                                events=tuple(remote_res.get("events") or live_events),
                                 extra_artifacts=downloaded if isinstance(downloaded, Mapping) else None,
                                 actual_runtime_spec=str(remote_res.get("resolved_runtime_spec") or resolved_spec),
                                 gpu_auto_shutdown=bool(remote_res.get("gpu_auto_shutdown")),
                                 local_compute=bool(remote_res.get("local_compute") or is_local_mode),
                                 ssh_remote=bool(remote_res.get("ssh_remote") or is_ssh_mode),
+                                fallback_state=remote_res.get("fallback_state"),
                             )
                     except StudioRunCancelled:
                         with live_lock:
@@ -1792,7 +2006,7 @@ class StudioService:
                             _make_record(
                                 "failed",
                                 events=tuple(live_events),
-                                error=_sanitize_studio_error(str(exc)),
+                                error=_sanitize_studio_error(redact_colab_sensitive_text(str(exc))),
                                 local_compute=is_local_mode,
                                 ssh_remote=is_ssh_mode,
                             )
@@ -1816,39 +2030,44 @@ class StudioService:
                         raise StudioError("DF099", "Studio worker could not start") from None
                 return {
                     "run": initial_run.to_dict(),
-                    "sft_bundle": sft_bundle.to_dict(),
+                    **dataset_bundle,
                     "requires_oauth_for_live_api": False,
                 }
 
+            sync_events: list[dict[str, Any]] = []
+
+            def _on_sync_event(event: dict[str, Any]) -> None:
+                with live_lock:
+                    _track_checkpoint(event)
+                    append_telemetry_event(sync_events, event)
+
             try:
-                remote_res = _execute_live()
-            except StudioError as exc:
-                self._record_failed_colab_run(
-                    run_id=run_id,
-                    kind="finetune",
-                    execution_mode=resolved_mode,
-                    base_model=base_model,
-                    runtime_spec=resolved_spec,
-                    created_at=now,
-                    config_summary=dict(base_cfg_summary),
-                    artifacts=dict(artifacts),
-                    error=exc.message,
-                )
+                remote_res = _execute_live(on_event_cb=_on_sync_event)
+            except Exception as exc:
+                with live_lock:
+                    _make_record(
+                        "failed",
+                        events=tuple(sync_events),
+                        error=_sanitize_studio_error(redact_colab_sensitive_text(str(exc))),
+                        local_compute=is_local_mode,
+                        ssh_remote=is_ssh_mode,
+                    )
                 raise
-            events = tuple(remote_res.get("events") or ())
             downloaded = remote_res.get("downloaded_artifacts")
-            run = _make_record(
-                "completed",
-                events=events,
-                extra_artifacts=downloaded if isinstance(downloaded, Mapping) else None,
-                actual_runtime_spec=str(remote_res.get("resolved_runtime_spec") or resolved_spec),
-                gpu_auto_shutdown=bool(remote_res.get("gpu_auto_shutdown")),
-                local_compute=bool(remote_res.get("local_compute") or is_local_mode),
-                ssh_remote=bool(remote_res.get("ssh_remote") or is_ssh_mode),
-            )
+            with live_lock:
+                run = _make_record(
+                    "completed",
+                    events=tuple(remote_res.get("events") or sync_events),
+                    extra_artifacts=downloaded if isinstance(downloaded, Mapping) else None,
+                    actual_runtime_spec=str(remote_res.get("resolved_runtime_spec") or resolved_spec),
+                    gpu_auto_shutdown=bool(remote_res.get("gpu_auto_shutdown")),
+                    local_compute=bool(remote_res.get("local_compute") or is_local_mode),
+                    ssh_remote=bool(remote_res.get("ssh_remote") or is_ssh_mode),
+                    fallback_state=remote_res.get("fallback_state"),
+                )
             return {
                 "run": run.to_dict(),
-                "sft_bundle": sft_bundle.to_dict(),
+                **dataset_bundle,
                 "requires_oauth_for_live_api": False,
             }
 
@@ -1856,7 +2075,7 @@ class StudioService:
         run = _make_record("ready_for_colab_notebook")
         return {
             "run": run.to_dict(),
-            "sft_bundle": sft_bundle.to_dict(),
+            **dataset_bundle,
             "requires_oauth_for_live_api": requires_oauth,
         }
 

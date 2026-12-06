@@ -135,22 +135,30 @@ def _require_artifact_type(is_directory: bool, expected: bool | None) -> None:
         raise ValueError("Artifact must be a directory" if expected else "Artifact must be a regular file")
 
 
+def _normalize_darwin_root_alias(path: Path) -> Path:
+    # macOS owns these root aliases; normalize only these, never user links.
+    if sys.platform == "darwin" and path.is_absolute() and len(path.parts) > 1 and path.parts[1] in {"var", "tmp", "etc"}:
+        return Path("/private").joinpath(*path.parts[1:])
+    return path
+
+
 @contextlib.contextmanager
 def pin_artifact_directory(path: Path):
     """Keep a directory anchored during a worker run and subsequent artifact collection."""
     if os.name == "nt":
-        with _pin_windows_path(path) as (_, directory, _, _):
+        # Allow reading and creating files inside the pinned directory while still blocking delete/rename sharing.
+        with _pin_windows_path(path, share_mode=3) as (_, directory, _, _):
             _require_artifact_type(directory, True)
             yield None  # Windows keeps the anchored pathname stable through Win32 sharing rules.
         return
-    with open_artifact(path) as fd:
+    with open_artifact(_normalize_darwin_root_alias(Path(path))) as fd:
         _require_artifact_type(stat.S_ISDIR(os.fstat(fd).st_mode), True)
         yield fd
 
 
 @contextlib.contextmanager
-def _windows_artifact_handles():
-    """Pin Windows paths without delete/write sharing."""
+def _windows_artifact_handles(*, share_mode: int = 1):
+    """Pin Windows paths without delete sharing."""
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -174,10 +182,13 @@ def _windows_artifact_handles():
 
     @contextlib.contextmanager
     def pin(path):
-        # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT | BACKUP_SEMANTICS.
-        handle = create(str(path), 0x80000000, 1, None, 3, 0x02200000, None)
+        # GENERIC_READ, caller-selected sharing (never FILE_SHARE_DELETE), OPEN_EXISTING, OPEN_REPARSE_POINT | BACKUP_SEMANTICS.
+        handle = create(str(path), 0x80000000, share_mode, None, 3, 0x02200000, None)
         if handle == ctypes.c_void_p(-1).value:
-            raise OSError("Cannot pin Windows artifact handle")
+            err = ctypes.get_last_error()
+            if err in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+                raise FileNotFoundError(err, "Cannot pin Windows artifact handle", str(path))
+            raise OSError(f"Cannot pin Windows artifact handle (Win32 error {err})")
         try:
             metadata = (wintypes.DWORD * 13)()
             if not info(handle, metadata) or file_type(handle) != 1:
@@ -192,9 +203,9 @@ def _windows_artifact_handles():
 
 
 @contextlib.contextmanager
-def _pin_windows_path(path: Path):
+def _pin_windows_path(path: Path, *, share_mode: int = 1):
     path = path.absolute()
-    with _windows_artifact_handles() as (pin, read), contextlib.ExitStack() as stack:
+    with _windows_artifact_handles(share_mode=share_mode) as (pin, read), contextlib.ExitStack() as stack:
         for ancestor in reversed(path.parents):
             _, directory = stack.enter_context(pin(ancestor))
             if not directory:
@@ -206,16 +217,13 @@ def _pin_windows_path(path: Path):
 def open_artifact_file(path: Path):
     """Return a regular-file stream pinned without following any symlink/junction."""
     path = Path(path)
-    # macOS owns these root aliases; normalize only these, never user links.
-    if sys.platform == "darwin" and path.is_absolute() and len(path.parts) > 1 and path.parts[1] in {"var", "tmp", "etc"}:
-        path = Path("/private").joinpath(*path.parts[1:])
     if os.name == "nt":
         path = path.absolute()
         with _pin_windows_path(path) as (_, directory, _, _):
             _require_artifact_type(directory, False)
             # The pinned ancestors and file cannot be renamed/replaced during open.
             return path.open("rb")
-    with open_artifact(path) as fd:
+    with open_artifact(_normalize_darwin_root_alias(path)) as fd:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("Artifact must be a regular file")
         return os.fdopen(os.dup(fd), "rb")

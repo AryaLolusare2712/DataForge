@@ -57,14 +57,16 @@ def is_seq2seq_translation_model(base_model: str) -> bool:
 def build_ipynb_notebook(title: str, cells: Sequence[tuple[str, str]]) -> dict[str, Any]:
     """Build a valid nbformat 4.5 Jupyter notebook dict from (cell_type, source) tuples."""
     formatted_cells: list[dict[str, Any]] = []
-    for cell_type, source in cells:
+    for index, (cell_type, source) in enumerate(cells, start=1):
         lines = source.splitlines(keepends=True)
+        cell_id = f"cell-{index}"
         if cell_type == "markdown":
-            formatted_cells.append({"cell_type": "markdown", "metadata": {}, "source": lines})
+            formatted_cells.append({"cell_type": "markdown", "id": cell_id, "metadata": {}, "source": lines})
         else:
             formatted_cells.append(
                 {
                     "cell_type": "code",
+                    "id": cell_id,
                     "execution_count": None,
                     "metadata": {},
                     "outputs": [],
@@ -289,10 +291,12 @@ def _render_extract_adapter_helper() -> str:
 
 
 def _render_train_telemetry_callback() -> str:
-    return '''def _build_telemetry_callback():
+    return '''def _build_telemetry_callback(*, save_final_checkpoint=False):
     import os
     import shutil
     import time
+    from pathlib import Path
+
     from transformers import TrainerCallback
 
     def _sample_hw() -> dict[str, object]:
@@ -349,6 +353,18 @@ def _render_train_telemetry_callback() -> str:
             emit("train_begin", **fields)
             return control
 
+        def on_step_end(self, args, state, control, **kwargs):
+            if save_final_checkpoint and state.global_step == state.max_steps:
+                control.should_save = True
+            return control
+
+        def on_save(self, args, state, control, **kwargs):
+            if args.should_save:
+                checkpoint = Path(args.output_dir) / f"checkpoint-{state.global_step}"
+                if checkpoint.is_dir():
+                    emit("checkpoint", step=state.global_step, path=str(checkpoint.resolve()))
+            return control
+
         def on_log(self, args, state, control, logs=None, **kwargs):
             if isinstance(logs, dict):
                 loss_raw = logs.get("loss")
@@ -380,6 +396,137 @@ def _render_train_telemetry_callback() -> str:
             return control
 
     return _DataForgeTelemetryCallback()'''
+
+
+def _render_training_resume_helper() -> str:
+    return r'''def resolve_resume_checkpoint() -> str | None:
+    import stat
+    import sys
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    raw_path = CONFIG.get("resume_from_checkpoint")
+    best_effort = raw_path is None or (isinstance(raw_path, str) and not raw_path.strip(" "))
+    if best_effort:
+        raw_path = CONFIG.get("fallback_resume_checkpoint")
+    if raw_path is None:
+        return None
+    if not isinstance(raw_path, str):
+        raise ValueError("resume_from_checkpoint must be a string")
+    windows = PureWindowsPath(raw_path.lstrip())
+    if (
+        len(raw_path) > 1024
+        or any(ord(char) < 32 or ord(char) == 127 for char in raw_path)
+        or raw_path.lstrip().startswith(("~", "\\\\", "//"))
+        or (windows.drive and not windows.root)
+        or ".." in PurePosixPath(raw_path.replace("\\", "/")).parts
+        or ".." in windows.parts
+        or any(part.casefold() == ".secrets" for part in windows.parts)
+    ):
+        raise ValueError("resume_from_checkpoint must be a safe bounded path without traversal")
+    if not raw_path.strip():
+        return None
+    checkpoint = Path(raw_path).absolute()
+    if sys.platform == "darwin" and len(checkpoint.parts) > 1 and checkpoint.parts[1] in {"tmp", "var", "etc"}:
+        checkpoint = Path("/private").joinpath(*checkpoint.parts[1:])
+    for part in (*reversed(checkpoint.parents), checkpoint):
+        if part.name.casefold() == ".secrets":
+            raise ValueError("resume_from_checkpoint must not access .secrets")
+        try:
+            metadata = part.lstat()
+        except FileNotFoundError:
+            if best_effort:
+                return None
+            raise ValueError("resume_from_checkpoint must point to an existing checkpoint directory") from None
+        except OSError:
+            raise ValueError("resume_from_checkpoint could not be checked") from None
+        if not stat.S_ISDIR(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & 0x400:
+            raise ValueError("resume_from_checkpoint must be a directory with no symlink or reparse points")
+    return str(checkpoint)'''
+
+
+def _render_preference_loader() -> str:
+    return '''def _preference_messages(value, default_role: str) -> list[dict[str, str]]:
+    if isinstance(value, str):
+        return [{"role": default_role, "content": value.strip()}] if value.strip() else []
+    if not isinstance(value, list):
+        return []
+    messages = []
+    for message in value:
+        if not isinstance(message, dict):
+            return []
+        role = message.get("role", default_role)
+        content = message.get("content")
+        if not isinstance(role, str) or not role.strip() or not isinstance(content, str) or not content.strip():
+            return []
+        messages.append({"role": role.strip(), "content": content.strip()})
+    return messages
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"Non-finite JSON constant: {value}")
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def load_preference_records(path: str) -> list[dict[str, list[dict[str, str]]]]:
+    records = []
+    max_line_bytes = 1024 * 1024
+    with open(path, "rb") as handle:
+        lines = iter(lambda: handle.readline(max_line_bytes + 1), b"")
+        for row_number, line in enumerate(lines, start=1):
+            if len(line) > max_line_bytes:
+                raise ValueError(f"Preference JSONL line {row_number} exceeds the byte limit")
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(
+                    line.decode("utf-8"), parse_constant=_reject_json_constant,
+                    object_pairs_hook=_unique_json_object,
+                )
+            except ValueError as exc:
+                raise ValueError(f"Invalid preference JSONL at line {row_number}") from exc
+            if not isinstance(row, dict):
+                continue
+            prompt = _preference_messages(row.get("prompt"), "user")
+            chosen = _preference_messages(row.get("chosen"), "assistant") or _preference_messages(
+                row.get("positive_response"), "assistant"
+            )
+            rejected = _preference_messages(row.get("rejected"), "assistant") or _preference_messages(
+                row.get("negative_response"), "assistant"
+            )
+            if prompt and chosen and rejected and chosen != rejected:
+                records.append({"prompt": prompt, "chosen": chosen, "rejected": rejected})
+    return records
+
+
+def _format_preference_record(tokenizer, record):
+    if getattr(tokenizer, "chat_template", None):
+        messages = record["prompt"]
+        chosen = _safe_apply_chat_template(tokenizer, messages + record["chosen"])
+        rejected = _safe_apply_chat_template(tokenizer, messages + record["rejected"])
+        for add_generation_prompt in (True, False):
+            prompt = _safe_apply_chat_template(tokenizer, messages, add_generation_prompt=add_generation_prompt)
+            if prompt and chosen.startswith(prompt) and rejected.startswith(prompt):
+                chosen_suffix = chosen[len(prompt):].rstrip()
+                rejected_suffix = rejected[len(prompt):].rstrip()
+                if chosen_suffix and rejected_suffix and chosen_suffix != rejected_suffix:
+                    return {"prompt": prompt, "chosen": chosen_suffix, "rejected": rejected_suffix}
+
+    def format_messages(messages):
+        return "\\n".join(f"{msg['role']}: {msg['content']}" for msg in messages)
+
+    return {
+        "prompt": format_messages(record["prompt"]) + "\\n",
+        "chosen": format_messages(record["chosen"]),
+        "rejected": format_messages(record["rejected"]),
+    }'''
 
 
 def _render_layer_and_dtype_helpers() -> str:

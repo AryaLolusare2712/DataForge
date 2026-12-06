@@ -3,11 +3,16 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
 
+from dataforge.desktop.__main__ import _serve_requests
+from dataforge.desktop.adapter import _finetune_options
 from dataforge.desktop.protocol import (
     MAX_PAYLOAD_BYTES,
     PROTOCOL_VERSION,
@@ -17,6 +22,8 @@ from dataforge.desktop.protocol import (
     parse_request,
     read_frame,
 )
+from dataforge.security import paths as artifact_paths
+from dataforge.security.secrets import redact_secret_text
 
 _FIXTURE = (
     Path(__file__).parents[2]
@@ -73,6 +80,129 @@ def test_frame_reader_accepts_one_megabyte_and_rejects_oversize() -> None:
     with pytest.raises(ProtocolFault) as exc_info:
         read_frame(io.BytesIO((MAX_PAYLOAD_BYTES + 1).to_bytes(4, "big")))
     assert exc_info.value.code == "DF616"
+
+
+def test_sidecar_survives_oversized_response_and_handles_shutdown() -> None:
+    oversized = _request()
+    shutdown = _request(method="shutdown", id="2a264e65-dcc1-46d6-909a-c49a0b6c23f5")
+    trailing_frame = encode_frame(json.dumps(_request()).encode())
+    input_stream = io.BytesIO(
+        encode_frame(json.dumps(oversized).encode())
+        + encode_frame(json.dumps(shutdown).encode())
+        + trailing_frame
+    )
+    output = io.BytesIO()
+    adapter = Mock()
+    adapter.dispatch.side_effect = [{"text": "x" * MAX_PAYLOAD_BYTES}, {"state": "stopping"}]
+
+    assert _serve_requests(adapter, input_stream, output) == 0
+    assert input_stream.read() == trailing_frame
+    output.seek(0)
+    first = json.loads(read_frame(output))
+    assert first["id"] == oversized["id"]
+    assert first["ok"] is False
+    assert first["result"] is None
+    assert first["diagnostics"][0]["code"] == "DF627"
+    second = json.loads(read_frame(output))
+    assert second["id"] == shutdown["id"]
+    assert second["ok"] is True
+    assert second["result"] == {"state": "stopping"}
+    assert read_frame(output) is None
+    assert [call.args[0].method for call in adapter.dispatch.call_args_list] == ["health.ping", "shutdown"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS root alias")
+def test_artifact_pinning_accepts_macos_tmp_alias() -> None:
+    with TemporaryDirectory(dir="/tmp") as directory:
+        path = Path(directory)
+        sample = path / "sample.txt"
+        sample.write_bytes(b"sample")
+
+        with artifact_paths.pin_artifact_directory(path) as fd:
+            assert os.path.samestat(os.fstat(fd), path.stat())
+        with artifact_paths.open_artifact_file(sample) as stream:
+            assert stream.read() == b"sample"
+
+
+@pytest.mark.parametrize("error_code", [2, 3, 5, 32])
+def test_windows_artifact_pinning_distinguishes_missing_paths(monkeypatch, error_code) -> None:
+    kernel = Mock()
+    kernel.CreateFileW.return_value = artifact_paths.ctypes.c_void_p(-1).value
+    monkeypatch.setattr(artifact_paths.ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
+    get_last_error = Mock(return_value=error_code)
+    monkeypatch.setattr(artifact_paths.ctypes, "get_last_error", get_last_error, raising=False)
+    path = PureWindowsPath(r"C:\artifacts\missing")
+
+    with artifact_paths._windows_artifact_handles() as (pin, _):
+        with pytest.raises(OSError) as error:
+            with pin(path):
+                pytest.fail("pin unexpectedly succeeded")
+    if error_code in (2, 3):
+        assert isinstance(error.value, FileNotFoundError)
+        assert error.value.errno == error_code
+        assert error.value.filename == str(path)
+    else:
+        assert type(error.value) is OSError
+        assert f"Win32 error {error_code}" in str(error.value)
+    get_last_error.assert_called_once_with()
+    kernel.CloseHandle.assert_not_called()
+
+
+def test_windows_directory_pinning_allows_write_sharing_without_delete_sharing(monkeypatch, tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    target = tmp_path / "evals"
+    target.mkdir()
+    kernel = Mock()
+    handles = iter(range(10, 100))
+    kernel.CreateFileW.side_effect = lambda *_args: next(handles)
+    kernel.GetFileType.return_value = 1
+
+    def fake_info(_handle, metadata) -> int:
+        metadata[0] = 0x10  # FILE_ATTRIBUTE_DIRECTORY
+        return 1
+
+    kernel.GetFileInformationByHandle.side_effect = fake_info
+    monkeypatch.setattr(artifact_paths.ctypes, "WinDLL", Mock(return_value=kernel), raising=False)
+    monkeypatch.setattr(artifact_paths, "os", SimpleNamespace(name="nt"))
+
+    with artifact_paths.pin_artifact_directory(target) as fd:
+        assert fd is None
+
+    dir_share_modes = [call.args[2] for call in kernel.CreateFileW.call_args_list]
+    assert dir_share_modes
+    assert all(mode == 3 for mode in dir_share_modes)
+
+    kernel.CreateFileW.reset_mock()
+    with artifact_paths._windows_artifact_handles() as (pin, _):
+        with pin(target):
+            pass
+    assert kernel.CreateFileW.call_args.args[2] == 1
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (
+        "prefix\n-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n-----END OPENSSH PRIVATE KEY-----\nsuffix",
+        "prefix\n[REDACTED_PRIVATE_KEY]\nsuffix",
+    ),
+    ("-----BEGIN RSA PRIVATE KEY-----\nfixture\n-----END RSA PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]"),
+    ("-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]"),
+    ("Authorization: Basic abc", "Authorization: Basic [REDACTED]"),
+    ("authorization = bearer !short", "authorization = bearer [REDACTED]"),
+    ('Authorization: Bearer "fixture"', "Authorization: Bearer [REDACTED]"),
+    (r'{"Authorization": "Bearer short,fixture"}', '{"Authorization": "Bearer [REDACTED]"}'),
+    ("Basic dXNlcjpwdw==", "Basic [REDACTED]"),
+    ("Bearer short-token", "Bearer [REDACTED]"),
+    ('{"client_secret": "two words"}', '{"client_secret": "[REDACTED]"}'),
+    (r'{"password": "quote\" in value"}', '{"password": "[REDACTED]"}'),
+    ('api_key="truncated fixture', 'api_key="[REDACTED]"'),
+    ("access_token=fixture; refresh_token='other value'", "access_token=[REDACTED]; refresh_token='[REDACTED]'"),
+    ("hf_short1 hf_abcde-", "[REDACTED_TOKEN] [REDACTED_TOKEN]"),
+    ("basic setup and a bearer of good news", "basic setup and a bearer of good news"),
+])
+def test_secret_text_redaction_preserves_surrounding_text(raw: str, expected: str) -> None:
+    assert redact_secret_text(raw) == expected
+    assert redact_secret_text(expected) == expected
 
 
 @pytest.mark.parametrize(
@@ -498,4 +628,140 @@ def test_numeric_conversion_failure_is_a_protocol_fault(monkeypatch):
     monkeypatch.setattr(protocol, "int", failed_conversion, raising=False)
     with pytest.raises(ProtocolFault) as error:
         protocol._decimal_int("12", 2)
+    assert error.value.code == "DF618"
+
+
+_PHASE_ONE_FINE_TUNE = {
+    "base_model": "model", "manifest_artifact_id": "manifest", "epochs": "1",
+    "lora_r": "16", "learning_rate": "0.0002", "runtime_spec": "", "execution_mode": "",
+    "vaccine_vector_id": "",
+}
+
+
+def _phase_one_request(method: str, **payload: object):
+    return parse_request(json.dumps(_request(
+        method=method, payload={"workspace": os.path.abspath("/tmp/ws"), **payload},
+    )).encode())
+
+
+@pytest.mark.parametrize(("method", "payload"), [
+    ("studio.pairs.export_preference", {}),
+    ("studio.pairs.export_preference", {"trait": "style", "output_name": "training"}),
+    ("studio.eval.diff_runs", {"run_ids": '["base","candidate"]', "metrics": "[]"}),
+    ("studio.eval.diff_runs", {"run_ids": '["base","candidate"]', "metrics": ""}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"saved"}', "run_id": "run", "samples": ""}),
+    ("studio.eval.run_rubric", {
+        "rubric": '{"rules":[{"kind":"contains"}]}',
+        "samples": json.dumps([{"prompt": "hello", "output": "x" * 20_000}]),
+    }),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"saved"}', "adapter_path": r"C:\models\adapter"}),
+    ("studio.eval.results.list", {}),
+    ("studio.eval.results.list", {"limit": "200", "run_id": "base"}),
+])
+def test_phase_one_rpc_requests_keep_string_payloads(method, payload):
+    req = _phase_one_request(method, **payload)
+    assert req.method == method
+    for key, value in payload.items():
+        assert req.payload[key] == value
+
+
+@pytest.mark.parametrize("size", [65_537, 524_288, 524_289])
+def test_rubric_sample_length_limit(size: int) -> None:
+    samples = json.dumps([{"output": "x" * (size - len(json.dumps([{"output": ""}])))}])
+    assert len(samples) == size
+    payload = {"rubric": '{"rubric_id":"x"}', "samples": samples}
+    if size <= 524_288:
+        assert _phase_one_request("studio.eval.run_rubric", **payload).payload["samples"] == samples
+    else:
+        with pytest.raises(ProtocolFault) as error:
+            _phase_one_request("studio.eval.run_rubric", **payload)
+        assert error.value.code == "DF618"
+
+
+@pytest.mark.parametrize(("method", "payload"), [
+    ("studio.pairs.export_preference", {"extra": "field"}),
+    ("studio.eval.diff_runs", {"run_ids": ["base", "candidate"]}),
+    ("studio.eval.diff_runs", {"run_ids": '["base"]'}),
+    ("studio.eval.diff_runs", {"run_ids": '["base","  "]'}),
+    ("studio.eval.diff_runs", {"run_ids": '["base",1]'}),
+    ("studio.eval.diff_runs", {"run_ids": '["base","candidate"]', "metrics": '[""]'}),
+    ("studio.eval.diff_runs", {"run_ids": '["base","candidate"]', "metrics": "null"}),
+    ("studio.eval.run_rubric", {"rubric": "{}", "run_id": "run"}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x","rubric_id":"y"}', "run_id": "run"}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x","weight":1e1000}', "run_id": "run"}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x"}', "samples": "[null]"}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x"}', "samples": "[]", "run_id": " "}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x"}', "adapter_path": "relative"}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x"}', "adapter_path": "/tmp/../adapter"}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x"}', "adapter_path": r"C:\tmp\..\adapter"}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x"}', "adapter_path": r"\\server\..\adapter"}),
+    ("studio.eval.run_rubric", {"rubric": '{"rubric_id":"x"}', "adapter_path": "/tmp/\x00adapter"}),
+    ("studio.eval.results.list", {"limit": "0"}),
+    ("studio.eval.results.list", {"limit": "201"}),
+    ("studio.eval.results.list", {"limit": "0001"}),
+    ("studio.eval.results.list", {"limit": "1.0"}),
+    ("studio.eval.results.list", {"limit": "٢٠"}),
+])
+def test_phase_one_rpc_requests_reject_invalid_payloads(method, payload):
+    with pytest.raises(ProtocolFault) as error:
+        _phase_one_request(method, **payload)
+    assert error.value.code == "DF618"
+
+
+@pytest.mark.parametrize(("objective", "source", "valid"), [
+    ("", "", False), ("sft", "pairs", False), ("dpo", "", True), ("orpo", "pairs", True),
+    ("dpo", "dataset", False), ("orpo", "dataset", False),
+])
+def test_empty_finetune_manifest_is_only_allowed_for_preference_pairs(objective, source, valid):
+    payload = {
+        **_PHASE_ONE_FINE_TUNE, "manifest_artifact_id": "",
+        "training_objective": objective, "preference_source": source,
+    }
+    if valid:
+        assert _phase_one_request("studio.finetune.launch", **payload).payload["manifest_artifact_id"] == ""
+    else:
+        with pytest.raises(ProtocolFault) as error:
+            _phase_one_request("studio.finetune.launch", **payload)
+        assert error.value.code == "DF618"
+
+
+@pytest.mark.parametrize(("trait", "options"), [
+    ("  concise \t", {"pair_trait_filter": "concise"}),
+    (" \t ", {}),
+])
+def test_finetune_option_trims_trait_filter(trait: str, options: dict[str, str]) -> None:
+    assert _finetune_options({"pair_trait_filter": trait}) == options
+
+
+@pytest.mark.parametrize(("method", "payload"), [
+    ("studio.finetune.launch", _PHASE_ONE_FINE_TUNE),
+    ("studio.notebook.export", {"base_model": "model", "manifest_artifact_id": ""}),
+])
+def test_extended_finetune_rpc_validates_options_and_preserves_legacy_payload(method, payload):
+    options = {
+        "training_objective": "dpo", "beta": "0.01", "preference_source": "dataset",
+        "pair_trait_filter": "trait", "resume_from_checkpoint": "checkpoint/step-1",
+        "colab_gpu_fallback_order": '[" a100 ", "T4", "a100"]',
+    }
+    legacy = _phase_one_request(method, **payload)
+    assert all(key not in legacy.payload for key in options)
+    assert _phase_one_request(method, **payload, **options).payload["beta"] == "0.01"
+
+    for key, value in (
+        ("training_objective", "ppo"), ("preference_source", "file"),
+        ("beta", "nan"), ("beta", "1e1000"), ("beta", "0.009"), ("beta", "5.01"), ("beta", True),
+        ("pair_trait_filter", "t" * 129),
+        ("resume_from_checkpoint", "a/../b"), ("resume_from_checkpoint", r"C:..\b"),
+        ("resume_from_checkpoint", "a\tb"), ("resume_from_checkpoint", "a" * 1025),
+        ("colab_gpu_fallback_order", "[\"V100\"]"),
+    ):
+        with pytest.raises(ProtocolFault) as error:
+            _phase_one_request(method, **payload, **{**options, key: value})
+        assert error.value.code == "DF618"
+
+
+@pytest.mark.parametrize("order", ["[]", '[" "]', '["T4", 1]', '"T4"', "null", "broken", ["T4"]])
+def test_colab_configure_rejects_invalid_fallback_orders(order):
+    with pytest.raises(ProtocolFault) as error:
+        _phase_one_request("studio.colab.configure", colab_gpu_fallback_order=order)
     assert error.value.code == "DF618"

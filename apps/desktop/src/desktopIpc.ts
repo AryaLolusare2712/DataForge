@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { redactSensitiveText } from "./cliRedaction";
 
 export type DesktopDiagnosticCode =
   | "DF002" | "DF003" | "DF021" | "DF026" | "DF027"
@@ -20,6 +21,7 @@ export type DesktopDiagnostic = {
   code: DesktopDiagnosticCode;
   severity: "INFO" | "WARNING" | "ERROR" | "CRITICAL";
   summary: string;
+  message?: string;
   pluginInvocation?: PluginInvocationDiagnostic;
 };
 
@@ -299,6 +301,120 @@ export type StudioLocalDevicePreference = "auto" | "cuda" | "mps" | "cpu";
 export type StudioBakeMode = "none" | "orthogonalize" | "bias_shift";
 export type StudioStreamSurgeryMode = "orthogonalize" | "bias_shift" | "layer_scale";
 export type StudioSshHostKeyPolicy = "strict" | "accept_new";
+export type StudioTrainingObjective = "sft" | "dpo" | "orpo";
+export type StudioPreferenceSource = "pairs" | "dataset";
+
+export type StudioColabFallbackState = {
+  requested_spec: string;
+  active_spec: string;
+  fallback_order: string[];
+  attempted_specs: string[];
+  fallback_triggered: boolean;
+  reason: string;
+  resumed_checkpoint: string | null;
+  updated_at: string;
+};
+
+export type StudioPreferenceQaReport = {
+  identical_response_count: number;
+  empty_fields_count?: number;
+  duplicate_prompt_count?: number;
+  length_ratio_warnings?: number;
+  valid_count?: number;
+  dropped_count?: number;
+  warnings?: Array<{ code: string; severity: string; count: number }>;
+};
+
+export type StudioPreferenceExportResult = {
+  path: string;
+  pair_count: number;
+  valid_count: number;
+  dropped_count: number;
+  trait: string | null;
+  sha256: string;
+  qa: StudioPreferenceQaReport;
+};
+
+export type EvalRubricRule = {
+  rule_id: string;
+  kind: "exact_match" | "contains" | "not_contains" | "regex" | "json_valid"
+    | "json_schema" | "min_length" | "max_length" | "token_overlap";
+  weight?: number;
+  target?: string | null;
+  schema?: Record<string, unknown> | null;
+  threshold?: number | null;
+  case_sensitive?: boolean;
+  description?: string;
+};
+
+export type EvalRubricSpec = {
+  rubric_id: string;
+  name: string;
+  rules: EvalRubricRule[];
+  pass_threshold?: number;
+};
+
+export type EvalSampleScore = {
+  sample_id: string;
+  prompt: string;
+  output: string;
+  reference: string;
+  score: number;
+  passed: boolean;
+  rule_scores: Record<string, unknown>[];
+};
+
+export type EvalSuiteResult = {
+  eval_id: string;
+  suite_name: string;
+  rubric_id: string;
+  run_id: string | null;
+  adapter_path: string | null;
+  overall_score: number;
+  pass_rate: number;
+  sample_count: number;
+  passed_count: number;
+  samples: EvalSampleScore[];
+  samples_truncated?: boolean;
+  created_at: string;
+  artifact_path: string;
+};
+
+export type ExperimentMetricDelta = {
+  metric: string;
+  baseline_value: unknown;
+  candidate_value: unknown;
+  delta: number | null;
+  pct_delta: number | null;
+  direction: "improved" | "regressed" | "unchanged" | "unknown";
+};
+
+export type ExperimentDiffResult = {
+  baseline_run_id: string;
+  run_ids: string[];
+  runs: Record<string, unknown>[];
+  deltas: ExperimentMetricDelta[];
+  summary?: {
+    metrics?: string[];
+    comparisons?: Array<{ candidate_run_id: string; deltas: ExperimentMetricDelta[] }>;
+    eval_comparable?: boolean;
+    objective_mismatch?: boolean;
+  };
+  generated_at: string;
+};
+
+export type EvalResultsList = {
+  results: EvalSuiteResult[];
+};
+
+type StudioFinetuneOptions = {
+  trainingObjective?: StudioTrainingObjective;
+  beta?: number;
+  preferenceSource?: StudioPreferenceSource;
+  pairTraitFilter?: string;
+  resumeFromCheckpoint?: string;
+  colabGpuFallbackOrder?: string[];
+};
 
 export type StudioSshHostConfig = {
   host_id: string;
@@ -394,6 +510,7 @@ export type StudioColabStatus = {
   byo_account_only: boolean;
   keep_alive: boolean;
   allow_gpu_fallback?: boolean;
+  colab_gpu_fallback_order?: string[];
   local_python?: string;
   local_device?: StudioLocalDevicePreference;
   idle_timeout_minutes?: number;
@@ -1144,18 +1261,24 @@ export class DesktopIpcError extends Error {
   }
 }
 
-export function mapDesktopIpcError(error: unknown): DesktopIpcError {
+export function mapDesktopIpcError(error: unknown, includeMessage = false): DesktopIpcError {
   const objectError = typeof error === "object" && error !== null
     ? error as Record<string, unknown>
     : undefined;
-  const candidate = objectError?.code;
+  const diagnostic = error instanceof DesktopIpcError ? error.diagnostic : objectError;
+  const candidate = diagnostic?.code;
   const code = typeof candidate === "string" && diagnosticCodes.has(candidate)
     ? candidate as DesktopDiagnosticCode
     : "DF620";
   const severity = code === "DF021" ? "INFO" : code === "DF108" ? "WARNING"
     : ["DF002", "DF003", "DF026", "DF027"].includes(code) ? "CRITICAL" : "ERROR";
   const pluginInvocation = code === "DF910" ? parsePluginInvocationDiagnostic(objectError?.pluginInvocation) : undefined;
-  return new DesktopIpcError({ code, severity, summary: summaries[code], ...(pluginInvocation ? { pluginInvocation } : {}) });
+  const message = includeMessage && diagnostic?.code === code
+    ? diagnostic?.message ?? (typeof diagnostic.summary === "string" ? summaries[code] : undefined)
+    : undefined;
+  return new DesktopIpcError({ code, severity, summary: summaries[code],
+    ...(typeof message === "string" && message.trim() ? { message: redactSensitiveText(message.trim()) } : {}),
+    ...(pluginInvocation ? { pluginInvocation } : {}) });
 }
 
 function parsePluginInvocationDiagnostic(value: unknown): PluginInvocationDiagnostic | undefined {
@@ -1253,6 +1376,7 @@ type CommandPayloads = {
     localPython?: string;
     localDevice?: StudioLocalDevicePreference;
     idleTimeoutMinutes?: number;
+    colabGpuFallbackOrder?: string[];
   };
   studio_colab_login: { clientId: string; pickClientFile: boolean };
   studio_colab_specs: undefined;
@@ -1264,7 +1388,7 @@ type CommandPayloads = {
     resetRuntime?: boolean;
   };
   studio_colab_disconnect: { suppressErrors?: boolean };
-  studio_notebook_export: {
+  studio_notebook_export: StudioFinetuneOptions & {
     baseModel: string;
     manifestArtifactId?: string;
     epochs?: string;
@@ -1283,7 +1407,19 @@ type CommandPayloads = {
   studio_pairs_add: { traitName: string; prompt: string; positiveResponse: string; negativeResponse: string };
   studio_pairs_delete: { pairId: string };
   studio_pairs_from_dataset: { manifestArtifactId: string; traitName: string };
-  studio_finetune_launch: {
+  studio_pairs_export_preference: { traitName?: string; outputName?: string };
+  studio_eval_diff_runs: { runIds: string[]; metrics?: string[] };
+  studio_eval_run_rubric: {
+    rubric: EvalRubricSpec | Record<string, unknown>;
+    suiteName?: string;
+    runId?: string;
+    adapterPath?: string;
+    samples?: Array<Record<string, unknown>>;
+    executionMode?: StudioExecutionMode | string;
+    runtimeSpec?: string;
+  };
+  studio_eval_results_list: { limit?: number; runId?: string };
+  studio_finetune_launch: StudioFinetuneOptions & {
     baseModel: string;
     manifestArtifactId: string;
     epochs: string;
@@ -1462,7 +1598,7 @@ async function call<K extends keyof CommandPayloads, T>(
   try {
     return await invoke<T>(command, payload === undefined ? undefined : { ...(payload as object) });
   } catch (error) {
-    throw mapDesktopIpcError(error);
+    throw mapDesktopIpcError(error, command.startsWith("studio_eval_"));
   }
 }
 
@@ -1558,6 +1694,7 @@ export const desktopIpc = {
     localPython?: string,
     localDevice?: StudioLocalDevicePreference,
     idleTimeoutMinutes?: number,
+    colabGpuFallbackOrder?: string[],
   ) => {
     const payload: CommandPayloads["studio_colab_configure"] = {
       clientId,
@@ -1567,6 +1704,7 @@ export const desktopIpc = {
       ...(localPython !== undefined ? { localPython } : {}),
       ...(localDevice !== undefined ? { localDevice } : {}),
       ...(idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
+      ...(colabGpuFallbackOrder !== undefined ? { colabGpuFallbackOrder } : {}),
     };
     return call<"studio_colab_configure", StudioColabStatus>("studio_colab_configure", payload);
   },
@@ -1596,6 +1734,14 @@ export const desktopIpc = {
   studioPairsDelete: (pairId: string) => call<"studio_pairs_delete", { pair_id: string; deleted: boolean }>("studio_pairs_delete", { pairId }),
   studioPairsFromDataset: (manifestArtifactId: string, traitName: string) =>
     call<"studio_pairs_from_dataset", { imported_count: number; duplicate_count: number; pairs: StudioPair[] }>("studio_pairs_from_dataset", { manifestArtifactId, traitName }),
+  studioPairsExportPreference: (payload: CommandPayloads["studio_pairs_export_preference"] = {}) =>
+    call<"studio_pairs_export_preference", StudioPreferenceExportResult>("studio_pairs_export_preference", payload),
+  studioEvalDiffRuns: (payload: CommandPayloads["studio_eval_diff_runs"]) =>
+    call<"studio_eval_diff_runs", ExperimentDiffResult>("studio_eval_diff_runs", payload),
+  studioEvalRunRubric: (payload: CommandPayloads["studio_eval_run_rubric"]) =>
+    call<"studio_eval_run_rubric", EvalSuiteResult>("studio_eval_run_rubric", payload),
+  studioEvalResultsList: (payload: CommandPayloads["studio_eval_results_list"] = {}) =>
+    call<"studio_eval_results_list", EvalResultsList>("studio_eval_results_list", payload),
   studioFinetuneLaunch: (payload: CommandPayloads["studio_finetune_launch"]) =>
     call<"studio_finetune_launch", { run: StudioRun; requires_oauth_for_live_api: boolean }>("studio_finetune_launch", payload),
   studioSteeringExtract: (payload: CommandPayloads["studio_steering_extract"]) =>

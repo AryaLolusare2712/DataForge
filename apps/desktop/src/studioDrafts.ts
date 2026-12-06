@@ -1,11 +1,13 @@
 import type {
   StudioBakeMode,
   StudioExportFormat,
+  StudioPreferenceSource,
   StudioStreamSurgeryMode,
+  StudioTrainingObjective,
 } from "./desktopIpc";
 
 export type StudioCellTab = "all" | "runtime" | "finetune" | "steering" | "runs";
-export type EvalCellTab = "all" | "adapters" | "surgery" | "steering" | "export";
+export type EvalCellTab = "all" | "adapters" | "surgery" | "steering" | "export" | "rubrics";
 
 export type StudioDraft = {
   activeCell?: StudioCellTab;
@@ -18,6 +20,12 @@ export type StudioDraft = {
   epochs?: string;
   loraR?: string;
   learningRate?: string;
+  trainingObjective?: StudioTrainingObjective;
+  beta?: string;
+  preferenceSource?: StudioPreferenceSource;
+  pairTraitFilter?: string;
+  resumeFromCheckpoint?: string;
+  colabGpuFallbackOrder?: string[];
   lisaLayers?: string;
   vaccineVectorId?: string;
   traitName?: string;
@@ -55,6 +63,7 @@ export type EvalDraft = {
 const STUDIO_PREFIX = "dataforge.desktop.studioDraft.v1:";
 const EVAL_PREFIX = "dataforge.desktop.evalDraft.v1:";
 const memoryFallback = new Map<string, string>();
+const pendingDrafts = new Map<string, { partial: object; timer: ReturnType<typeof setTimeout> }>();
 
 function readRaw(key: string): string | null {
   if (memoryFallback.has(key)) return memoryFallback.get(key)!;
@@ -66,6 +75,7 @@ function readRaw(key: string): string | null {
 }
 
 function writeRaw(key: string, value: string): void {
+  if (readRaw(key) === value) return;
   memoryFallback.set(key, value);
   try {
     window.sessionStorage.setItem(key, value);
@@ -75,6 +85,12 @@ function writeRaw(key: string, value: string): void {
 }
 
 function removeByPrefix(prefix: string, wsKey?: string): void {
+  for (const [key, pending] of pendingDrafts) {
+    if (wsKey ? key === `${prefix}${wsKey}` : key.startsWith(prefix)) {
+      clearTimeout(pending.timer);
+      pendingDrafts.delete(key);
+    }
+  }
   if (wsKey) {
     const exact = `${prefix}${wsKey}`;
     memoryFallback.delete(exact);
@@ -100,33 +116,66 @@ function removeByPrefix(prefix: string, wsKey?: string): void {
   }
 }
 
-function loadJson<T>(prefix: string, wsKey: string): T {
-  const raw = readRaw(`${prefix}${wsKey}`);
-  if (!raw) return {} as T;
+function loadJson(key: string): object {
+  const raw = readRaw(key);
+  if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? (parsed as T) : ({} as T);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
-    return {} as T;
+    return {};
+  }
+}
+
+function readDraft(key: string): object {
+  return { ...loadJson(key), ...pendingDrafts.get(key)?.partial };
+}
+
+function flushDraft(key: string): void {
+  const pending = pendingDrafts.get(key);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pendingDrafts.delete(key);
+  writeRaw(key, JSON.stringify({ ...loadJson(key), ...pending.partial }));
+}
+
+function saveDraft(key: string, partial: object, debounce: boolean): void {
+  const pending = pendingDrafts.get(key);
+  if (pending) clearTimeout(pending.timer);
+  const merged = { ...pending?.partial, ...partial };
+  if (debounce) {
+    pendingDrafts.set(key, {
+      partial: merged,
+      timer: setTimeout(() => flushDraft(key), 250),
+    });
+  } else {
+    pendingDrafts.delete(key);
+    writeRaw(key, JSON.stringify({ ...loadJson(key), ...merged }));
   }
 }
 
 export function loadStudioDraft(wsKey: string): StudioDraft {
-  return loadJson<StudioDraft>(STUDIO_PREFIX, wsKey);
+  return readDraft(`${STUDIO_PREFIX}${wsKey}`);
 }
 
-export function saveStudioDraft(wsKey: string, partial: Partial<StudioDraft>): void {
-  const current = loadStudioDraft(wsKey);
-  writeRaw(`${STUDIO_PREFIX}${wsKey}`, JSON.stringify({ ...current, ...partial }));
+export function saveStudioDraft(wsKey: string, partial: Partial<StudioDraft>, debounce = false): void {
+  saveDraft(`${STUDIO_PREFIX}${wsKey}`, partial, debounce);
+}
+
+export function flushStudioDraft(wsKey: string): void {
+  flushDraft(`${STUDIO_PREFIX}${wsKey}`);
 }
 
 export function loadEvalDraft(wsKey: string): EvalDraft {
-  return loadJson<EvalDraft>(EVAL_PREFIX, wsKey);
+  return readDraft(`${EVAL_PREFIX}${wsKey}`);
 }
 
-export function saveEvalDraft(wsKey: string, partial: Partial<EvalDraft>): void {
-  const current = loadEvalDraft(wsKey);
-  writeRaw(`${EVAL_PREFIX}${wsKey}`, JSON.stringify({ ...current, ...partial }));
+export function saveEvalDraft(wsKey: string, partial: Partial<EvalDraft>, debounce = false): void {
+  saveDraft(`${EVAL_PREFIX}${wsKey}`, partial, debounce);
+}
+
+export function flushEvalDraft(wsKey: string): void {
+  flushDraft(`${EVAL_PREFIX}${wsKey}`);
 }
 
 export function clearStudioDrafts(wsKey?: string): void {

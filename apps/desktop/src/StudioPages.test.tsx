@@ -1,11 +1,11 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReviewPage } from "./DatasetReviewPages";
 import { buildGpuTargetOptions, defaultGpuTargetKey } from "./ColabLiveView";
 import { EvalLabPage, ModelStudioPage } from "./StudioPages";
 import { analyzeWeightRegions, buildBehaviorPresetScales } from "./WeightVectorInspector";
-import { clearStudioDrafts } from "./studioDrafts";
-import { resetWorkbenchBus } from "./workbenchBus";
+import { clearStudioDrafts, loadEvalDraft, loadStudioDraft } from "./studioDrafts";
+import { notifyAgentPageSubscribers, resetWorkbenchBus } from "./workbenchBus";
 import { LanguageProvider, useI18n } from "./i18n";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -78,6 +78,9 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
       if (command === "studio_pairs_list") {
         return { pairs: [], traits: [], total: 0 };
       }
+      if (command === "studio_eval_results_list") {
+        return { results: [] };
+      }
       if (command === "studio_steering_compare") {
         return {
           comparison: {
@@ -121,6 +124,329 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
     fireEvent.click(screen.getByRole("button", { name: "Colab settings" }));
     expect(screen.getByRole("button", { name: "Save Colab configuration" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Launch Unsloth Fine-Tune" })).toBeInTheDocument();
+  });
+
+  it("opens the Rubrics tab and preserves rules and samples when switching tabs", async () => {
+    render(<LanguageProvider><EvalLabPage ready /></LanguageProvider>);
+
+    expect(screen.getByRole("tab", { name: "[1] Adapters" })).toHaveAttribute("aria-selected", "true");
+    expect(invokeMock).not.toHaveBeenCalledWith("studio_eval_results_list", { limit: 20 });
+    const rubrics = screen.getByRole("tab", { name: "[5] Rubrics" });
+    fireEvent.click(rubrics);
+    const cell = screen.getByRole("region", { name: "[5] Rubrics" });
+    expect(within(cell).getByRole("heading", { name: "Rubric & Adapter Eval" })).toBeVisible();
+    expect(screen.getByText("No Studio runs are available.")).toBeVisible();
+    expect(await screen.findByText("No saved evaluations.")).toBeVisible();
+    const sampleEditor = screen.getByLabelText("Samples (JSON or JSON Lines)");
+    const samples = '{"prompt":"Example","output":"ok"}';
+    fireEvent.change(sampleEditor, { target: { value: samples } });
+    fireEvent.change(screen.getByLabelText("Rule ID"), { target: { value: "my-rubric" } });
+    fireEvent.click(screen.getByRole("tab", { name: "[1] Adapters" }));
+    expect(sampleEditor).not.toBeVisible();
+    fireEvent.click(rubrics);
+    expect(sampleEditor).toBeVisible();
+    expect(sampleEditor).toHaveValue(samples);
+    expect(screen.getByLabelText("Rule ID")).toHaveValue("my-rubric");
+    expect(invokeMock.mock.calls.filter(([name]) => name === "studio_eval_results_list")).toHaveLength(1);
+  });
+
+  it("refreshes saved evaluations from the workbench and ignores an older overview response", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    const overview = await original("studio_overview");
+    let finishOld!: (value: typeof overview) => void;
+    const old = new Promise<typeof overview>((resolve) => { finishOld = resolve; });
+    const oldRun = { run_id: "stale-run", kind: "finetune", artifacts: {}, status: "failed" };
+    const latestRun = { ...oldRun, run_id: "latest-run", status: "completed" };
+    let calls = 0;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "studio_overview") return ++calls === 1 ? old : { ...overview, runs: [latestRun] };
+      return original(command);
+    });
+    render(<EvalLabPage ready />);
+    fireEvent.click(screen.getByRole("tab", { name: "[5] Rubrics" }));
+    await screen.findByText("No saved evaluations.");
+
+    await act(async () => notifyAgentPageSubscribers({
+      opId: "eval-refresh", actor: "test", phase: "completed", method: "studio.eval.run_rubric",
+      summary: "", refreshScopes: ["eval"], timestamp: new Date().toISOString(),
+    }));
+    expect(screen.getByRole("checkbox", { name: /latest-run/ })).toBeVisible();
+    expect(invokeMock.mock.calls.filter(([name]) => name === "studio_eval_results_list")).toHaveLength(2);
+    await act(async () => finishOld({ ...overview, runs: [oldRun] }));
+    expect(screen.queryByRole("checkbox", { name: /stale-run/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /latest-run/ })).toBeVisible();
+  });
+
+  it("clears the rubric output through the notebook toolbar without clearing its input", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string) => command === "studio_eval_run_rubric" ? {
+      eval_id: "new", overall_score: 88, pass_rate: 1, passed_count: 1, sample_count: 1, samples: [],
+    } : original(command));
+    render(<EvalLabPage ready />);
+    fireEvent.click(screen.getByRole("tab", { name: "[5] Rubrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Load Sample Template" }));
+    const samples = screen.getByLabelText<HTMLTextAreaElement>("Samples (JSON or JSON Lines)");
+    const input = samples.value;
+    fireEvent.click(screen.getByRole("button", { name: "Run Rubric Evaluation" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("Overall score")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Clear outputs" }));
+    expect(screen.queryByText("Overall score")).not.toBeInTheDocument();
+    expect(samples).toHaveValue(input);
+  });
+
+  it("shows DPO controls and reports counts, checksum, and warnings from preference QA", async () => {
+    const sha256 = "a".repeat(64);
+    const defaultInvoke = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "studio_pairs_export_preference") {
+        return {
+          path: "/tmp/preference.jsonl", trait: "concise", sha256,
+          pair_count: 3, valid_count: 2, dropped_count: 1,
+          qa: { identical_response_count: 1, empty_fields_count: 2, duplicate_prompt_count: 3, length_ratio_warnings: 4 },
+        };
+      }
+      return defaultInvoke(command);
+    });
+    render(<LanguageProvider><ModelStudioPage ready /></LanguageProvider>);
+    expect(screen.queryByRole("spinbutton", { name: "Beta" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "Training objective" }), { target: { value: "dpo" } });
+    expect(screen.getByRole("spinbutton", { name: "Beta" })).toHaveValue(0.1);
+    expect(screen.getByRole("combobox", { name: "Preference source" })).toHaveValue("pairs");
+    fireEvent.change(screen.getByRole("textbox", { name: "Pair trait filter" }), { target: { value: " concise " } });
+    fireEvent.click(screen.getByRole("button", { name: "Export Preference JSONL & Run QA" }));
+
+    expect(await screen.findByText("QA · 2 valid · 1 dropped")).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("studio_pairs_export_preference", { traitName: "concise" });
+    expect(screen.getByText(sha256)).toBeInTheDocument();
+    expect(screen.getByText("1 dropped due to identical responses")).toBeInTheDocument();
+    expect(screen.getByText("2 pairs with empty fields")).toBeVisible();
+    expect(screen.getByText("3 duplicate prompts")).toBeVisible();
+    expect(screen.getByText("4 response length ratio warnings")).toBeVisible();
+    const source = screen.getByRole("combobox", { name: "Preference source" });
+    fireEvent.change(source, { target: { value: "dataset" } });
+    expect(screen.queryByRole("button", { name: "Export Preference JSONL & Run QA" })).not.toBeInTheDocument();
+    expect(screen.queryByText(sha256)).not.toBeInTheDocument();
+    fireEvent.change(source, { target: { value: "pairs" } });
+    expect(screen.queryByText(sha256)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Export Preference JSONL & Run QA" }));
+    await screen.findByText(sha256);
+    fireEvent.change(screen.getByRole("textbox", { name: "Pair trait filter" }), { target: { value: "other" } });
+    expect(screen.queryByText(sha256)).not.toBeInTheDocument();
+  });
+
+  it("requires a manifest for SFT and dataset preferences but launches DPO from stored pairs alone", async () => {
+    const defaultInvoke = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "studio_overview") return { ...(await defaultInvoke(command)), datasets: [] };
+      if (command === "studio_pairs_list") {
+        return {
+          pairs: [{
+            pair_id: "pair-1", trait: "concise", prompt: "Say hello", positive_response: "Hi", negative_response: "Goodbye",
+          }], traits: ["concise"], total: 1,
+        };
+      }
+      if (command === "studio_finetune_launch") return { run: { run_id: "ft-dpo", status: "queued" } };
+      return defaultInvoke(command);
+    });
+    render(<LanguageProvider><ModelStudioPage ready /></LanguageProvider>);
+    await screen.findByText("Step 1 required: no dataset ready yet");
+    const launch = screen.getByRole("button", { name: "Launch Unsloth Fine-Tune" });
+    const cellRun = screen.getByRole("button", { name: "Run cell: Unsloth LoRA Fine-Tune" });
+    expect(launch).toBeDisabled();
+    expect(cellRun).toBeDisabled();
+    fireEvent.change(screen.getByRole("combobox", { name: "Training objective" }), { target: { value: "dpo" } });
+    expect(launch).toBeEnabled();
+    expect(cellRun).toBeEnabled();
+    const source = screen.getByRole("combobox", { name: "Preference source" });
+    fireEvent.change(source, { target: { value: "dataset" } });
+    expect(launch).toBeDisabled();
+    fireEvent.change(source, { target: { value: "pairs" } });
+    const beta = screen.getByRole("spinbutton", { name: "Beta" });
+    fireEvent.change(beta, { target: { value: "5.01" } });
+    expect(launch).toBeDisabled();
+    fireEvent.change(beta, { target: { value: "0.1" } });
+    fireEvent.click(launch);
+
+    expect(await screen.findByText(/Studio run prepared: ft-dpo/)).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("studio_finetune_launch", expect.objectContaining({
+      manifestArtifactId: "", trainingObjective: "dpo", beta: 0.1, preferenceSource: "pairs",
+    }));
+  });
+
+  it("keeps Seq2Seq on SFT after switching from a preference objective", async () => {
+    render(<LanguageProvider><ModelStudioPage ready /></LanguageProvider>);
+    const objective = screen.getByRole("combobox", { name: "Training objective" });
+    fireEvent.change(objective, { target: { value: "orpo" } });
+    expect(screen.getByRole("spinbutton", { name: "Beta" })).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "Open-weight base model" }), {
+      target: { value: "facebook/nllb-200-distilled-600M" },
+    });
+    expect(objective).toHaveValue("sft");
+    expect(objective).toBeDisabled();
+    expect(screen.getByText("Seq2Seq translation models use SFT.")).toBeInTheDocument();
+    expect(screen.queryByRole("spinbutton", { name: "Beta" })).not.toBeInTheDocument();
+  });
+
+  it("blocks preference training and checkpoint resume in local MLX", async () => {
+    render(<ModelStudioPage ready />);
+    await screen.findByRole("option", { name: "Demo DS (4)" });
+    const objective = screen.getByRole("combobox", { name: "Training objective" });
+    fireEvent.change(objective, { target: { value: "dpo" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Preference source" }), { target: { value: "dataset" } });
+    fireEvent.click(screen.getByText(/^Advanced training options/));
+    const checkpoint = screen.getByRole("textbox", { name: "Resume from checkpoint" });
+    fireEvent.change(checkpoint, { target: { value: "checkpoints/step-20" } });
+    fireEvent.click(screen.getByRole("button", { name: "Colab settings" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Execution mode" }), { target: { value: "local_mlx" } });
+
+    const launch = screen.getByRole("button", { name: "Launch Unsloth Fine-Tune" });
+    expect(launch).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Run cell: Unsloth LoRA Fine-Tune" })).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Local MLX supports only SFT without a checkpoint");
+    expect(screen.getByRole("option", { name: "DPO" })).toBeDisabled();
+    expect(screen.getByRole("option", { name: "ORPO" })).toBeDisabled();
+    fireEvent.change(objective, { target: { value: "sft" } });
+    expect(launch).toBeDisabled();
+    fireEvent.change(checkpoint, { target: { value: "" } });
+    expect(checkpoint).toBeDisabled();
+    expect(launch).toBeEnabled();
+    expect(invokeMock).not.toHaveBeenCalledWith("studio_finetune_launch", expect.anything());
+  });
+
+  it("uses the saved Colab order by inheritance and sends an explicit reset when saving default", async () => {
+    const original = invokeMock.getMockImplementation()!;
+    let workspaceOrder = ["G4", "T4"];
+    invokeMock.mockImplementation(async (command: string, payload: { colabGpuFallbackOrder?: string[] }) => {
+      if (command === "studio_colab_configure" && payload.colabGpuFallbackOrder) {
+        workspaceOrder = payload.colabGpuFallbackOrder;
+      }
+      if (command === "studio_overview") {
+        const overview = await original(command);
+        return { ...overview, colab: {
+          ...overview.colab, execution_mode: "colab_api", colab_gpu_fallback_order: workspaceOrder,
+        } };
+      }
+      return original(command);
+    });
+    render(<ModelStudioPage ready />);
+    await screen.findByRole("option", { name: "Demo DS (4)" });
+    fireEvent.click(screen.getByRole("button", { name: "Colab settings" }));
+    const order = screen.getByRole("combobox", { name: "Colab GPU fallback order" });
+    expect(order).toHaveValue("");
+    expect(screen.getByText("Saved workspace order: G4 → T4")).toBeVisible();
+    expect(loadStudioDraft("__default__").colabGpuFallbackOrder).toBeUndefined();
+    fireEvent.change(order, { target: { value: "L4,T4" } });
+    fireEvent.change(order, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Colab configuration" }));
+    expect(invokeMock).toHaveBeenCalledWith("studio_colab_configure", expect.objectContaining({
+      colabGpuFallbackOrder: ["A100", "L4", "T4"],
+    }));
+    expect(await screen.findByText("Saved workspace order: A100 → L4 → T4")).toBeVisible();
+    expect(loadStudioDraft("__default__").colabGpuFallbackOrder).toBeUndefined();
+  });
+
+  it("debounces draft writes, skips unchanged data, and flushes on unmount", async () => {
+    vi.useFakeTimers();
+    const writes = vi.spyOn(Object.getPrototypeOf(window.sessionStorage), "setItem");
+    const studioKey = "dataforge.desktop.studioDraft.v1:__default__";
+    try {
+      window.sessionStorage.setItem(studioKey, '["bad draft"]');
+      expect(loadStudioDraft("__default__")).toEqual({});
+      writes.mockClear();
+      const studio = render(<ModelStudioPage ready />);
+      await act(async () => {});
+      const epochs = screen.getByRole("spinbutton", { name: "Epochs" });
+      fireEvent.change(epochs, { target: { value: "2" } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      fireEvent.change(epochs, { target: { value: "3" } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(249); });
+      expect(writes).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(window.sessionStorage.getItem(studioKey)!)).toMatchObject({ epochs: "3" });
+      fireEvent.change(epochs, { target: { value: "4" } });
+      fireEvent.change(epochs, { target: { value: "3" } });
+      studio.unmount();
+      expect(writes).toHaveBeenCalledTimes(1);
+
+      const evalPage = render(<EvalLabPage ready />);
+      await act(async () => {});
+      fireEvent.click(screen.getByRole("tab", { name: "[3] Steering A/B" }));
+      fireEvent.change(screen.getByPlaceholderText(/Enter a prompt to test Base vs Steered/), { target: { value: "Latest prompt" } });
+      expect(loadEvalDraft("__default__").prompt).toBe("Latest prompt");
+      expect(window.sessionStorage.getItem("dataforge.desktop.evalDraft.v1:__default__")).toBeNull();
+      evalPage.unmount();
+      expect(JSON.parse(window.sessionStorage.getItem("dataforge.desktop.evalDraft.v1:__default__")!))
+        .toMatchObject({ prompt: "Latest prompt" });
+    } finally {
+      vi.useRealTimers();
+      writes.mockRestore();
+    }
+  });
+
+  it("round-trips preference training, checkpoint, and GPU order through presets and workspace drafts", async () => {
+    const defaultInvoke = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === "studio_notebook_export") {
+        return { notebook_json: "{}", filename: "ft.ipynb", relative_path: "studio/notebooks/ft.ipynb" };
+      }
+      return defaultInvoke(command);
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const page = <LanguageProvider><ModelStudioPage ready /></LanguageProvider>;
+      const view = render(page);
+      await screen.findByRole("option", { name: "Demo DS (4)" });
+      fireEvent.click(screen.getByRole("button", { name: "Show code" }));
+      fireEvent.click(screen.getByRole("button", { name: "Import JSON" }));
+      const field = screen.getByRole("textbox", { name: "Import JSON" });
+      const preferenceOptions = {
+        trainingObjective: "orpo", beta: 0.25, preferenceSource: "dataset", pairTraitFilter: "concise",
+        resumeFromCheckpoint: "checkpoints/step-20", colabGpuFallbackOrder: ["A100", "L4", "G4", "T4"],
+      };
+      const preset = JSON.parse((field as HTMLTextAreaElement).value);
+      fireEvent.change(field, { target: { value: JSON.stringify({ ...preset, epochs: 1.5 }) } });
+      fireEvent.click(screen.getByRole("button", { name: "Apply preset" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("Invalid JSON preset format");
+      fireEvent.change(field, { target: { value: JSON.stringify({
+        ...preset, ...preferenceOptions, beta: " 0.25 ", loraR: " 12 ",
+      }) } });
+      fireEvent.click(screen.getByRole("button", { name: "Apply preset" }));
+      expect(screen.getByRole("combobox", { name: "Training objective" })).toHaveValue("orpo");
+      expect(screen.getByRole("spinbutton", { name: "Beta" })).toHaveValue(0.25);
+      fireEvent.click(screen.getByRole("button", { name: "Copy JSON" }));
+      expect(JSON.parse(writeText.mock.calls[0][0])).toMatchObject(preferenceOptions);
+      const objective = screen.getByRole("combobox", { name: "Training objective" });
+      const beta = screen.getByRole("spinbutton", { name: "Beta" });
+      fireEvent.change(beta, { target: { value: "5.01" } });
+      expect(beta).toHaveAccessibleDescription("Enter a beta between 0.01 and 5.0.");
+      expect(JSON.parse(document.querySelector(".colab-code-preview")!.textContent!)).not.toHaveProperty("beta");
+      fireEvent.change(beta, { target: { value: "0.25" } });
+      fireEvent.change(objective, { target: { value: "sft" } });
+      expect(JSON.parse(document.querySelector(".colab-code-preview")!.textContent!)).not.toHaveProperty("beta");
+      fireEvent.change(objective, { target: { value: "orpo" } });
+
+      view.unmount();
+      render(page);
+      await screen.findByRole("option", { name: "Demo DS (4)" });
+      expect(screen.getByRole("combobox", { name: "Training objective" })).toHaveValue("orpo");
+      fireEvent.click(screen.getByText(/^Advanced training options/));
+      expect(screen.getByRole("textbox", { name: "Resume from checkpoint" })).toHaveValue("checkpoints/step-20");
+      expect(screen.getByRole("combobox", { name: "LoRA rank" })).toHaveValue("12");
+      fireEvent.click(screen.getByRole("button", { name: "Colab settings" }));
+      expect(screen.getByRole("combobox", { name: "Colab GPU fallback order" })).toHaveValue("A100,L4,G4,T4");
+      fireEvent.click(screen.getByRole("button", { name: "Export .ipynb" }));
+      expect(await screen.findByText("Exported Colab notebook to studio/notebooks/ft.ipynb")).toBeInTheDocument();
+      expect(invokeMock).toHaveBeenCalledWith("studio_notebook_export", expect.objectContaining({
+        ...preferenceOptions, manifestArtifactId: "manifest-1",
+      }));
+    } finally {
+      if (clipboardDescriptor) Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 
   it("renders EvalLabPage and displays side-by-side comparison", async () => {
@@ -387,6 +713,7 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Colab settings" }));
     const fbToggle = await screen.findByLabelText(/Auto-fallback to eligible Colab GPUs/);
     fireEvent.click(fbToggle);
+    fireEvent.change(screen.getByRole("combobox", { name: "Colab GPU fallback order" }), { target: { value: "L4,T4" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Colab configuration" }));
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("studio_colab_configure", {
@@ -394,6 +721,7 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
         defaultSpec: "gpu_t4",
         executionMode: "colab_api",
         allowGpuFallback: true,
+        colabGpuFallbackOrder: ["L4", "T4"],
       }),
     );
     expect(screen.getByRole("link", { name: "Test in Eval Lab →" })).toHaveAttribute(
@@ -1016,7 +1344,14 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
               runtime_spec: "gpu_t4",
               created_at: "2026-11-30T00:00:00Z",
               updated_at: "2026-11-30T00:00:45Z",
-              config_summary: { gpu_auto_shutdown: true, train_loss: 0.78 },
+              config_summary: {
+                gpu_auto_shutdown: true, train_loss: 0.78,
+                colab_fallback: {
+                  requested_spec: "gpu_a100", active_spec: "gpu_t4", fallback_triggered: true,
+                  fallback_order: ["A100", "L4", "T4"], attempted_specs: ["gpu_a100", "gpu_t4"],
+                  reason: "Quota exhausted", resumed_checkpoint: "checkpoint-5", updated_at: "2026-11-30T00:00:30Z",
+                },
+              },
               artifacts: { adapter_zip_path: "/tmp/ft-live-1.zip" },
               events: [{ stage: "train_step", step: 5, epoch: 0.5, loss: 1.12 }],
               error: null,
@@ -1126,6 +1461,9 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
     const refreshButtons = await screen.findAllByRole("button", { name: "Refresh" });
     expect(refreshButtons.some((btn) => runsRegion.contains(btn))).toBe(true);
     expect(screen.getAllByText("GPU auto-shutdown").length).toBeGreaterThan(0);
+    expect(screen.getByText("Requested GPU gpu_a100 · Active GPU gpu_t4")).toBeInTheDocument();
+    expect(screen.getByText("Attempted GPUs gpu_a100 → gpu_t4")).toBeInTheDocument();
+    expect(screen.getByText("Resumed from checkpoint-5")).toBeInTheDocument();
     expect(screen.getByText(/Live telemetry \(1 events · latest: train_step\)/)).toBeInTheDocument();
     expect(screen.getByText(/\[train_step\] step=5 · epoch=0\.5 · loss=1\.12/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Steer in Eval Lab →" })).toHaveAttribute("href", "#/eval?vector=vec-2");
@@ -2133,7 +2471,9 @@ describe("DataForge v2 Studio & Eval Lab pages", () => {
         <EvalLabPage ready />
       </LanguageProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Inspect Weights" }));
+    const inspect = screen.getByRole("button", { name: "Inspect Weights" });
+    await waitFor(() => expect(inspect).toBeEnabled());
+    fireEvent.click(inspect);
     const nlCard = await screen.findByTestId("wvi-nl-summary");
     expect(nlCard).toHaveTextContent("L16–L23 · Style & Tone");
     expect(nlCard).toHaveTextContent("MLP (gate/up/down_proj)");

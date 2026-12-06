@@ -335,6 +335,7 @@ const P_COLAB_CONFIGURE: &[ParamSpec] = &[
     p_opt("idle_timeout_minutes", "integer", None, "Auto-disconnect idle timeout in minutes"),
     p_opt("local_device", "string", None, "Preferred local device (auto|mps|cuda|cpu)"),
     p_opt("local_python", "path", None, "Absolute path to local Python interpreter"),
+    p_opt("colab_gpu_fallback_order", "array", None, "Ordered fallback GPU names (H100|A100|L4|G4|T4)"),
 ];
 const P_COLAB_LOGIN: &[ParamSpec] = &[
     p_opt("client_id", "string", Some(""), "Google OAuth client ID"),
@@ -358,6 +359,12 @@ const P_NOTEBOOK_EXPORT: &[ParamSpec] = &[
     p_opt("vaccine_vector_id", "string", Some(""), "Optional vaccine steering vector ID"),
     p_opt("lisa_layers", "string", Some(""), "Optional LISA layer count"),
     p_opt("scratchpad_code", "string", Some(""), "Extra Python cell appended to notebook"),
+    p_opt("training_objective", "string", None, "Training objective (sft|dpo|orpo)"),
+    p_opt("beta", "number", None, "Preference objective beta (0.01..5.0)"),
+    p_opt("preference_source", "string", None, "Preference source (pairs|dataset)"),
+    p_opt("pair_trait_filter", "string", None, "Optional pair trait filter"),
+    p_opt("resume_from_checkpoint", "path", None, "Optional checkpoint path"),
+    p_opt("colab_gpu_fallback_order", "array", None, "Ordered fallback GPU names (H100|A100|L4|G4|T4)"),
 ];
 const P_LOCAL_PROBE: &[ParamSpec] = &[p_opt("python_executable", "path", Some(""), "Optional Python executable path to probe")];
 const P_IMPORT_PAIRS: &[ParamSpec] = &[
@@ -376,6 +383,27 @@ const P_PAIRS_FROM_DS: &[ParamSpec] = &[
     p_req("manifest_artifact_id", "string", "Dataset manifest artifact ID"),
     p_req("trait", "string", "Target trait name"),
 ];
+const P_PAIRS_EXPORT_PREFERENCE: &[ParamSpec] = &[
+    p_opt("trait", "string", None, "Optional pair trait filter"),
+    p_opt("output_name", "string", None, "Optional preference export name"),
+];
+const P_EVAL_DIFF_RUNS: &[ParamSpec] = &[
+    p_req("run_ids", "array", "Ordered run IDs; the first is the baseline"),
+    p_opt("metrics", "array", None, "Metric names to compare"),
+];
+const P_EVAL_RUN_RUBRIC: &[ParamSpec] = &[
+    p_req("rubric", "object", "Inline rubric or saved rubric ID object"),
+    p_opt("suite_name", "string", None, "Optional suite name"),
+    p_opt("run_id", "string", None, "Optional Studio run ID"),
+    p_opt("adapter_path", "path", None, "Optional absolute adapter path"),
+    p_opt("samples", "array", None, "Optional list of sample objects"),
+    p_opt("execution_mode", "string", None, "Optional execution backend"),
+    p_opt("runtime_spec", "string", None, "Optional Colab runtime spec"),
+];
+const P_EVAL_RESULTS_LIST: &[ParamSpec] = &[
+    p_opt("limit", "integer", Some("20"), "Maximum number of results (1..200)"),
+    p_opt("run_id", "string", None, "Optional Studio run ID filter"),
+];
 const P_FINETUNE_LAUNCH: &[ParamSpec] = &[
     p_req("base_model", "string", "Hugging Face model ID or local model path"),
     p_req("manifest_artifact_id", "string", "Dataset manifest artifact ID"),
@@ -386,6 +414,12 @@ const P_FINETUNE_LAUNCH: &[ParamSpec] = &[
     p_opt("execution_mode", "string", Some(""), "Execution backend (colab_api|local|notebook_fallback)"),
     p_opt("vaccine_vector_id", "string", Some(""), "Optional vaccine steering vector ID"),
     p_opt("lisa_layers", "integer", None, "Optional LISA active layer count"),
+    p_opt("training_objective", "string", None, "Training objective (sft|dpo|orpo)"),
+    p_opt("beta", "number", None, "Preference objective beta (0.01..5.0)"),
+    p_opt("preference_source", "string", None, "Preference source (pairs|dataset)"),
+    p_opt("pair_trait_filter", "string", None, "Optional pair trait filter"),
+    p_opt("resume_from_checkpoint", "path", None, "Optional checkpoint path"),
+    p_opt("colab_gpu_fallback_order", "array", None, "Ordered fallback GPU names (H100|A100|L4|G4|T4)"),
 ];
 const P_STEER_EXTRACT: &[ParamSpec] = &[
     p_req("base_model", "string", "Base model ID or local path"),
@@ -601,6 +635,10 @@ pub const RPC_METHODS: &[MethodSpec] = &[
     spec("studio.pairs.add", true, "studio", &["studio"], false, true, false, "Add a contrastive steering pair", P_PAIRS_ADD, r#"dforge studio pairs-add --trait concise --prompt "..." --pos "..." --neg "...""#),
     spec("studio.pairs.delete", true, "studio", &["studio"], false, true, true, "Delete a contrastive steering pair", P_PAIR_ID, r#"dforge --yes studio pairs-del <pair_id>"#),
     spec("studio.pairs.from_dataset", true, "studio", &["studio"], false, true, false, "Import contrastive pairs from a verified dataset", P_PAIRS_FROM_DS, r#"dforge studio pairs-from-ds <manifest_id> --trait style"#),
+    spec("studio.pairs.export_preference", true, "studio", &["studio"], false, true, false, "Export preference pairs to JSONL", P_PAIRS_EXPORT_PREFERENCE, r#"dforge rpc studio.pairs.export_preference '{}'"#),
+    spec("studio.eval.diff_runs", true, "eval", &["eval"], false, false, false, "Compare Studio experiment runs", P_EVAL_DIFF_RUNS, r#"dforge rpc studio.eval.diff_runs '{"run_ids":["baseline","candidate"]}'"#),
+    spec("studio.eval.run_rubric", true, "eval", &["eval"], false, true, false, "Grade samples with a rubric and save the evaluation results", P_EVAL_RUN_RUBRIC, r#"dforge rpc studio.eval.run_rubric '{"rubric":{"rubric_id":"example","name":"Example","rules":[{"rule_id":"exact","kind":"exact_match","target":"Yes"}]},"samples":[{"prompt":"Reply Yes","output":"Yes"}]}'"#),
+    spec("studio.eval.results.list", true, "eval", &["eval"], false, false, false, "List rubric evaluation results", P_EVAL_RESULTS_LIST, r#"dforge rpc studio.eval.results.list '{}'"#),
     spec("studio.finetune.launch", true, "studio", &["studio", "eval"], true, true, false, "Launch LoRA/QLoRA fine-tuning run", P_FINETUNE_LAUNCH, r#"dforge --wait studio ft --model unsloth/Qwen3-0.6B --manifest <manifest_id>"#),
     spec("studio.steering.extract", true, "studio", &["studio", "eval"], true, true, false, "Extract contrastive steering vector from model layers", P_STEER_EXTRACT, r#"dforge --wait studio extract --model unsloth/Qwen3-0.6B --trait concise"#),
     spec("studio.steering.compare", true, "eval", &["eval"], true, false, false, "Evaluate steering vector vs unsteered baseline", P_STEER_COMPARE, r#"dforge eval steer --vector <vector_id> --prompt "Explain LoRA""#),
@@ -781,6 +819,13 @@ pub fn validate_required_params(spec: &MethodSpec, normalized: &Value) -> Result
         .params
         .iter()
         .filter(|p| p.required)
+        .filter(|p| {
+            !(p.name == "manifest_artifact_id"
+                && spec.canonical == "studio.finetune.launch"
+                && normalized["manifest_artifact_id"].as_str() == Some("")
+                && matches!(normalized["training_objective"].as_str(), Some("dpo" | "orpo"))
+                && matches!(normalized["preference_source"].as_str(), None | Some("" | "pairs")))
+        })
         .filter(|p| match obj.and_then(|m| m.get(p.name)) {
             None | Some(Value::Null) => true,
             Some(Value::String(s)) => s.trim().is_empty(),
@@ -790,7 +835,10 @@ pub fn validate_required_params(spec: &MethodSpec, normalized: &Value) -> Result
         .collect();
 
     if missing.is_empty() {
-        return Ok(());
+        return match obj {
+            Some(map) => validate_studio_phase_one(spec.canonical, map).map_err(|err| classify_error(&err)),
+            None => Ok(()),
+        };
     }
 
     Err(ErrorDetail {
@@ -2566,6 +2614,136 @@ fn handle_live_batch(id: Value, payload: &Value, live: &LiveState, target: &RpcT
     )
 }
 
+fn validate_studio_phase_one(method: &str, map: &Map<String, Value>) -> Result<(), String> {
+    let value = |key| map.get(key).and_then(Value::as_str).unwrap_or_default();
+    let invalid = |key: &str| format!("DF618: invalid {key}");
+    let parse = |key| -> Result<Value, String> {
+        let raw = value(key);
+        let max_chars = match key {
+            "samples" => 524_288,
+            "rubric" => 65_536,
+            _ => 16_384,
+        };
+        if raw.chars().count() > max_chars {
+            return Err(invalid(key));
+        }
+        crate::parse_strict_json(raw.as_bytes()).map_err(|_| invalid(key))
+    };
+    let valid_text = |item: &Value| {
+        item.as_str().is_some_and(|text| {
+            !text.trim().is_empty() && !text.contains('\0') && text.trim().chars().count() <= 128
+        })
+    };
+    let has_drive_prefix = |path: &str| {
+        let bytes = path.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let has_traversal = |path: &str| {
+        let without_drive = if has_drive_prefix(path) { &path[2..] } else { path };
+        without_drive.split(['/', '\\']).any(|part| part == "..")
+    };
+
+    if matches!(method, "studio.finetune.launch" | "studio.notebook.export" | "studio.colab.configure") {
+        if !matches!(value("training_objective"), "" | "sft" | "dpo" | "orpo") {
+            return Err(invalid("training_objective"));
+        }
+        if !matches!(value("preference_source"), "" | "pairs" | "dataset") {
+            return Err(invalid("preference_source"));
+        }
+        let beta = value("beta").trim();
+        if !value("beta").is_empty() && !beta.parse::<f64>().is_ok_and(|n| (0.01..=5.0).contains(&n)) {
+            return Err(invalid("beta"));
+        }
+        let checkpoint = value("resume_from_checkpoint");
+        if checkpoint.chars().count() > 1024
+            || checkpoint.chars().any(|c| c < ' ')
+            || has_traversal(checkpoint)
+        {
+            return Err(invalid("resume_from_checkpoint"));
+        }
+        let trait_filter = value("pair_trait_filter");
+        if trait_filter.trim().chars().count() > 128 || trait_filter.contains('\0') {
+            return Err(invalid("pair_trait_filter"));
+        }
+        if !value("colab_gpu_fallback_order").is_empty() {
+            let order = parse("colab_gpu_fallback_order")?;
+            let order = order.as_array().ok_or_else(|| invalid("colab_gpu_fallback_order"))?;
+            let mut has_gpu = false;
+            for gpu in order {
+                match gpu.as_str().map(|gpu| gpu.trim().to_ascii_uppercase()).as_deref() {
+                    Some("H100" | "A100" | "L4" | "G4" | "T4") => has_gpu = true,
+                    Some("") => {}
+                    _ => return Err(invalid("colab_gpu_fallback_order")),
+                }
+            }
+            if !has_gpu {
+                return Err(invalid("colab_gpu_fallback_order"));
+            }
+        }
+    }
+
+    match method {
+        "studio.eval.diff_runs" => {
+            if map.contains_key("run_ids")
+                && !parse("run_ids")?.as_array().is_some_and(|ids| ids.len() >= 2 && ids.iter().all(valid_text))
+            {
+                return Err(invalid("run_ids"));
+            }
+            if !value("metrics").is_empty()
+                && !parse("metrics")?.as_array().is_some_and(|metrics| metrics.iter().all(valid_text))
+            {
+                return Err(invalid("metrics"));
+            }
+        }
+        "studio.eval.run_rubric" => {
+            if map.contains_key("rubric") {
+                let rubric = parse("rubric")?;
+                if !rubric.is_object()
+                    || !(rubric["rules"].as_array().is_some_and(|rules| !rules.is_empty())
+                        || rubric["rubric_id"].as_str().is_some_and(|id| !id.trim().is_empty()))
+                {
+                    return Err(invalid("rubric"));
+                }
+            }
+            let has_samples = if value("samples").is_empty() {
+                false
+            } else {
+                let samples = parse("samples")?;
+                let samples = samples.as_array().ok_or_else(|| invalid("samples"))?;
+                if !samples.iter().all(Value::is_object) {
+                    return Err(invalid("samples"));
+                }
+                !samples.is_empty()
+            };
+            let adapter = value("adapter_path");
+            if !adapter.is_empty() {
+                let windows_absolute = (has_drive_prefix(adapter) && adapter[2..].starts_with(['/', '\\']))
+                    || (adapter.starts_with("\\\\") && adapter[2..].split(['/', '\\']).take(2).filter(|p| !p.is_empty()).count() == 2);
+                if !(adapter.starts_with('/') || windows_absolute)
+                    || adapter.contains('\0')
+                    || has_traversal(adapter)
+                {
+                    return Err(invalid("adapter_path"));
+                }
+            }
+            if !has_samples && adapter.is_empty() && value("run_id").trim().is_empty() {
+                return Err(invalid("samples, run_id or adapter_path"));
+            }
+        }
+        "studio.eval.results.list" => {
+            let limit = value("limit");
+            if map.contains_key("limit")
+                && (limit.len() > 3 || !limit.bytes().all(|byte| byte.is_ascii_digit())
+                    || !limit.parse::<u16>().is_ok_and(|value| (1..=200).contains(&value)))
+            {
+                return Err(invalid("limit"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn normalize_rpc_payload(
     spec: &MethodSpec,
     raw: &Value,
@@ -2679,6 +2857,14 @@ pub fn normalize_rpc_payload(
             map.entry("trait").or_insert_with(|| Value::String(String::new()));
         }
         "studio.finetune.launch" => {
+            if matches!(map.get("training_objective").and_then(Value::as_str), Some("dpo" | "orpo"))
+                && map.get("preference_source").is_none_or(|source| {
+                    source.is_null() || matches!(source.as_str(), Some("" | "pairs"))
+                })
+                && map.get("manifest_artifact_id").is_none_or(Value::is_null)
+            {
+                map.insert("manifest_artifact_id".to_owned(), Value::String(String::new()));
+            }
             map.entry("epochs").or_insert_with(|| Value::String("1".to_owned()));
             map.entry("lora_r").or_insert_with(|| Value::String("16".to_owned()));
             map.entry("learning_rate").or_insert_with(|| Value::String("0.0002".to_owned()));
@@ -2836,11 +3022,22 @@ pub(crate) fn redact_rpc_payload_for_preview(method: &str, payload: &Value) -> V
             Value::Object(obj) => {
                 for (key, value) in obj {
                     let lower = key.to_ascii_lowercase();
-                    if ["token", "secret", "password", "passphrase", "credential", "private_key"]
-                        .iter().any(|word| lower.contains(word))
-                    {
+                    let credential_field = [
+                        "token", "secret", "password", "passphrase", "credential", "private_key",
+                        "api_key", "api-key", "authorization",
+                    ].iter().any(|word| lower.contains(word));
+                    // Free-text and plugin inputs can carry credentials under any name.
+                    let free_text = matches!(
+                        lower.as_str(),
+                        "code" | "scratchpad_code" | "prompt" | "prompts" | "positive_response"
+                            | "negative_response" | "rubric" | "samples" | "input" | "query"
+                            | "commit_message" | "url" | "repository_url" | "payload"
+                    ) && !value.is_null() && value.as_str() != Some("");
+                    if credential_field || free_text {
                         *value = Value::String("[REDACTED]".to_owned());
-                    } else { redact(value); }
+                    } else {
+                        redact(value);
+                    }
                 }
             }
             Value::Array(values) => values.iter_mut().for_each(redact),
@@ -3693,6 +3890,96 @@ mod tests {
     }
 
     #[test]
+    fn phase_one_rpc_normalizes_and_validates_studio_contracts() {
+        let workspace = Some(Path::new("/tmp/ws"));
+        let normalize = |method, payload: Value| {
+            normalize_rpc_payload(find_method_spec(method).unwrap(), &payload, workspace)
+        };
+        let diff = "studio.eval.diff_runs";
+        let rubric = "studio.eval.run_rubric";
+        let results = "studio.eval.results.list";
+        let configure = "studio.colab.configure";
+        let launch = "studio.finetune.launch";
+
+        let export = normalize("studio.pairs.export_preference", serde_json::json!({})).unwrap();
+        assert_eq!(export["workspace"], "/tmp/ws");
+        let ids = normalize(
+            diff, serde_json::json!({"run_ids": ["base", "candidate"], "metrics": []}),
+        ).unwrap();
+        assert_eq!(ids["run_ids"], r#"["base","candidate"]"#);
+        assert_eq!(ids["metrics"], "[]");
+        let suite = normalize(rubric, serde_json::json!({
+            "rubric": {"rubric_id": "basic"},
+            "samples": [{"prompt": "Hi"}],
+        })).unwrap();
+        assert_eq!(suite["rubric"], r#"{"rubric_id":"basic"}"#);
+        assert_eq!(suite["samples"], r#"[{"prompt":"Hi"}]"#);
+        let rubric_spec = find_method_spec(rubric).unwrap();
+        assert!(rubric_spec.mutates);
+        for (size, allowed) in [(65_537, true), (524_288, true), (524_289, false)] {
+            let output = "x".repeat(size - r#"[{"output":""}]"#.len());
+            let suite = normalize(rubric, serde_json::json!({
+                "rubric": {"rubric_id": "basic"},
+                "samples": [{"output": output}],
+            })).unwrap();
+            assert_eq!(suite["samples"].as_str().unwrap().len(), size);
+            assert_eq!(validate_required_params(rubric_spec, &suite).is_ok(), allowed);
+        }
+        assert_eq!(normalize(results, serde_json::json!({"limit": 200})).unwrap()["limit"], "200");
+
+        let option = normalize(configure, serde_json::json!({"colab_gpu_fallback_order": ["g4", "T4"]})).unwrap();
+        assert_eq!(option["colab_gpu_fallback_order"], r#"["g4","T4"]"#);
+        for (method, payload) in [
+            (diff, serde_json::json!({"run_ids": ["base"]})),
+            (rubric, serde_json::json!({"rubric": {"rubric_id": "basic"}, "samples": [1]})),
+            (rubric, serde_json::json!({"rubric": {"rubric_id": "basic"}, "adapter_path": "/tmp/../adapter"})),
+            (results, serde_json::json!({"limit": 201})),
+            (results, serde_json::json!({"limit": "٢٠"})),
+            (configure, serde_json::json!({"colab_gpu_fallback_order": ["V100"]})),
+            (launch, serde_json::json!({"base_model": "model", "manifest_artifact_id": "manifest", "beta": "NaN"})),
+            ("studio.notebook.export", serde_json::json!({"base_model": "model", "resume_from_checkpoint": r"C:..\checkpoint"})),
+        ] {
+            let normalized = normalize(method, payload).unwrap();
+            assert_eq!(
+                validate_required_params(find_method_spec(method).unwrap(), &normalized).unwrap_err().code,
+                "DF618",
+            );
+        }
+        for (objective, source, allowed) in [
+            ("sft", "", false), ("dpo", "", true), ("orpo", "pairs", true), ("dpo", "dataset", false),
+        ] {
+            let request = normalize(launch, serde_json::json!({
+                "base_model": "model", "manifest_artifact_id": "",
+                "training_objective": objective, "preference_source": source, "beta": 0.1,
+            })).unwrap();
+            let spec = find_method_spec(launch).unwrap();
+            assert_eq!(validate_required_params(spec, &request).is_ok(), allowed);
+            assert_eq!(request["beta"], "0.1");
+        }
+        let launch_spec = find_method_spec(launch).unwrap();
+        for (payload, allowed) in [
+            (serde_json::json!({"base_model": "model", "training_objective": "dpo"}), true),
+            (serde_json::json!({
+                "base_model": "model", "training_objective": "orpo",
+                "preference_source": "pairs", "manifest_artifact_id": null,
+            }), true),
+            (serde_json::json!({
+                "base_model": "model", "training_objective": "dpo", "preference_source": "",
+            }), true),
+            (serde_json::json!({
+                "base_model": "model", "training_objective": "dpo", "preference_source": "dataset",
+            }), false),
+            (serde_json::json!({"base_model": "model", "training_objective": "sft"}), false),
+        ] {
+            let request = normalize(launch, payload).unwrap();
+            assert_eq!(validate_required_params(launch_spec, &request).is_ok(), allowed);
+            if allowed {
+                assert_eq!(request["manifest_artifact_id"], "");
+            }
+        }
+    }
+
+    #[test]
     fn schema_lists_all_routes_and_all_rpc_methods() {
         let doc = schema_document();
         let methods = doc["methods"].as_array().unwrap();
@@ -4286,6 +4573,50 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "DF618: unsupported credential operation field");
+    }
+
+    #[test]
+    fn studio_dry_run_redacts_free_text() {
+        let (live, prefs) = test_live_and_prefs();
+        let handler = |_: &str, _: &Value| panic!("preview must not dispatch");
+        let target = RpcTarget::Mock {
+            preferences: &prefs,
+            handler: &handler,
+        };
+        for (method, mut payload, fields) in [
+            (
+                "studio.eval.run_rubric",
+                serde_json::json!({
+                    "rubric": {"rules": [{"target": "access_token=preview-fixture"}]},
+                    "samples": [{"prompt": "Authorization: Basic preview-fixture", "output": "hf_preview-fixture"}],
+                    "run_id": "run-1",
+                }),
+                &["rubric", "samples"][..],
+            ),
+            (
+                "studio.colab.exec_cell",
+                serde_json::json!({"code": "password = 'preview-fixture'"}),
+                &["code"][..],
+            ),
+        ] {
+            payload["workspace"] = serde_json::json!("/tmp/ws");
+            let reply = handle_live_rpc(
+                Value::Null,
+                &serde_json::json!({
+                    "method": method,
+                    "payload": payload,
+                    "dryRun": true,
+                }),
+                &live,
+                &target,
+            );
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["result"]["mutates"], true);
+            for field in fields {
+                assert_eq!(reply["result"]["normalizedPayload"][*field], "[REDACTED]");
+            }
+            assert!(!reply.to_string().contains("preview-fixture"));
+        }
     }
 
     #[test]

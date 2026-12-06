@@ -8,6 +8,67 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 afterEach(() => invokeMock.mockReset());
 
 describe("typed desktop IPC client", () => {
+  it("invokes the preference and Eval Lab commands with typed payloads", async () => {
+    const diff = { runIds: ["baseline", "candidate"], metrics: ["train_loss"] };
+    const suite = {
+      rubric: {
+        rubric_id: "basic",
+        name: "Basic",
+        rules: [{ rule_id: "greeting", kind: "contains" as const, target: "Hello" }],
+      },
+      samples: [{ prompt: "Hi", output: "Hello" }],
+    };
+    invokeMock.mockResolvedValue({});
+
+    await desktopIpc.studioPairsExportPreference();
+    await desktopIpc.studioPairsExportPreference({ traitName: "tone", outputName: "example" });
+    await desktopIpc.studioEvalDiffRuns(diff);
+    await desktopIpc.studioEvalRunRubric(suite);
+    await desktopIpc.studioEvalResultsList();
+    await desktopIpc.studioEvalResultsList({ limit: 200, runId: "candidate" });
+    expect(invokeMock.mock.calls).toEqual([
+      ["studio_pairs_export_preference", {}],
+      ["studio_pairs_export_preference", { traitName: "tone", outputName: "example" }],
+      ["studio_eval_diff_runs", diff],
+      ["studio_eval_run_rubric", suite],
+      ["studio_eval_results_list", {}],
+      ["studio_eval_results_list", { limit: 200, runId: "candidate" }],
+    ]);
+  });
+
+  it("forwards optional Phase 1 training and Colab settings", async () => {
+    const colabGpuFallbackOrder = ["G4", "T4"];
+    const options = {
+      trainingObjective: "dpo" as const,
+      beta: 0.25,
+      preferenceSource: "pairs" as const,
+      pairTraitFilter: "tone",
+      resumeFromCheckpoint: "checkpoint/1",
+      colabGpuFallbackOrder,
+    };
+    const notebook = { baseModel: "model", ...options };
+    const launch = {
+      ...notebook,
+      manifestArtifactId: "",
+      epochs: "1",
+      loraR: "16",
+      learningRate: "0.0002",
+      runtimeSpec: "",
+      executionMode: "",
+      vaccineVectorId: "",
+    };
+    invokeMock.mockResolvedValue({});
+
+    await desktopIpc.studioColabConfigure("", "gpu_t4", "local", undefined, undefined, undefined, undefined, colabGpuFallbackOrder);
+    await desktopIpc.studioNotebookExport(notebook);
+    await desktopIpc.studioFinetuneLaunch(launch);
+    expect(invokeMock.mock.calls).toEqual([
+      ["studio_colab_configure", { clientId: "", defaultSpec: "gpu_t4", executionMode: "local", colabGpuFallbackOrder }],
+      ["studio_notebook_export", notebook],
+      ["studio_finetune_launch", launch],
+    ]);
+  });
+
   it("uses explicit typed native commands and keeps payloads bounded to concrete actions", async () => {
     invokeMock
       .mockResolvedValueOnce({ state: "connected", diagnostic: null })

@@ -15,9 +15,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from dataforge.desktop.protocol import DesktopRequest
+from dataforge.desktop.protocol import (
+    DesktopRequest,
+    parse_studio_beta,
+    parse_studio_fallback_order,
+    parse_studio_json,
+)
 
-DATAFORGE_VERSION = "0.3.0"
+DATAFORGE_VERSION = "0.4.0"
 _MAX_PATH_CHARS = 4096
 _TEXT_SUFFIXES = frozenset({".txt", ".md"})
 _SUBTITLE_SUFFIXES = frozenset({".srt", ".vtt", ".ass", ".ssa"})
@@ -30,6 +35,21 @@ _M8_TABLES = frozenset(
     {"worker_jobs", "worker_tasks", "worker_task_attempts", "worker_task_events"}
 )
 _LOGGER = logging.getLogger(__name__)
+
+
+def _finetune_options(payload: dict[str, object]) -> dict[str, Any]:
+    options: dict[str, Any] = {
+        key: str(payload[key])
+        for key in ("training_objective", "preference_source", "resume_from_checkpoint")
+        if payload.get(key)
+    }
+    if trait := str(payload.get("pair_trait_filter") or "").strip():
+        options["pair_trait_filter"] = trait
+    if beta := payload.get("beta"):
+        options["beta"] = parse_studio_beta(str(beta))
+    if order := payload.get("colab_gpu_fallback_order"):
+        options["colab_gpu_fallback_order"] = parse_studio_fallback_order(order)
+    return options
 
 
 def _plugin_view(info) -> dict[str, object]:
@@ -659,6 +679,7 @@ class DesktopAdapter:
                 raw_local_dev = str(payload.get("local_device") or "").strip()
                 raw_idle = str(payload.get("idle_timeout_minutes") or "").strip()
                 raw_exec = str(payload.get("execution_mode") or "").strip()
+                order = payload.get("colab_gpu_fallback_order")
                 return service.colab_configure(
                     client_id=str(payload["client_id"]) if "client_id" in payload else None,
                     default_spec=str(payload["default_spec"]) if "default_spec" in payload else None,
@@ -667,6 +688,7 @@ class DesktopAdapter:
                     local_python=str(raw_local_py) if raw_local_py is not None else None,
                     local_device=raw_local_dev or None,  # type: ignore[arg-type]
                     idle_timeout_minutes=int(raw_idle) if raw_idle else None,
+                    colab_gpu_fallback_order=parse_studio_fallback_order(order) if order else None,
                 )
             if method == "studio.colab.exec_cell":
                 raw_timeout = str(payload.get("timeout_s") or "").strip()
@@ -691,6 +713,7 @@ class DesktopAdapter:
                     vaccine_vector_id=str(payload.get("vaccine_vector_id") or ""),
                     lisa_layers=str(payload.get("lisa_layers") or ""),
                     scratchpad_code=str(payload.get("scratchpad_code") or ""),
+                    **_finetune_options(payload),
                 )
             if method == "studio.local.probe":
                 return service.local_probe(
@@ -738,6 +761,42 @@ class DesktopAdapter:
                     manifest_artifact_id=str(payload["manifest_artifact_id"]),
                     trait=str(payload["trait"]),
                 )
+            if method == "studio.pairs.export_preference":
+                return service.pairs_export_preference(
+                    trait=str(payload.get("trait") or "").strip() or None,
+                    output_name=str(payload.get("output_name") or "").strip() or None,
+                )
+            if method == "studio.eval.diff_runs":
+                run_ids = parse_studio_json(payload["run_ids"])
+                metrics = parse_studio_json(payload["metrics"]) if payload.get("metrics") else []
+                if not isinstance(run_ids, list) or not isinstance(metrics, list):
+                    raise ProtocolFault("DF618")
+                return service.eval_diff_runs(run_ids=run_ids, metrics=metrics)
+            if method == "studio.eval.run_rubric":
+                rubric = parse_studio_json(payload["rubric"])
+                samples = parse_studio_json(payload["samples"]) if payload.get("samples") else []
+                if not isinstance(rubric, dict) or not isinstance(samples, list):
+                    raise ProtocolFault("DF618")
+                return service.eval_run_rubric(
+                    rubric=rubric,
+                    suite_name=str(payload.get("suite_name") or "").strip() or None,
+                    run_id=str(payload.get("run_id") or "").strip() or None,
+                    adapter_path=str(payload.get("adapter_path") or "") or None,
+                    samples=samples,
+                    execution_mode=str(payload.get("execution_mode") or "") or None,
+                    runtime_spec=str(payload.get("runtime_spec") or "") or None,
+                )
+            if method == "studio.eval.results.list":
+                raw_limit = str(payload.get("limit", "20"))
+                if len(raw_limit) > 3 or not (raw_limit.isascii() and raw_limit.isdigit()):
+                    raise ProtocolFault("DF618")
+                try:
+                    limit = int(raw_limit)
+                except ValueError:
+                    raise ProtocolFault("DF618") from None
+                return service.eval_results_list(
+                    limit=limit, run_id=str(payload.get("run_id") or "").strip() or None,
+                )
             if method == "studio.finetune.launch":
                 raw_lisa = str(payload.get("lisa_layers") or "").strip()
                 return service.finetune_launch(
@@ -751,6 +810,7 @@ class DesktopAdapter:
                     vaccine_vector_id=str(payload["vaccine_vector_id"]) or None,
                     lisa_layers=int(raw_lisa) if raw_lisa else 0,
                     async_mode=True,
+                    **_finetune_options(payload),
                 )
             if method == "studio.steering.extract":
                 return service.steering_extract(

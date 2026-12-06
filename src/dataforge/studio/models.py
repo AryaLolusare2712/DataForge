@@ -6,10 +6,11 @@ import hashlib
 import json
 import posixpath
 import re
+import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 ExecutionMode = Literal["colab_api", "notebook_fallback", "local", "local_mlx", "ssh_remote"]
@@ -40,6 +41,8 @@ RunKind = Literal[
 BakeMode = Literal["none", "orthogonalize", "bias_shift"]
 ExportFormat = Literal["hf_merged", "gguf_q4_k_m", "gguf_q8_0", "gguf_f16", "mlx_4bit", "mlx_8bit"]
 LocalDevicePreference = Literal["auto", "cuda", "mps", "cpu"]
+VALID_COLAB_FALLBACK_GPUS: tuple[str, ...] = ("H100", "A100", "L4", "G4", "T4")
+DEFAULT_COLAB_FALLBACK_ORDER = ("A100", "L4", "T4")
 
 STUDIO_PILLARS: dict[str, tuple[str, ...]] = {
     "ingest": (
@@ -117,9 +120,9 @@ def utc_now_iso() -> str:
 
 def stable_digest(prefix: str, payload: Any) -> str:
     """Return a deterministic content-addressed identifier."""
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()[:16]
     return f"{prefix}-{digest}"
 
@@ -132,6 +135,55 @@ def require_text(value: object, field_name: str, *, max_chars: int = 8192) -> st
     if not cleaned or len(cleaned) > max_chars or "\x00" in cleaned:
         raise StudioError("DF618", f"{field_name} is empty or out of bounds")
     return cleaned
+
+
+def normalize_colab_fallback_order(order: Sequence[str] | None) -> tuple[str, ...]:
+    if order is None:
+        return DEFAULT_COLAB_FALLBACK_ORDER
+    if not isinstance(order, Sequence) or isinstance(order, (str, bytes)):
+        raise StudioError("DF618", "colab_gpu_fallback_order must be a sequence of GPU names")
+    normalized: dict[str, None] = {}
+    for item in order:
+        if not isinstance(item, str):
+            raise StudioError("DF618", "colab_gpu_fallback_order must contain GPU names")
+        gpu = item.strip().upper()
+        if not gpu:
+            continue
+        if gpu not in VALID_COLAB_FALLBACK_GPUS:
+            raise StudioError("DF618", "colab_gpu_fallback_order contains an unsupported GPU")
+        normalized[gpu] = None
+    if not normalized:
+        raise StudioError("DF618", "colab_gpu_fallback_order must contain at least one GPU")
+    return tuple(normalized)
+
+
+def has_parent_traversal(value: str) -> bool:
+    return ".." in PurePosixPath(value.replace("\\", "/")).parts or ".." in PureWindowsPath(value).parts
+
+
+def _workspace_dir(value: str | Path) -> Path:
+    """Normalize a local path without following user-controlled symlinks."""
+    if has_parent_traversal(str(value)):
+        raise ValueError("Parent traversal is forbidden in workspace paths")
+    path = Path(value).absolute()
+    if sys.platform == "darwin" and len(path.parts) > 1 and path.parts[1] in {"tmp", "var", "etc"}:
+        path = Path("/private").joinpath(*path.parts[1:])
+    return path
+
+
+def validate_checkpoint_path(value: str) -> None:
+    if not isinstance(value, str):
+        raise StudioError("DF618", "resume_from_checkpoint must be a string")
+    windows = PureWindowsPath(value.lstrip())
+    if (
+        len(value) > 1024
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        or value.lstrip().startswith(("~", "\\\\", "//"))
+        or (windows.drive and not windows.root)
+        or has_parent_traversal(value)
+        or any(part.casefold() == ".secrets" for part in windows.parts)
+    ):
+        raise StudioError("DF618", "resume_from_checkpoint must be a safe bounded path without traversal")
 
 
 _MAX_BATCH_EVAL_PROMPTS = 16
@@ -378,6 +430,54 @@ class SshHostConfig:
 
 
 @dataclass(frozen=True)
+class ColabFallbackState:
+    requested_spec: str
+    active_spec: str
+    fallback_order: tuple[str, ...] = DEFAULT_COLAB_FALLBACK_ORDER
+    attempted_specs: tuple[str, ...] = ()
+    fallback_triggered: bool = False
+    reason: str = ""
+    resumed_checkpoint: str | None = None
+    updated_at: str = field(default_factory=utc_now_iso)
+    last_checkpoint: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("requested_spec", "active_spec", "updated_at"):
+            require_text(getattr(self, name), name)
+        if not isinstance(self.fallback_order, tuple) or not isinstance(self.attempted_specs, tuple):
+            raise StudioError("DF618", "fallback_order and attempted_specs must be tuples")
+        object.__setattr__(self, "fallback_order", normalize_colab_fallback_order(self.fallback_order))
+        for spec in self.attempted_specs:
+            require_text(spec, "attempted_spec")
+        if not isinstance(self.fallback_triggered, bool) or not isinstance(self.reason, str):
+            raise StudioError("DF618", "Invalid Colab fallback status")
+        for name in ("resumed_checkpoint", "last_checkpoint"):
+            if (checkpoint := getattr(self, name)) is not None:
+                require_text(checkpoint, name)
+                validate_checkpoint_path(checkpoint)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "fallback_order": list(self.fallback_order),
+            "attempted_specs": list(self.attempted_specs),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> ColabFallbackState:
+        if not isinstance(raw, Mapping):
+            raise StudioError("DF618", "Invalid Colab fallback state")
+        data = dict(raw)
+        for name in ("fallback_order", "attempted_specs"):
+            if isinstance(data.get(name), list):
+                data[name] = tuple(data[name])
+        try:
+            return cls(**data)
+        except TypeError:
+            raise StudioError("DF618", "Invalid Colab fallback state") from None
+
+
+@dataclass(frozen=True)
 class ColabConfig:
     """BYO-account Google Colab, local-compute, and SSH remote execution configuration."""
 
@@ -391,6 +491,7 @@ class ColabConfig:
     local_device: LocalDevicePreference = "auto"
     idle_timeout_minutes: int = 30
     ssh_host: SshHostConfig = field(default_factory=SshHostConfig)
+    colab_gpu_fallback_order: tuple[str, ...] = DEFAULT_COLAB_FALLBACK_ORDER
 
     def __post_init__(self) -> None:
         if self.execution_mode not in VALID_EXECUTION_MODES:
@@ -413,6 +514,10 @@ class ColabConfig:
             or self.idle_timeout_minutes > 240
         ):
             raise StudioError("DF618", "idle_timeout_minutes must be an integer between 0 and 240")
+        object.__setattr__(
+            self, "colab_gpu_fallback_order",
+            normalize_colab_fallback_order(self.colab_gpu_fallback_order),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -426,6 +531,7 @@ class ColabConfig:
             "local_device": self.local_device,
             "idle_timeout_minutes": self.idle_timeout_minutes,
             "ssh_host": self.ssh_host.to_dict(),
+            "colab_gpu_fallback_order": list(self.colab_gpu_fallback_order),
         }
 
     @classmethod
@@ -447,6 +553,7 @@ class ColabConfig:
             local_device=local_device,  # type: ignore[arg-type]
             idle_timeout_minutes=idle_timeout,
             ssh_host=SshHostConfig.from_dict(raw.get("ssh_host")),
+            colab_gpu_fallback_order=normalize_colab_fallback_order(raw.get("colab_gpu_fallback_order")),
         )
 
 

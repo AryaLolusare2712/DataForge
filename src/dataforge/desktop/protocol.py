@@ -68,6 +68,10 @@ _REQUEST_METHODS = frozenset(
         "studio.pairs.add",
         "studio.pairs.delete",
         "studio.pairs.from_dataset",
+        "studio.pairs.export_preference",
+        "studio.eval.diff_runs",
+        "studio.eval.run_rubric",
+        "studio.eval.results.list",
         "studio.finetune.launch",
         "studio.steering.extract",
         "studio.steering.compare",
@@ -149,6 +153,10 @@ _PAYLOAD_KEYS = {
     "studio.pairs.add": frozenset({"workspace", "trait", "prompt", "positive_response", "negative_response"}),
     "studio.pairs.delete": frozenset({"workspace", "pair_id"}),
     "studio.pairs.from_dataset": frozenset({"workspace", "manifest_artifact_id", "trait"}),
+    "studio.pairs.export_preference": frozenset({"workspace"}),
+    "studio.eval.diff_runs": frozenset({"workspace", "run_ids"}),
+    "studio.eval.run_rubric": frozenset({"workspace", "rubric"}),
+    "studio.eval.results.list": frozenset({"workspace"}),
     "studio.finetune.launch": frozenset(
         {
             "workspace",
@@ -196,6 +204,10 @@ _PAYLOAD_KEYS = {
     "secrets.delete": frozenset({"workspace", "slot"}),
     "shutdown": frozenset(),
 }
+_FINETUNE_PHASE_ONE_KEYS = frozenset({
+    "training_objective", "beta", "preference_source", "pair_trait_filter",
+    "resume_from_checkpoint", "colab_gpu_fallback_order",
+})
 _OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
     "studio.colab.configure": frozenset(
         {
@@ -206,6 +218,7 @@ _OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
             "local_python",
             "local_device",
             "idle_timeout_minutes",
+            "colab_gpu_fallback_order",
         }
     ),
     "studio.colab.exec_cell": frozenset({"execution_mode", "runtime_spec", "timeout_s", "reset_runtime"}),
@@ -221,9 +234,15 @@ _OPTIONAL_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
             "lisa_layers",
             "scratchpad_code",
         }
-    ),
+    ) | _FINETUNE_PHASE_ONE_KEYS,
     "studio.local.probe": frozenset({"python_executable"}),
-    "studio.finetune.launch": frozenset({"lisa_layers"}),
+    "studio.finetune.launch": frozenset({"lisa_layers"}) | _FINETUNE_PHASE_ONE_KEYS,
+    "studio.pairs.export_preference": frozenset({"trait", "output_name"}),
+    "studio.eval.diff_runs": frozenset({"metrics"}),
+    "studio.eval.run_rubric": frozenset({
+        "suite_name", "run_id", "adapter_path", "samples", "execution_mode", "runtime_spec",
+    }),
+    "studio.eval.results.list": frozenset({"limit", "run_id"}),
     "studio.steering.compare": frozenset({"prompts"}),
     "studio.adapter.compare": frozenset({"prompts"}),
     "studio.model.export": frozenset({"run_id", "vector_id", "output_name"}),
@@ -358,11 +377,100 @@ def decode_payload(payload: bytes) -> dict[str, object]:
 
 
 def _decimal_int(value: str, max_digits: int) -> int:
-    if len(value) > max_digits or not value.isdecimal():
+    if len(value) > max_digits or not (value.isascii() and value.isdigit()):
         raise ProtocolFault("DF618")
     try:
         return int(value)
     except (ValueError, OverflowError):
+        raise ProtocolFault("DF618") from None
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite number")
+    return number
+
+
+def parse_studio_json(value: object) -> object:
+    if not isinstance(value, str):
+        raise ProtocolFault("DF618")
+    try:
+        return json.loads(
+            value, object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_constant, parse_float=_finite_float,
+        )
+    except (ValueError, RecursionError):
+        raise ProtocolFault("DF618") from None
+
+
+def parse_studio_fallback_order(value: object) -> tuple[str, ...]:
+    from dataforge.studio.models import StudioError, normalize_colab_fallback_order
+
+    order = parse_studio_json(value)
+    if not isinstance(order, list):
+        raise ProtocolFault("DF618")
+    try:
+        return normalize_colab_fallback_order(order)
+    except StudioError:
+        raise ProtocolFault("DF618") from None
+
+
+def parse_studio_beta(value: str) -> float:
+    try:
+        beta = _finite_float(value)
+    except (ValueError, TypeError, OverflowError):
+        raise ProtocolFault("DF618") from None
+    if not 0.01 <= beta <= 5.0:
+        raise ProtocolFault("DF618")
+    return beta
+
+
+def _validate_studio_phase_one(method: str, payload: dict[str, object]) -> None:
+    from dataforge.studio.eval_lab import validate_eval_adapter_path
+    from dataforge.studio.models import (
+        StudioError,
+        require_text,
+        validate_checkpoint_path,
+    )
+
+    try:
+        if payload.get("training_objective", "") not in ("", "sft", "dpo", "orpo"):
+            raise ProtocolFault("DF618")
+        if payload.get("preference_source", "") not in ("", "pairs", "dataset"):
+            raise ProtocolFault("DF618")
+        if beta := payload.get("beta"):
+            parse_studio_beta(str(beta))
+        if order := payload.get("colab_gpu_fallback_order"):
+            parse_studio_fallback_order(order)
+        if checkpoint := payload.get("resume_from_checkpoint"):
+            validate_checkpoint_path(str(checkpoint))
+        if str(payload.get("pair_trait_filter") or "").strip():
+            require_text(payload["pair_trait_filter"], "pair_trait_filter", max_chars=128)
+
+        if method == "studio.eval.diff_runs":
+            run_ids = parse_studio_json(payload["run_ids"])
+            metrics = parse_studio_json(payload["metrics"]) if payload.get("metrics") else []
+            if not isinstance(run_ids, list) or len(run_ids) < 2 or not isinstance(metrics, list):
+                raise ProtocolFault("DF618")
+            for item in (*run_ids, *metrics):
+                require_text(item, "run_id or metric", max_chars=128)
+        elif method == "studio.eval.run_rubric":
+            rubric = parse_studio_json(payload["rubric"])
+            if not isinstance(rubric, dict) or not (
+                (isinstance(rubric.get("rules"), list) and rubric["rules"])
+                or (isinstance(rubric.get("rubric_id"), str) and rubric["rubric_id"].strip())
+            ):
+                raise ProtocolFault("DF618")
+            samples = parse_studio_json(payload["samples"]) if payload.get("samples") else []
+            if not isinstance(samples, list) or not all(isinstance(sample, dict) for sample in samples):
+                raise ProtocolFault("DF618")
+            adapter_path = str(payload.get("adapter_path") or "")
+            if adapter_path:
+                validate_eval_adapter_path(adapter_path)
+            if not (samples or adapter_path or str(payload.get("run_id") or "").strip()):
+                raise ProtocolFault("DF618")
+    except StudioError:
         raise ProtocolFault("DF618") from None
 
 
@@ -431,6 +539,20 @@ def parse_request(payload: bytes) -> DesktopRequest:
             )
             or (method == "studio.local.probe" and key == "python_executable")
             or (method == "studio.finetune.launch" and key == "lisa_layers")
+            or key in _FINETUNE_PHASE_ONE_KEYS
+            or (
+                method == "studio.finetune.launch"
+                and key == "manifest_artifact_id"
+                and request_payload.get("training_objective") in ("dpo", "orpo")
+                and request_payload.get("preference_source", "") in ("", "pairs")
+            )
+            or (
+                method in {
+                    "studio.pairs.export_preference", "studio.eval.diff_runs",
+                    "studio.eval.run_rubric", "studio.eval.results.list",
+                }
+                and key in optional_keys and key != "limit"
+            )
             or (method == "studio.colab.login" and key in {"client_id", "client_id_file"})
             or (method == "studio.dataset.import_pairs" and key == "display_name")
             or (method == "studio.pairs.list" and key == "trait")
@@ -490,7 +612,10 @@ def parse_request(payload: bytes) -> DesktopRequest:
             or (method == "studio.ssh.probe" and key == "host_id")
             or (method == "secrets.status" and key == "slot")
         )
-        max_item_len = 65536 if key in {"code", "scratchpad_code"} else 16384
+        if key == "samples":
+            max_item_len = 524_288
+        else:
+            max_item_len = 65_536 if key in {"code", "scratchpad_code", "rubric"} else 16_384
         if (
             not isinstance(item, str)
             or (not item and not optional_empty)
@@ -507,8 +632,10 @@ def parse_request(payload: bytes) -> DesktopRequest:
         if key == "suffix" and (len(item) > 12 or not item.startswith(".")):
             raise ProtocolFault("DF618")
         if key == "limit":
-            maximum = 50 if method == "dataset.page" else 20
-            if not item.isdecimal() or len(item) > 2 or _decimal_int(item, 2) > maximum:
+            if method == "studio.eval.results.list":
+                if not 1 <= _decimal_int(item, 3) <= 200:
+                    raise ProtocolFault("DF618")
+            elif _decimal_int(item, 2) > (50 if method == "dataset.page" else 20):
                 raise ProtocolFault("DF618")
         if key == "cursor" and len(item) > (2048 if method == "search.query" else 512):
             raise ProtocolFault("DF618")
@@ -662,6 +789,10 @@ def parse_request(payload: bytes) -> DesktopRequest:
                 raise ProtocolFault("DF618")
             if method == "secrets.set" and key == "value" and not item.strip():
                 raise ProtocolFault("DF618")
+    if actual_keys & _FINETUNE_PHASE_ONE_KEYS or method in {
+        "studio.eval.diff_runs", "studio.eval.run_rubric",
+    }:
+        _validate_studio_phase_one(method, request_payload)
     return DesktopRequest(request_id, method, request_payload)
 
 

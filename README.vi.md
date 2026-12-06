@@ -34,10 +34,10 @@
 
 - **Chuẩn bị dữ liệu:** Nhập văn bản, Markdown, phụ đề, tài liệu hoặc tệp SFT (`.jsonl`, `.csv`, `.tsv`), kiểm tra chất lượng, duyệt thủ công và xuất tập huấn luyện sạch.
 - **Chạy linh hoạt Local, MLX, SSH & Colab:** Thực thi trực tiếp trên phần cứng cá nhân (**Apple Silicon MLX**, MPS, CUDA, CPU), qua **SSH GPU từ xa**, hoặc **Google Colab** qua OAuth 2.0 và tệp `.ipynb`.
-- **Tinh chỉnh & điều hướng mô hình:** Huấn luyện adapter LoRA (CausalLM, Seq2Seq và MLX bản địa), trích xuất vector điều hướng và kiểm tra trọng số/neuron.
+- **Tinh chỉnh & điều hướng mô hình:** Huấn luyện adapter LoRA theo mục tiêu **SFT, DPO và ORPO** (CausalLM, Seq2Seq và MLX bản địa) kèm QA cặp preference, trích xuất vector điều hướng, kiểm tra trọng số/neuron và khôi phục checkpoint Colab khi fallback GPU.
 - **Hugging Face Hub & bảo mật 4 lớp:** Tìm kiếm, ghim commit SHA 40 ký tự, quét an toàn chuỗi cung ứng trước khi tải/đẩy mô hình, lưu bí mật qua OS Keychain và cô lập tiến trình bằng sandbox nhân hệ điều hành.
 - **Chỉnh sửa trọng số tiết kiệm RAM:** Xử lý trực tiếp checkpoint `.safetensors` chia mảnh theo từng shard mà không cần nạp toàn bộ mô hình vào RAM.
-- **Đánh giá & xuất mô hình:** So sánh đầu ra theo từng prompt hoặc theo lô, xuất trực tiếp sang **GGUF** (Ollama, `llama.cpp`) hoặc **HuggingFace Merged** (MLX, CTranslate2).
+- **Đánh giá & xuất mô hình:** Chấm **Eval Lab theo bộ quy tắc ngoại tuyến 9 loại**, đối chiếu diff đa lượt chạy, so sánh đầu ra theo lô prompt và xuất trực tiếp sang **GGUF** (Ollama, `llama.cpp`) hoặc **HuggingFace Merged** (MLX, CTranslate2).
 - **Nhân nhẹ không phụ thuộc nặng:** Phần lõi và sidecar desktop chỉ dùng thư viện chuẩn Python; các thư viện ML nặng nằm tách biệt trong môi trường Python ngoài hoặc trên Colab.
 
 ### Tại sao chọn DataForge? (Và khi nào nên dùng công cụ khác)
@@ -60,15 +60,15 @@ Các framework lớn từ cộng đồng đã làm rất tốt bài toán huấn
 
 ### Ứng dụng Desktop (macOS, Windows & Linux)
 
-Bộ cài từng hệ điều hành được build trực tiếp qua [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) và phát hành tại [GitHub Releases (`v0.3.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.3.0) (hoặc tự build từ mã nguồn):
+Bộ cài từng hệ điều hành được build trực tiếp qua [`.github/workflows/desktop-release.yml`](.github/workflows/desktop-release.yml) và phát hành tại [GitHub Releases (`v0.4.0`)](https://github.com/rikkurea-boop/DataForge/releases/tag/v0.4.0) (hoặc tự build từ mã nguồn):
 
 | Nền tảng | Kiến trúc | Bộ cài / Tải trực tiếp | Lưu ý lần chạy đầu |
 | :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.3.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_aarch64.dmg) | Ký ad-hoc — chuột phải `DataForge.app` → **Open** (hoặc `xattr -cr /Applications/DataForge.app`) |
-| **Windows** | `x64` | [`DataForge_0.3.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_x64-setup.exe) · [`DataForge_0.3.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_x64_en-US.msi) | Có sẵn WebView2 bootstrapper; nếu SmartScreen cảnh báo bản chưa ký, chọn **More info → Run anyway** |
-| **Linux** | `x64` (`amd64`) | [`DataForge_0.3.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_amd64.deb) · [`DataForge_0.3.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/DataForge_0.3.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.3.0_amd64.deb` · `.AppImage`: `chmod +x` rồi chạy (cần WebKitGTK 4.1) |
+| **macOS** | Apple Silicon (`arm64`) | [`DataForge_0.4.0_aarch64.dmg`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_aarch64.dmg) | Ký ad-hoc — chuột phải `DataForge.app` → **Open** (hoặc `xattr -cr /Applications/DataForge.app`) |
+| **Windows** | `x64` | [`DataForge_0.4.0_x64-setup.exe`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_x64-setup.exe) · [`DataForge_0.4.0_x64_en-US.msi`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_x64_en-US.msi) | Có sẵn WebView2 bootstrapper; nếu SmartScreen cảnh báo bản chưa ký, chọn **More info → Run anyway** |
+| **Linux** | `x64` (`amd64`) | [`DataForge_0.4.0_amd64.deb`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_amd64.deb) · [`DataForge_0.4.0_amd64.AppImage`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/DataForge_0.4.0_amd64.AppImage) | `.deb`: `sudo apt install ./DataForge_0.4.0_amd64.deb` · `.AppImage`: `chmod +x` rồi chạy (cần WebKitGTK 4.1) |
 
-Kiểm tra toàn vẹn tệp tải về bằng [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.3.0/SHA256SUMS.txt). Máy macOS Intel (`x86_64`) và Linux `arm64` có thể tự build từ mã nguồn theo hướng dẫn bên dưới.
+Kiểm tra toàn vẹn tệp tải về bằng [`SHA256SUMS.txt`](https://github.com/rikkurea-boop/DataForge/releases/download/v0.4.0/SHA256SUMS.txt). Máy macOS Intel (`x86_64`) và Linux `arm64` có thể tự build từ mã nguồn theo hướng dẫn bên dưới.
 
 ### CLI & Gói Python
 

@@ -4,6 +4,24 @@ All notable changes to **DataForge** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+### Added
+- **DPO & ORPO Preference Fine-Tuning (`pairs.py`, `finetune.py`, `finetune_mlx.py`, `finetune_templates.py`):**
+  - Export and QA-validate preference datasets (`studio.pairs.export_preference`) from contrastive pairs or verified split manifests with preference column preservation (`chosen`/`rejected`).
+  - Generate and execute **DPO** and **ORPO** alignment workflows with tunable `beta`, trait filtering, and checkpoint resume across local GPU/CPU, Apple Silicon **MLX**, **SSH remote GPU**, and **Google Colab** notebooks.
+- **Colab GPU Fallback Resilience & Checkpoint Resume (`colab.py`, `compute.py`, `service.py`):**
+  - Configurable GPU fallback order (for example G4 → T4) and automatic/confirmed checkpoint resumption (`checkpoint_resumed`, `fallback_resume_checkpoint`) across interrupted runs, with inline fallback notebooks bounded at `<= 256 KiB` (base64).
+- **Eval Lab v0.4 (`eval_lab.py`, `service_eval.py`, `EvalLabV4Panel.tsx`):**
+  - Deterministic **9-rule offline rubric engine** (`exact_match`, `contains`, `not_contains`, `regex`, `json_valid`, `json_schema`, `min_length`, `max_length`, `token_overlap`) via `studio.eval.run_rubric`.
+  - Multi-run comparison and comparability checks via `studio.eval.diff_runs` and history listing via `studio.eval.results.list`, with `<= 768 KiB` IPC payload projections while full evaluation JSON remains persisted in workspace artifacts.
+  - Memoized `EvalLabV4Panel.tsx` Desktop UI with full **EN/VI** localization, debounced Studio/Eval draft persistence (`studioDrafts.ts`), confirmation guardrails (`ConfirmActionButton.tsx`), and accessibility polish.
+- **81-RPC Live IPC (`dataforge.desktop.v1`, 82 protocol methods with `shutdown`):** Added `studio.pairs.export_preference`, `studio.eval.diff_runs`, `studio.eval.run_rubric`, and `studio.eval.results.list` across Python sidecar, Rust `live_ipc.rs`, and typed frontend IPC.
+
+### Fixed
+- **Cross-Platform Atomic Writes & Windows Directory Pinning (`security/paths.py`, `pairs.py`, `service_eval.py`, `finetune_mlx.py`):** Allow write sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE`, without `FILE_SHARE_DELETE`) on pinned Windows artifact directories and omit `dir_fd`/`src_dir_fd`/`dst_dir_fd` kwargs when no directory handle is supported while keeping strict POSIX `dir_fd` containment.
+- **Eval Lab, Security & IPC Hardening:** ReDoS-bounded regex/JSON-schema checks, strict ZIP import limits, secret redaction parity, 1 MiB IPC frame-cap handling without sidecar crashes, and verified manifest preference column projection fixes.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
