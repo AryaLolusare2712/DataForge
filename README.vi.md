@@ -9,7 +9,7 @@
 
 **DataForge** là ứng dụng desktop và CLI hỗ trợ chuẩn bị dữ liệu huấn luyện, tinh chỉnh và điều chỉnh hành vi mô hình mã nguồn mở, đồng thời xuất mô hình độc lập — chạy trên **máy cá nhân (Apple Silicon, NVIDIA GPU, CPU)** hoặc **Google Colab**.
 
-[Bản phát hành](https://github.com/rikkurea-boop/DataForge/releases) · [Kiến trúc hệ thống](docs/ARCHITECTURE.md) · [Hướng dẫn build Desktop](docs/DESKTOP_RELEASE.md) · [Hướng dẫn cho AI Agent](AGENTS.md)
+[Bản phát hành](https://github.com/rikkurea-boop/DataForge/releases) · [Lộ trình (`ROADMAP.md`)](docs/ROADMAP.md) · [Thảo luận (`Discussions`)](https://github.com/rikkurea-boop/DataForge/discussions) · [Kiến trúc hệ thống](docs/ARCHITECTURE.md) · [Hướng dẫn build Desktop](docs/DESKTOP_RELEASE.md) · [Hướng dẫn cho AI Agent](AGENTS.md)
 
 <p align="center">
   <picture>
@@ -173,5 +173,6 @@ npm run build:release
 - [Hướng dẫn vận hành cho AI Agent (`AGENTS.md`)](AGENTS.md) — Chỉ dẫn từng tab trên Desktop, lệnh CLI `--json`, API `StudioService` và xử lý mã lỗi
 - [Kiến trúc & Tài liệu kỹ thuật](docs/ARCHITECTURE.md)
 - [Hướng dẫn build & phát hành Desktop đa nền tảng](docs/DESKTOP_RELEASE.md)
-- [Nhật ký thay đổi (`CHANGELOG.md`)](CHANGELOG.md) · [Đóng góp (`CONTRIBUTING.md`)](CONTRIBUTING.md) · [Chính sách bảo mật (`SECURITY.md`)](SECURITY.md)
+- [Lộ trình công khai (`ROADMAP.md`)](docs/ROADMAP.md) · [Thảo luận cộng đồng (`Discussions`)](https://github.com/rikkurea-boop/DataForge/discussions)
+- [Nhật ký thay đổi (`CHANGELOG.md`)](CHANGELOG.md) · [Đóng góp (`CONTRIBUTING.md`)](CONTRIBUTING.md) · [Quy tắc ứng xử (`CODE_OF_CONDUCT.md`)](CODE_OF_CONDUCT.md) · [Chính sách bảo mật (`SECURITY.md`)](SECURITY.md)
 - Phát hành theo giấy phép [Apache License 2.0](LICENSE)

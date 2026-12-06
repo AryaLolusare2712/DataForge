@@ -9,7 +9,7 @@
 
 **DataForge** is a desktop app and CLI for preparing training datasets, fine-tuning and steering open-weight models, and exporting standalone checkpoints — running on your own machine (**Apple Silicon, NVIDIA GPU, CPU**) or on **Google Colab**.
 
-[Releases](https://github.com/rikkurea-boop/DataForge/releases) · [Architecture](docs/ARCHITECTURE.md) · [Desktop Build Guide](docs/DESKTOP_RELEASE.md) · [AI Agent Guide](AGENTS.md)
+[Releases](https://github.com/rikkurea-boop/DataForge/releases) · [Roadmap](docs/ROADMAP.md) · [Discussions](https://github.com/rikkurea-boop/DataForge/discussions) · [Architecture](docs/ARCHITECTURE.md) · [Desktop Build Guide](docs/DESKTOP_RELEASE.md) · [AI Agent Guide](AGENTS.md)
 
 <p align="center">
   <picture>
@@ -173,5 +173,6 @@ npm run build:release
 - [AI Agent Operation Guide (`AGENTS.md`)](AGENTS.md) — Step-by-step Desktop tab manual, CLI `--json` flags, `StudioService` API, and error recovery
 - [Architecture & Technical Reference](docs/ARCHITECTURE.md)
 - [Cross-Platform Desktop Build & Release Guide](docs/DESKTOP_RELEASE.md)
-- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+- [Public Roadmap](docs/ROADMAP.md) · [GitHub Discussions](https://github.com/rikkurea-boop/DataForge/discussions)
+- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security Policy](SECURITY.md)
 - Licensed under [Apache License 2.0](LICENSE)

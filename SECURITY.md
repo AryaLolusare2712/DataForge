@@ -4,10 +4,9 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.3.x` (in development) | Yes |
-| `0.2.x` | Yes |
-| `0.1.x` | Security fixes only |
-| `< 0.1.0` | No |
+| `0.4.x` (current) | Yes |
+| `0.3.x` | Security fixes only |
+| `< 0.3.0` | No |
 
 ## Security Architecture
 
@@ -27,7 +26,7 @@ Instead, use GitHub Private Vulnerability Reporting:
 - Open a private advisory at: <https://github.com/rikkurea-boop/DataForge/security/advisories/new>
 
 Include in your report:
-1. Affected component (`Desktop app`, `Python sidecar`, `CLI`, or `Google Colab integration`) and DataForge version (e.g. `0.2.0` / `0.3.0`).
+1. Affected component (`Desktop app`, `Python sidecar`, `CLI`, or `Google Colab integration`) and DataForge version (e.g. `0.4.0`).
 2. Operating system and architecture (e.g., macOS Apple Silicon, Windows x64, Linux x64).
 3. Step-by-step reproduction instructions, proof-of-concept, or impact assessment.
 

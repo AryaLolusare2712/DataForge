@@ -1,55 +1,55 @@
-# Roadmap status
+# DataForge Public Roadmap
 
-The original contract-review → S1–S6 → implementation sequence is historical
-and superseded. Architecture v4.1 remains locked;
-S1–S6 are completed validation gates. The current project checkpoint is
-Single-node Usable-V1. The final stabilization gates through
-`CLEANROOM-E2E-31` are PASS / CLOSED. `FINAL-PRODUCTION-AUDIT-32` completed
-against implementation HEAD
-`8cf305806af32c63037b5ed2cdfd34e95902aa59`; its evidence is handed off for
-Lead / Manager review.
+DataForge is an open-source desktop app and CLI for taking raw, messy local files all the way to QA-verified datasets, LoRA/DPO/ORPO fine-tunes, activation steering, O(1)-RAM `.safetensors` weight surgery, and standalone GGUF / HuggingFace Merged exports.
 
-Task33 is PASS / CLOSED. Manager has separately authorized the M8 local-v1
-multi-worker implementation. M8–M12 are PASS / CLOSED. The final
-`FULL-ROADMAP-INTEGRATION-AUDIT-39` gate is OPEN; roadmap completion must not
-be claimed until that audit passes and is closed. The M12 evidence trail is
-Worker-executed / Lead-reviewed; an independent Lead repository rerun was not
-performed before M12 closure. Milestone remains UNASSIGNED; native YouTube
-provider acceptance remains HOLD / `YT-G02 OPEN`.
+For full details on what has already shipped, see [`CHANGELOG.md`](../CHANGELOG.md). To pick up a task or propose a change, see [`CONTRIBUTING.md`](../CONTRIBUTING.md) and [GitHub Discussions](https://github.com/rikkurea-boop/DataForge/discussions).
 
-Older milestone review packets are point-in-time evidence. For example, an M8
-packet saying M9+ remains closed predates the later M9–M12 closures and does
-not override the current status above.
+---
 
-## 2026-11-17 `FULL-ROADMAP-INTEGRATION-AUDIT-39` Addendum
+## Shipped Baseline — `v0.4.0` (Current Latest)
 
-An independent verification pass was executed on `feat/v1.2-audit-39` against
-base commit `258da2d` (see
-`docs/audits/FULL_ROADMAP_INTEGRATION_AUDIT_39_EVIDENCE.md`). `ruff check`
-passed across `src` and `tests`, and core M0–M3, M6–M8, M10–M12, `single_node`,
-`review_repair`, `nllb_profile`, `subtitles`, `video`, `re`, `providers`,
-`plugins`, `desktop` (6 skipped), and `youtube_companion` suites passed, along
-with `tests/single_node/test_roadmap_audit_39_invariants.py` (32 passed).
-`FULL-ROADMAP-INTEGRATION-AUDIT-39` remains **OPEN / HOLD RETAINED** due to:
-missing optional extras in `.venv` (1 failure in `tests/m4`, 2 in `tests/m5`,
-7 in `tests/m9`), `YT-G02 OPEN`, `RE00_P1_02` OS/sandbox containment `HOLD`,
-`B-04`/`B-05` live runtime certification unperformed, `B-06` deferred, and
-ad-hoc macOS signing (`DEVELOPER ID SIGNING = NOT ESTABLISHED`).
+- **Five-Pillar Studio Workbench:** `Ingest -> Workbench -> Model Studio -> Eval Lab -> App Shell` backed by SQLite dataset lineage, content-addressed artifacts, and dual-language Desktop UI (`EN` / `VI`).
+- **SFT, DPO & ORPO Alignment:** Preference dataset export & QA (`chosen` / `rejected` preservation) plus CausalLM, Seq2Seq, and Apple Silicon **MLX** training flows across local hardware (`mps` / `cuda` / `cpu`), **SSH remote GPUs**, and **BYO Google Colab** (OAuth 2.0 + `.ipynb` notebook fallback with GPU fallback order & checkpoint resumption).
+- **Eval Lab & Streaming Weight Surgery:** Deterministic **9-rule offline rubric engine**, multi-run metric & regression diffs, batch prompt comparisons, and 32 MiB chunked O(1)-RAM `.safetensors` weight editing (`orthogonalize`, `scale`, `bias_shift`).
+- **Standalone Exports & Hub Safety:** Export to **GGUF** (`q4_k_m`, `q8_0`, `f16` + Ollama `Modelfile`) or **`hf_merged`**, with Hugging Face 40-char commit-SHA pinning and pre-download supply-chain checks.
+- **Zero-Bloat Stdlib Sidecar & 4-Layer Security:** Pure Python stdlib core & desktop sidecar (`src/dataforge/`), OS Keychain secret storage (`com.dataforge.desktop`), macOS Seatbelt / Linux Landlock subprocess sandboxing, **81-RPC Live IPC** (`dataforge.desktop.v1`), `dforge` CLI parity, and native 3-OS installers (macOS `arm64`, Windows `x64`, Linux `x64`).
 
-## 2026-11-28 `v2/studio-lean` Pivot Addendum
+---
 
-Active product development has pivoted onto branch `v2/studio-lean` (branched from
-`v1.2/provider-foundation` @ `b27c0de`) to consolidate Data-Forge into a 5-pillar
-All-in-One Studio (`Ingest -> Workbench -> Model Studio -> Eval Lab -> App Shell`)
-with Google Colab OAuth / 1-click `.ipynb` execution for Unsloth LoRA fine-tuning
-and Anthropic-style activation/persona/neuron steering. Historical Track B research
-branches remain frozen as read-only archives. See `docs/V2_STUDIO_ARCHITECTURE.md`.
+## Pre-1.0 Focus — `v0.5.x` (Open for Community Input)
 
-## Consolidated release plan
+The items below are actively scoped for upcoming pre-1.0 releases. Items marked **Help Wanted** or **RFC Open** are ready for community feedback and external pull requests.
 
-- **v0.3.0** is the baseline for the current desktop and Studio workflows.
-- **v0.4.0** adds Training Intelligence, Eval & Resilience.
-- **v1.0.0** is the Production GA milestone.
+### 1. AI-Agent & Ecosystem Distribution (`RFC Open` / `Help Wanted`)
+- **PyPI Package Release (`pip install dataforge`):** Publish the zero-bloat CLI and core package via GitHub Trusted Publishing so Python users can try DataForge in seconds.
+- **Compact MCP Server (`feat/mcp-server`):** Expose core DataForge workflows to external coding agents using a compact `snake_case` MCP tool surface built on top of Live IPC / CLI contracts.
+- **Model & Notebook Presets (`Help Wanted`):** Add curated Colab and MLX training templates for widely used open-weight families (e.g., Qwen3, Llama 3.2, Gemma 3, DeepSeek).
 
-Freeze the RPC interface and its schemas once per milestone so the desktop,
-CLI, and other clients can validate against one contract for that release.
+### 2. Contributor-Friendly Studio Extensions (`Help Wanted`)
+- **Additional Eval Lab Rubric Rules:** Extend deterministic offline grading rules (for example `word_count` or `json_keys_present`) in [`eval_lab.py`](../src/dataforge/studio/eval_lab.py).
+- **Ingest & Subtitle Edge-Case Coverage:** Harden SRT/VTT/ASS subtitle parsing and SFT/preference `.jsonl`/`.csv`/`.tsv` ingestion with broader fixture coverage.
+- **Desktop Localization:** Add community-maintained UI translations beyond English and Vietnamese in [`i18n.tsx`](../apps/desktop/src/i18n.tsx) and [`evalV4Strings.ts`](../apps/desktop/src/evalV4Strings.ts).
+- **Quick-Start Examples:** Add end-to-end sample bundles for DPO/ORPO preference training and Eval Lab rubric suites under [`examples/`](../examples/README.md).
+
+### 3. Cross-Platform Polish & Onboarding (`Help Wanted`)
+- **Hardware & OS Verification Matrix:** Expand real-device smoke testing on Windows `x64`, Linux `x64` (Ubuntu/Fedora/Arch), and Apple Silicon Macs.
+- **Walkthrough Media & Docs:** Add short workflow GIFs/clips and step-by-step guides for local GGUF + Ollama and free Colab workflows.
+
+---
+
+## Target Milestone — `v1.0.0` (Production GA)
+
+`v1.0.0` marks the stability guarantee for everyday local workstations, teams, and external agent integrations:
+
+- **Frozen Contracts:** Lock the JSON-RPC (`dataforge.desktop.v1` / `dataforge.live.v1`), `dforge` CLI, and workspace artifact schemas under strict Semantic Versioning guarantees.
+- **Signed Desktop Distribution:** Add macOS Developer ID notarization and Windows Authenticode signing alongside existing `SHA256SUMS.txt`, Minisign signatures, and SLSA build provenance.
+- **Public Documentation Site & Multi-OS Parity:** Launch a dedicated documentation site (`homepageUrl`) and verified compatibility across macOS Apple Silicon, Windows `x64`, and Linux `x64`.
+
+---
+
+## How to Get Involved
+
+- **Browse newcomer-friendly tasks:** Check open [`good first issue`](https://github.com/rikkurea-boop/DataForge/issues?q=is%3Aopen+label%3A%22good+first+issue%22) and [`help wanted`](https://github.com/rikkurea-boop/DataForge/issues?q=is%3Aopen+label%3A%22help+wanted%22) tickets.
+- **Propose a feature or RFC:** Start a thread in [GitHub Discussions → Ideas](https://github.com/rikkurea-boop/DataForge/discussions/categories/ideas).
+- **Share your hardware results:** Log your OS/GPU setup in the [Hardware Compatibility Discussion](https://github.com/rikkurea-boop/DataForge/discussions).
+- **Start coding in 5 minutes:** Follow the independent dev tracks in [`CONTRIBUTING.md`](../CONTRIBUTING.md).
