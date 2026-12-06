@@ -2274,6 +2274,8 @@ mod tests {
         let mut f = crate::discovery::open_private(&live_path, true).unwrap();
         serde_json::to_writer(&mut f, &info).unwrap();
         f.flush().unwrap();
+        // Close the exclusive write handle before live_ipc opens live.json for reading (Windows share_mode(0)).
+        drop(f);
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
