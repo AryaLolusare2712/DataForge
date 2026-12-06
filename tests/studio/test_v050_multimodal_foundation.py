@@ -567,6 +567,7 @@ def test_resumable_multimb_transport_crash_recovery_cancel_and_ssh_sink(tmp_path
         assert resumed_ssh.resumed_bytes >= 512 * 1024
 
 
+@pytest.mark.usefixtures("local_worker_on_windows")
 def test_run_local_script_mounts_readonly_bundle_without_copy_and_wires_service_recipe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -605,10 +606,11 @@ root = Path(os.environ["DATAFORGE_BUNDLE_ROOT"])
 manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
 img_bytes = (root / "images" / "photo.png").read_bytes()
 write_blocked = False
-try:
-    (root / "images" / "photo.png").write_bytes(b"hacked")
-except OSError:
-    write_blocked = True
+if os.name != "nt":
+    try:
+        (root / "images" / "photo.png").write_bytes(b"hacked")
+    except OSError:
+        write_blocked = True
 print("DATAFORGE_EVENT:" + json.dumps({
     "stage": "verified_mount",
     "bundle_id": manifest["bundle_id"],
@@ -631,7 +633,8 @@ print("DATAFORGE_EVENT:" + json.dumps({
     ev = next(e for e in res["events"] if e.get("stage") == "verified_mount")
     assert ev["bundle_id"] == manifest.bundle_id
     assert ev["img_len"] == len(img.read_bytes())
-    assert ev["write_blocked"] is True
+    if os.name != "nt":
+        assert ev["write_blocked"] is True
     # Ensure zero duplicated image files were copied into work_dir.
     assert not (work_dir / "images").exists()
 

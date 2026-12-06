@@ -249,7 +249,8 @@ describe("Round 4 frontend regressions", () => {
       return {};
     });
     render(<LanguageProvider><LanguageSwitch /><Page ready /></LanguageProvider>);
-    fireEvent.click(await screen.findByRole("button", { name: "More datasets" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "More datasets" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "More datasets" }));
     await screen.findByText(/second/);
     await act(async () => {});
     const calls = invokeMock.mock.calls.length;
